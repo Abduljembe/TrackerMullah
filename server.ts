@@ -21,6 +21,7 @@ import {
   type MacroCorrelationContext,
   type NewsHazardInput,
 } from './src/utils/signalEngine.ts';
+import { compileAndRunPineScript } from './src/utils/pineScriptEngine.ts';
 
 dotenv.config();
 
@@ -7456,6 +7457,157 @@ app.post('/api/jarvis/transcribe', async (req, res) => {
   } catch (err: unknown) {
     const { status, message } = formatReadableGeminiError(err);
     console.info(`Mullah /api/jarvis/transcribe notice (${status}): ${message}`);
+    return res.status(status).json({ error: message });
+  }
+});
+
+// AI Pine Script v5 Indicator & Strategy Generator
+app.post('/api/pine/generate', async (req, res) => {
+  if (getGeminiApiKeys().length === 0) {
+    return res.status(503).json({
+      error: 'Gemini API key is not configured on the server. Add GEMINI_API_KEY to use AI Pine Script generation.',
+      code: 'GEMINI_KEY_MISSING',
+    });
+  }
+
+  try {
+    const { prompt, mode = 'auto', ticker, timeframe, currentCode } = req.body || {};
+    if (!prompt || typeof prompt !== 'string' || prompt.trim().length < 4) {
+      return res.status(400).json({ error: 'Please describe the indicator or strategy you want AI to build.' });
+    }
+
+    const modeHint =
+      mode === 'strategy'
+        ? 'Generate a complete Pine Script v5 `strategy(..., overlay=...)` with `strategy.entry` and optional `strategy.exit` / `strategy.close`.'
+        : mode === 'indicator'
+        ? 'Generate a Pine Script v5 `indicator(..., overlay=...)` with clear `plot(...)`, `hline(...)`, and/or `plotshape(...)` visuals.'
+        : 'Choose `strategy(...)` if the request implies buy/sell entries, backtesting, SL/TP, or signals; otherwise choose `indicator(...)`.';
+
+    const systemInstruction = `You are a quantitative Pine Script v5 engineer.
+Generate clean, strictly valid Pine Script v5 code tailored to the user's request (${ticker ? `Asset context: ${ticker}` : ''}${timeframe ? ` · ${timeframe}` : ''}).
+${modeHint}
+
+CRITICAL SYNTAX RULES — ONLY USE THESE SUPPORTED CONSTRUCTS so it compiles and executes directly on the native chart engine:
+- Header: \`//@version=5\` followed by \`indicator("Title", shorttitle="Short", overlay=true)\` or \`strategy("Title", shorttitle="Short", overlay=true)\` (set \`overlay=false\` for oscillators like RSI/MACD/Stoch).
+- Inputs: \`input.int(defval, "Title", minval=..., maxval=...)\`, \`input.float(...)\`, \`input.bool(...)\`, \`input.source(close, "Source")\`, \`input.string(...)\`.
+- Series & Variables: \`open, high, low, close, volume, hl2, hlc3, ohlc4, tr, bar_index\`, lookback indexing \`expr[n]\`, \`var x = 0\`, reassignment \`x := ...\`, ternary \`cond ? a : b\`, \`and\`, \`or\`, \`not\`, \`if cond\` (4-space indented block) / \`else\`.
+- Supported TA functions:
+  \`ta.sma(src, len)\`, \`ta.ema(src, len)\`, \`ta.rma(src, len)\`, \`ta.wma(src, len)\`, \`ta.rsi(src, len)\`, \`ta.atr(len)\`, \`ta.stdev(src, len)\`,
+  \`ta.highest(src, len)\`, \`ta.lowest(src, len)\`, \`ta.crossover(a, b)\`, \`ta.crossunder(a, b)\`, \`ta.change(src, len)\`,
+  \`ta.rising(src, len)\`, \`ta.falling(src, len)\`, \`ta.vwap(hlc3)\`, \`ta.stoch(close, high, low, len)\`,
+  \`[macdLine, sigLine, hist] = ta.macd(close, fast, slow, sig)\`,
+  \`[mid, upper, lower] = ta.bb(close, len, mult)\`,
+  \`[st, dir] = ta.supertrend(factor, atrPeriod)\`,
+  \`[diPlus, diMinus, adxVal] = ta.dmi(diLen, adxSmooth)\`.
+- Math/Utils: \`math.abs\`, \`math.max\`, \`math.min\`, \`math.round\`, \`math.sqrt\`, \`nz(x, 0)\`, \`na(x)\`, \`fixnan(x)\`.
+- Colors: Hex strings like \`#0df2c9\`, \`#10b981\`, \`#f43f5e\`, \`#f59e0b\`, \`#38bdf8\`, \`#a855f7\`, or \`color.teal\`, \`color.green\`, \`color.red\`, \`color.orange\`, \`color.blue\`, \`color.purple\`.
+- Plotting: \`plot(series, title="...", color=#0df2c9, linewidth=2)\` (or \`style=plot.style_histogram\`), \`hline(70, title="...", color=#f43f5e, linestyle=hline.style_dashed)\`, \`plotshape(cond, title="...", location=location.belowbar, color=#10b981, style=shape.triangleup, text="BUY")\`.
+- Strategy orders: \`strategy.entry("Long", strategy.long)\`, \`strategy.entry("Short", strategy.short)\`, \`strategy.exit("Exit", from_entry="Long", stop=..., limit=...)\`, \`strategy.close("Long")\`.
+- Do NOT use arrays, matrices, maps, custom \`=>\` user functions, \`request.security\`, \`label.new\`, \`line.new\`, or \`table.new\`. Keep code concise, readable, and immediately executable.`;
+
+    const userPrompt = currentCode && typeof currentCode === 'string' && currentCode.trim().length > 0
+      ? `Modify or build upon this existing Pine Script based on my request:\n\nRequest: ${prompt.trim()}\n\nCurrent Pine Script:\n\`\`\`pine\n${currentCode.slice(0, 6000)}\n\`\`\``
+      : `Build a Pine Script v5 ${mode === 'auto' ? 'indicator or strategy' : mode} for this request:\n\n${prompt.trim()}`;
+
+    const { result: response } = await generateWithResilientModels(
+      ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
+      (model, client) =>
+        client.models.generateContent({
+          model,
+          contents: userPrompt,
+          config: {
+            systemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                name: { type: Type.STRING, description: 'Short display name for the indicator or strategy' },
+                type: { type: Type.STRING, enum: ['indicator', 'strategy'] },
+                overlay: { type: Type.BOOLEAN, description: 'True if plotted on price candles, false for oscillator sub-pane' },
+                explanation: { type: Type.STRING, description: 'Concise 2-sentence summary of the logic, inputs, and signals' },
+                pineCode: { type: Type.STRING, description: 'Complete valid Pine Script v5 source code' },
+              },
+              required: ['name', 'type', 'overlay', 'explanation', 'pineCode'],
+            },
+          },
+        })
+    );
+
+    const rawText = (response.text || '').trim();
+    if (!rawText) {
+      return res.status(502).json({ error: 'AI returned an empty response while generating Pine Script.' });
+    }
+
+    const parsed = JSON.parse(rawText);
+    let pineCode = String(parsed.pineCode || '')
+      .replace(/^```(?:pine|pinescript)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+
+    if (!pineCode) {
+      return res.status(502).json({ error: 'Generated Pine Script code was empty.' });
+    }
+
+    // Validate generated Pine Script against our interpreter and auto-repair once if needed
+    const sampleBars = Array.from({ length: 40 }, (_, idx) => ({
+      time: 1700000000 + idx * 900,
+      timeLabel: '',
+      fullDate: '',
+      open: 100 + Math.sin(idx * 0.3) * 2,
+      high: 102 + Math.sin(idx * 0.3) * 2,
+      low: 98 + Math.sin(idx * 0.3) * 2,
+      close: 100 + Math.sin(idx * 0.3 + 0.2) * 2,
+      volume: 1000,
+    }));
+    const check = compileAndRunPineScript(pineCode, sampleBars);
+    if (!check.ok && check.errors.length > 0) {
+      const errorList = check.errors.map((e) => `Line ${e.line}: ${e.message}`).join('; ');
+      try {
+        const { result: repairedResp } = await generateWithResilientModels(
+          ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
+          (model, client) =>
+            client.models.generateContent({
+              model,
+              contents: `Fix the syntax error(s) in this Pine Script v5 so it compiles cleanly.\nErrors: ${errorList}\n\nOriginal request: ${prompt.trim()}\n\nCode:\n${pineCode}`,
+              config: {
+                systemInstruction,
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    pineCode: { type: Type.STRING },
+                  },
+                  required: ['pineCode'],
+                },
+              },
+            })
+        );
+        const repairedParsed = JSON.parse((repairedResp.text || '{}').trim());
+        const repairedCode = String(repairedParsed.pineCode || '')
+          .replace(/^```(?:pine|pinescript)?\s*/i, '')
+          .replace(/\s*```$/i, '')
+          .trim();
+        if (repairedCode) {
+          const recheck = compileAndRunPineScript(repairedCode, sampleBars);
+          if (recheck.ok) {
+            pineCode = repairedCode;
+          }
+        }
+      } catch {
+        // Keep original generated code so user can inspect diagnostics in editor
+      }
+    }
+
+    return res.json({
+      name: String(parsed.name || 'AI Pine Script'),
+      type: parsed.type === 'strategy' ? 'strategy' : 'indicator',
+      overlay: Boolean(parsed.overlay),
+      explanation: String(parsed.explanation || ''),
+      pineCode,
+    });
+  } catch (err: unknown) {
+    const { status, message } = formatReadableGeminiError(err);
+    console.info(`/api/pine/generate notice (${status}): ${message}`);
     return res.status(status).json({ error: message });
   }
 });

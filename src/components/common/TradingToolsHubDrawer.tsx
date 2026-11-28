@@ -6,6 +6,7 @@ import {
   Calculator,
   CheckCircle2,
   Clock,
+  Code2,
   Compass,
   Flame,
   Globe,
@@ -54,7 +55,8 @@ export type WorkbenchToolId =
   | 'central-banks'
   | 'liquidity-map'
   | 'exposure-risk'
-  | 'chart-replay';
+  | 'chart-replay'
+  | 'pine-studio';
 
 export interface TradingToolMeta {
   id: WorkbenchToolId;
@@ -183,6 +185,14 @@ export const TRADING_TOOL_CATEGORIES: Array<{
         description: 'PDH/PDL, PWH/PWL & Asian range sweeps',
         category: 'structure',
         icon: Crosshair,
+      },
+      {
+        id: 'pine-studio',
+        label: 'Pine Script & AI Builder',
+        shortLabel: 'Pine AI',
+        description: 'Load Pine v5 code or ask AI to inject indicators',
+        category: 'structure',
+        icon: Code2,
       },
     ],
   },
@@ -352,7 +362,7 @@ export const TradingToolsLauncherPanel: React.FC<TradingToolsLauncherPanelProps>
         <div className="flex items-center gap-3 min-w-0">
           <h3 className="text-sm font-bold text-white whitespace-nowrap">Trading Tools Hub</h3>
           <span className="text-xs text-slate-400 whitespace-nowrap">
-            26 tools <span aria-hidden="true">·</span> {activeAsset}
+            27 tools <span aria-hidden="true">·</span> {activeAsset}
           </span>
         </div>
 
@@ -396,7 +406,7 @@ export const TradingToolsLauncherPanel: React.FC<TradingToolsLauncherPanelProps>
       {/* 4-Column Categorized Directory */}
       {filteredCategories.length === 0 ? (
         <div className="px-6 py-8 text-center text-xs text-slate-400">
-          No tools matched &ldquo;{query}&rdquo;. Clear the search box to view all 26 tools.
+          No tools matched &ldquo;{query}&rdquo;. Clear the search box to view all 27 tools.
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 divide-y md:divide-y-0 md:divide-x divide-[#16243d]">

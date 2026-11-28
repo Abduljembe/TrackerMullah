@@ -49,10 +49,13 @@ import {
   Compass,
   BarChart3,
   ChevronDown,
+  Code2,
 } from 'lucide-react';
 import { useFinance } from '../../context/FinanceContext.tsx';
 import { InvestmentItem } from '../../types/finance.ts';
 import { CandlestickChart, ChartStyleType } from '../common/CandlestickChart.tsx';
+import { PineScriptStudio } from '../common/PineScriptStudio.tsx';
+import { ActivePineScript } from '../../utils/pineScriptEngine.ts';
 import { TradingViewWidget } from '../common/TradingViewWidget.tsx';
 import { PaperTradingDesk, PrefillOrderData } from '../common/PaperTradingDesk.tsx';
 import { ChartScreenshotAnalyzerModal } from '../common/ChartScreenshotAnalyzerModal.tsx';
@@ -1715,21 +1718,84 @@ export const StockRadarView: React.FC = () => {
   const macroContext = useMemo(() => extractMacroCorrelationContext(liveTvQuotes), [liveTvQuotes]);
   const radarNewsGuard = useNewsGuard(selectedStock.ticker, 30);
 
-  // Dual Chart Mode: Entire Forex, Metals, Indices & US use 'tradingview' live feed. NSE stocks use 'radar'.
+  // Dual Chart Mode: Entire Forex, Metals, Indices & US use 'tradingview' live feed. NSE stocks or charts with active Pine Scripts use 'radar'.
   const [chartViewMode, setChartViewMode] = useState<'radar' | 'tradingview'>('tradingview');
 
-  // Automatic Feed Routing: Ensure entire Forex, Metals, Indices & US use TradingView live feed
-  // NSE stocks use NjiaFedha Pro Radar
+  const [activePineScripts, setActivePineScripts] = useState<ActivePineScript[]>(() => {
+    try {
+      const saved = localStorage.getItem('njia_active_pine_scripts');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {}
+    return [];
+  });
+
   useEffect(() => {
-    if (selectedStock.market === 'NSE') {
+    try {
+      localStorage.setItem('njia_active_pine_scripts', JSON.stringify(activePineScripts));
+    } catch {}
+  }, [activePineScripts]);
+
+  const hasEnabledPineScript = useMemo(
+    () => activePineScripts.some((s) => s.enabled),
+    [activePineScripts]
+  );
+
+  // Automatic Feed Routing: Keep Pro Radar active when Pine Script overlays are enabled or on NSE stocks
+  useEffect(() => {
+    if (selectedStock.market === 'NSE' || hasEnabledPineScript) {
       setChartViewMode('radar');
     } else {
       setChartViewMode('tradingview');
     }
-  }, [selectedStock.market, selectedStock.ticker]);
+  }, [selectedStock.market, selectedStock.ticker, hasEnabledPineScript]);
   const [preferredChartStyle, setPreferredChartStyle] = useState<ChartStyleType | undefined>(undefined);
   const [bottomTab, setBottomTab] = useState<WorkbenchToolId>('paper');
   const [showToolsHub, setShowToolsHub] = useState(false);
+
+  const handleInjectPineScript = useCallback((script: ActivePineScript) => {
+    setActivePineScripts((prev) => {
+      const idx = prev.findIndex((p) => p.id === script.id);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = script;
+        return next;
+      }
+      return [script, ...prev];
+    });
+    setChartViewMode('radar');
+  }, []);
+
+  const handleTogglePineScript = useCallback((id: string) => {
+    setActivePineScripts((prev) =>
+      prev.map((s) => (s.id === id ? { ...s, enabled: !s.enabled, updatedAt: Date.now() } : s))
+    );
+  }, []);
+
+  const handleRemovePineScript = useCallback((id: string) => {
+    setActivePineScripts((prev) => prev.filter((s) => s.id !== id));
+  }, []);
+
+  const handleUpdatePineOverrides = useCallback(
+    (id: string, overrides: Record<string, number | boolean | string>) => {
+      setActivePineScripts((prev) =>
+        prev.map((s) =>
+          s.id === id ? { ...s, inputOverrides: overrides, updatedAt: Date.now() } : s
+        )
+      );
+    },
+    []
+  );
+
+  const handleOpenPineStudio = useCallback(() => {
+    setBottomTab('pine-studio');
+    setShowToolsHub(false);
+    setTimeout(() => {
+      document.getElementById('trading-workbench')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+  }, []);
 
   // Auto-resolve tracked signals globally against incoming live TradingView quotes
   useEffect(() => {
@@ -3606,6 +3672,21 @@ Summary: ${sig.summary}`;
                   </button>
 
                   <button
+                    onClick={handleOpenPineStudio}
+                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer shadow-sm ${
+                      hasEnabledPineScript
+                        ? 'bg-[#0df2c9]/20 text-[#0df2c9] border border-[#0df2c9]/45'
+                        : 'bg-[#0b1526] hover:bg-[#13223b] text-teal-300 border border-[#1d3252]'
+                    }`}
+                    title="Load Pine Script or ask AI to build & inject onto chart"
+                  >
+                    <Code2 className="w-3.5 h-3.5" />
+                    <span>
+                      Pine AI{hasEnabledPineScript ? ` (${activePineScripts.filter((s) => s.enabled).length})` : ''}
+                    </span>
+                  </button>
+
+                  <button
                     onClick={() => setIsAlertsModalOpen(true)}
                     className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 transition-all cursor-pointer shadow-sm"
                     title="Live Price Alerts & Watch Triggers"
@@ -3754,6 +3835,10 @@ Summary: ${sig.summary}`;
                   isLiveStreaming={isLiveStreaming}
                   onToggleLiveStreaming={() => setIsLiveStreaming((p) => !p)}
                   currentLivePrice={currentDisplayPrice}
+                  activePineScripts={activePineScripts}
+                  onOpenPineStudio={handleOpenPineStudio}
+                  onTogglePineScript={handleTogglePineScript}
+                  onRemovePineScript={handleRemovePineScript}
                 />
               ) : (
                 <TradingViewWidget
@@ -3839,6 +3924,7 @@ Summary: ${sig.summary}`;
                 {(
                   [
                     { id: 'paper', label: 'Paper Terminal', icon: Zap },
+                    { id: 'pine-studio', label: 'Pine AI', icon: Code2 },
                     { id: 'orderflow', label: 'Order Flow', icon: Layers },
                     { id: 'barchart', label: 'Barchart', icon: BarChart3 },
                     { id: 'journal', label: 'Journal', icon: Award },
@@ -3866,7 +3952,7 @@ Summary: ${sig.summary}`;
                   );
                 })}
 
-                {!['paper', 'orderflow', 'barchart', 'journal'].includes(bottomTab) && (() => {
+                {!['paper', 'pine-studio', 'orderflow', 'barchart', 'journal'].includes(bottomTab) && (() => {
                   const activeMeta = TRADING_TOOL_META_MAP[bottomTab];
                   const ActiveIcon = activeMeta?.icon || Layers;
                   return (
@@ -3898,7 +3984,7 @@ Summary: ${sig.summary}`;
                   }`}
                 >
                   <LayoutGrid className="w-3.5 h-3.5" />
-                  <span>All Tools (26)</span>
+                  <span>All Tools (27)</span>
                   <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showToolsHub ? 'rotate-180' : ''}`} />
                 </button>
               </div>
@@ -4226,6 +4312,20 @@ Summary: ${sig.summary}`;
                 currentTicker={selectedStock.ticker}
                 currentPrice={currentDisplayPrice}
                 timeframe={timeframe}
+              />
+            )}
+
+            {/* Tab 23: Pine Script Studio & AI Builder */}
+            {bottomTab === 'pine-studio' && (
+              <PineScriptStudio
+                ticker={selectedStock.ticker}
+                timeframe={timeframe}
+                candles={activeCandles}
+                activeScripts={activePineScripts}
+                onInjectScript={handleInjectPineScript}
+                onToggleScript={handleTogglePineScript}
+                onRemoveScript={handleRemovePineScript}
+                onUpdateScriptOverrides={handleUpdatePineOverrides}
               />
             )}
           </div>

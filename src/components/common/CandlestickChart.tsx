@@ -11,8 +11,12 @@ import {
   LineStyle,
   IChartApi,
   ISeriesApi,
+  ISeriesMarkersPluginApi,
+  SeriesMarker,
   Time,
   IPriceLine,
+  LineType,
+  createSeriesMarkers,
 } from 'lightweight-charts';
 import {
   Candle,
@@ -52,6 +56,11 @@ import {
   computeRealVolumeProfile,
   detectRealOrderBlocksAndPools,
 } from '../../utils/orderFlowEngine.ts';
+import {
+  ActivePineScript,
+  PineRunResult,
+  compileAndRunPineScript,
+} from '../../utils/pineScriptEngine.ts';
 
 export type ChartStyleType = 'candles' | 'hollow' | 'line' | 'area' | 'bars';
 
@@ -69,6 +78,10 @@ interface CandlestickChartProps {
   isLiveStreaming?: boolean;
   onToggleLiveStreaming?: () => void;
   currentLivePrice?: number;
+  activePineScripts?: ActivePineScript[];
+  onOpenPineStudio?: () => void;
+  onTogglePineScript?: (id: string) => void;
+  onRemovePineScript?: (id: string) => void;
 }
 
 interface LegendValues {
@@ -99,10 +112,17 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   isLiveStreaming = true,
   onToggleLiveStreaming,
   currentLivePrice,
+  activePineScripts = [],
+  onOpenPineStudio,
+  onTogglePineScript,
+  onRemovePineScript,
 }) => {
   const chartContainerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
+  const oscContainerRef = useRef<HTMLDivElement>(null);
+  const oscChartRef = useRef<IChartApi | null>(null);
   const mainSeriesRef = useRef<ISeriesApi<any, Time> | null>(null);
+  const markersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const volumeSeriesRef = useRef<ISeriesApi<any, Time> | null>(null);
   const ema20SeriesRef = useRef<ISeriesApi<any, Time> | null>(null);
   const ema50SeriesRef = useRef<ISeriesApi<any, Time> | null>(null);
@@ -187,6 +207,31 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     });
   }, [candles, latestCandle]);
 
+  // Evaluate active injected Pine Scripts deterministically over current candles
+  const evaluatedPineScripts = useMemo(() => {
+    return activePineScripts
+      .filter((s) => s.enabled)
+      .map((script) => ({
+        script,
+        result: compileAndRunPineScript(script.code, candles, script.inputOverrides),
+      }));
+  }, [activePineScripts, candles]);
+
+  const hasSubPaneOscillator = useMemo(() => {
+    return evaluatedPineScripts.some(
+      ({ result }) =>
+        result.ok &&
+        (result.plots.some((p) => !p.overlay && p.data.length > 0) ||
+          result.hlines.some((h) => !h.overlay))
+    );
+  }, [evaluatedPineScripts]);
+
+  const pineSignature = useMemo(() => {
+    return activePineScripts
+      .map((s) => `${s.id}:${s.enabled}:${s.updatedAt}:${JSON.stringify(s.inputOverrides || {})}`)
+      .join('|');
+  }, [activePineScripts]);
+
   // Track previous params to detect if we can do an in-place candle tick update
   const prevTickerRef = useRef(ticker);
   const prevTfRef = useRef(timeframe);
@@ -194,12 +239,13 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const prevCandleLenRef = useRef(candles.length);
   const prevVolModeRef = useRef(volumeDisplayMode);
   const prevObOverlayRef = useRef(showOrderFlowOverlay);
+  const prevPineSigRef = useRef(pineSignature);
 
   // Main Chart Initialization
   useEffect(() => {
     if (!chartContainerRef.current) return;
 
-    // Check if this is a live tick update (same ticker, timeframe, style, overlay, and candle length)
+    // Check if this is a live tick update (same ticker, timeframe, style, overlay, pine scripts, and candle length)
     const isLiveTick =
       chartRef.current &&
       mainSeriesRef.current &&
@@ -208,6 +254,8 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       prevStyleRef.current === chartStyle &&
       prevVolModeRef.current === volumeDisplayMode &&
       prevObOverlayRef.current === showOrderFlowOverlay &&
+      prevPineSigRef.current === pineSignature &&
+      activePineScripts.filter((s) => s.enabled).length === 0 &&
       prevCandleLenRef.current === candles.length &&
       candles.length > 0;
 
@@ -216,6 +264,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     prevStyleRef.current = chartStyle;
     prevVolModeRef.current = volumeDisplayMode;
     prevObOverlayRef.current = showOrderFlowOverlay;
+    prevPineSigRef.current = pineSignature;
     prevCandleLenRef.current = candles.length;
 
     if (isLiveTick && mainSeriesRef.current) {
@@ -238,10 +287,20 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       return;
     }
 
-    // Clean previous instance on structural change
+    // Clean previous instances on structural change
+    if (markersPluginRef.current) {
+      try {
+        markersPluginRef.current.detach();
+      } catch {}
+      markersPluginRef.current = null;
+    }
     if (chartRef.current) {
       chartRef.current.remove();
       chartRef.current = null;
+    }
+    if (oscChartRef.current) {
+      oscChartRef.current.remove();
+      oscChartRef.current = null;
     }
 
     const container = chartContainerRef.current;
@@ -601,6 +660,171 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       priceLinesRef.current.push(line);
     });
 
+    // 6B. Render Injected Pine Script Overlays, HLines & Markers
+    const combinedMarkers: SeriesMarker<Time>[] = [];
+    for (const { result } of evaluatedPineScripts) {
+      if (!result.ok) continue;
+
+      for (const plot of result.plots) {
+        if (!plot.overlay || plot.data.length === 0) continue;
+        if (plot.style === 'histogram') {
+          const histSeries = chart.addSeries(HistogramSeries, {
+            color: plot.color,
+            priceLineVisible: false,
+            title: plot.title,
+          });
+          histSeries.setData(
+            plot.data.map((pt) => ({
+              time: pt.time as Time,
+              value: pt.value,
+              color: pt.color || plot.color,
+            }))
+          );
+        } else {
+          const lineSeries = chart.addSeries(LineSeries, {
+            color: plot.color,
+            lineWidth: plot.linewidth as 1 | 2 | 3 | 4,
+            lineType: plot.style === 'stepline' ? LineType.WithSteps : LineType.Simple,
+            pointMarkersVisible: plot.style === 'circles',
+            priceLineVisible: false,
+            lastValueVisible: true,
+            title: plot.title,
+          });
+          lineSeries.setData(
+            plot.data.map((pt) => ({
+              time: pt.time as Time,
+              value: pt.value,
+            }))
+          );
+        }
+      }
+
+      for (const hl of result.hlines) {
+        if (!hl.overlay) continue;
+        priceLinesRef.current.push(
+          mainSeries.createPriceLine({
+            price: hl.price,
+            color: hl.color,
+            lineWidth: 1,
+            lineStyle:
+              hl.linestyle === 'solid'
+                ? LineStyle.Solid
+                : hl.linestyle === 'dotted'
+                ? LineStyle.Dotted
+                : LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: hl.title,
+          })
+        );
+      }
+
+      for (const m of result.markers) {
+        combinedMarkers.push({
+          time: m.time as Time,
+          position: m.position,
+          shape: m.shape,
+          color: m.color,
+          text: m.text,
+        });
+      }
+    }
+
+    if (combinedMarkers.length > 0) {
+      combinedMarkers.sort((a, b) => Number(a.time) - Number(b.time));
+      markersPluginRef.current = createSeriesMarkers(mainSeries, combinedMarkers);
+    }
+
+    // 6C. Render Synced Oscillator Sub-Pane if any active Pine Script uses overlay=false
+    let oscChart: IChartApi | null = null;
+    if (hasSubPaneOscillator && oscContainerRef.current) {
+      const oscContainer = oscContainerRef.current;
+      oscChart = createChart(oscContainer, {
+        width: oscContainer.clientWidth || 700,
+        height: 155,
+        layout: {
+          background: { type: ColorType.Solid, color: '#070b14' },
+          textColor: '#94a3b8',
+          fontSize: 10,
+          fontFamily: 'Inter, system-ui, -apple-system, sans-serif',
+        },
+        grid: {
+          vertLines: { color: '#0f172a', style: LineStyle.Dotted },
+          horzLines: { color: '#0f172a', style: LineStyle.Dotted },
+        },
+        crosshair: {
+          mode: CrosshairMode.Normal,
+          vertLine: { color: '#38bdf8', width: 1, style: LineStyle.Dashed },
+          horzLine: { color: '#38bdf8', width: 1, style: LineStyle.Dashed },
+        },
+        rightPriceScale: {
+          borderColor: '#1e293b',
+          autoScale: true,
+          scaleMargins: { top: 0.12, bottom: 0.12 },
+        },
+        timeScale: {
+          borderColor: '#1e293b',
+          timeVisible: true,
+          secondsVisible: false,
+          barSpacing: 9,
+          minBarSpacing: 3,
+          rightOffset: 8,
+        },
+      });
+      oscChartRef.current = oscChart;
+
+      let firstOscSeries: ISeriesApi<any, Time> | null = null;
+      for (const { result } of evaluatedPineScripts) {
+        if (!result.ok) continue;
+        for (const plot of result.plots) {
+          if (plot.overlay || plot.data.length === 0) continue;
+          if (plot.style === 'histogram') {
+            const s = oscChart.addSeries(HistogramSeries, {
+              color: plot.color,
+              priceLineVisible: false,
+              title: plot.title,
+            });
+            s.setData(
+              plot.data.map((pt) => ({
+                time: pt.time as Time,
+                value: pt.value,
+                color: pt.value >= 0 ? '#10b981' : '#f43f5e',
+              }))
+            );
+            if (!firstOscSeries) firstOscSeries = s;
+          } else {
+            const s = oscChart.addSeries(LineSeries, {
+              color: plot.color,
+              lineWidth: plot.linewidth as 1 | 2 | 3 | 4,
+              lineType: plot.style === 'stepline' ? LineType.WithSteps : LineType.Simple,
+              priceLineVisible: false,
+              title: plot.title,
+            });
+            s.setData(plot.data.map((pt) => ({ time: pt.time as Time, value: pt.value })));
+            if (!firstOscSeries) firstOscSeries = s;
+          }
+        }
+        if (firstOscSeries) {
+          for (const hl of result.hlines) {
+            if (hl.overlay) continue;
+            firstOscSeries.createPriceLine({
+              price: hl.price,
+              color: hl.color,
+              lineWidth: 1,
+              lineStyle:
+                hl.linestyle === 'solid'
+                  ? LineStyle.Solid
+                  : hl.linestyle === 'dotted'
+                  ? LineStyle.Dotted
+                  : LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: hl.title,
+            });
+          }
+        }
+      }
+      oscChart.timeScale().fitContent();
+    }
+
     // 7. Subscribe to Crosshair Move Event (TradingView Interactive Legend)
     chart.subscribeCrosshairMove((param) => {
       if (!param || !param.time || param.point === undefined) {
@@ -653,12 +877,39 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     // Fit content on initial load
     chart.timeScale().fitContent();
 
+    // Sync timeScale between main chart & Pine oscillator sub-pane
+    let isSyncingRange = false;
+    if (oscChart) {
+      chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+        if (isSyncingRange || !range) return;
+        isSyncingRange = true;
+        try {
+          oscChart?.timeScale().setVisibleLogicalRange(range);
+        } catch {}
+        isSyncingRange = false;
+      });
+      oscChart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+        if (isSyncingRange || !range) return;
+        isSyncingRange = true;
+        try {
+          chart.timeScale().setVisibleLogicalRange(range);
+        } catch {}
+        isSyncingRange = false;
+      });
+    }
+
     // Resize observer
     const handleResize = () => {
       if (chartContainerRef.current && chartRef.current) {
         chartRef.current.applyOptions({
           width: chartContainerRef.current.clientWidth,
-          height: isFullscreen ? window.innerHeight - 130 : 450,
+          height: isFullscreen ? window.innerHeight - (hasSubPaneOscillator ? 295 : 130) : 450,
+        });
+      }
+      if (oscContainerRef.current && oscChartRef.current) {
+        oscChartRef.current.applyOptions({
+          width: oscContainerRef.current.clientWidth,
+          height: 155,
         });
       }
     };
@@ -668,9 +919,19 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
     return () => {
       resizeObserver.disconnect();
+      if (markersPluginRef.current) {
+        try {
+          markersPluginRef.current.detach();
+        } catch {}
+        markersPluginRef.current = null;
+      }
       if (chartRef.current) {
         chartRef.current.remove();
         chartRef.current = null;
+      }
+      if (oscChartRef.current) {
+        oscChartRef.current.remove();
+        oscChartRef.current = null;
       }
     };
   }, [
@@ -686,6 +947,10 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     priceLineAlerts,
     currency,
     ticker,
+    evaluatedPineScripts,
+    hasSubPaneOscillator,
+    pineSignature,
+    activePineScripts,
   ]);
 
   // TradingView Control Handlers
@@ -1058,6 +1323,20 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                 {volumeDisplayMode === 'delta' ? 'Delta' : 'Std Vol'}
               </button>
             )}
+            {onOpenPineStudio && (
+              <button
+                onClick={onOpenPineStudio}
+                className={`flex items-center gap-1 px-2.5 py-1 rounded text-[10px] font-mono font-bold whitespace-nowrap transition-all cursor-pointer ${
+                  activePineScripts.some((s) => s.enabled)
+                    ? 'bg-[#0df2c9]/20 text-[#0df2c9] border border-[#0df2c9]/40'
+                    : 'text-teal-300 hover:text-white hover:bg-[#111e33]'
+                }`}
+                title="Load Pine Script or ask AI to build & inject an indicator/strategy on chart"
+              >
+                <Sparkles className="w-3 h-3" />
+                <span>Pine AI{activePineScripts.filter((s) => s.enabled).length > 0 ? ` (${activePineScripts.filter((s) => s.enabled).length})` : ''}</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -1280,9 +1559,116 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         <div
           ref={chartContainerRef}
           className="w-full"
-          style={{ height: isFullscreen ? 'calc(100vh - 130px)' : '450px' }}
+          style={{ height: isFullscreen ? `calc(100vh - ${hasSubPaneOscillator ? 295 : 130}px)` : '450px' }}
         />
+
+        {/* Synchronized Pine Oscillator Sub-Pane (rendered when any active Pine Script sets overlay=false) */}
+        {hasSubPaneOscillator && (
+          <div className="border-t border-[#162540] bg-[#070b14] relative">
+            <div className="absolute top-1.5 left-3 z-10 pointer-events-none flex items-center gap-2 text-[10px] font-mono text-slate-400">
+              {evaluatedPineScripts
+                .filter(({ result }) => result.ok && result.plots.some((p) => !p.overlay))
+                .map(({ script, result }) => (
+                  <span key={script.id} className="text-[#0df2c9] font-semibold">
+                    {result.meta.shorttitle || script.name}
+                  </span>
+                ))}
+            </div>
+            <div ref={oscContainerRef} className="w-full" style={{ height: '155px' }} />
+          </div>
+        )}
       </div>
+
+      {/* Active Injected Pine Scripts & Strategy Telemetry Strip */}
+      {activePineScripts.length > 0 && (
+        <div className="space-y-1.5 pt-0.5">
+          {activePineScripts.map((script) => {
+            const evalEntry = evaluatedPineScripts.find((e) => e.script.id === script.id);
+            const res: PineRunResult | undefined = evalEntry?.result;
+            const metrics = res?.strategyMetrics;
+            return (
+              <div
+                key={script.id}
+                className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-[#080e18] border border-[#162540] text-xs"
+              >
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => onTogglePineScript?.(script.id)}
+                    className={`w-2.5 h-2.5 rounded-full shrink-0 cursor-pointer transition-colors ${
+                      script.enabled ? 'bg-[#0df2c9]' : 'bg-slate-600'
+                    }`}
+                    title={script.enabled ? 'Disable on chart' : 'Enable on chart'}
+                  />
+                  <span className={`font-semibold truncate ${script.enabled ? 'text-white' : 'text-slate-500'}`}>
+                    {script.name}
+                  </span>
+                  <span className="text-[11px] font-mono text-slate-400">
+                    {res?.meta.type === 'strategy' ? 'Strategy' : 'Indicator'}
+                    {res?.meta.overlay === false ? ' · Sub-pane' : ' · Overlay'}
+                  </span>
+                  {res && !res.ok && (
+                    <span className="text-[11px] font-mono text-rose-400">
+                      Error L{res.errors[0]?.line}: {res.errors[0]?.message}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums text-[11px]">
+                  {script.enabled && metrics && (
+                    <div className="flex items-center gap-3 text-slate-300">
+                      <span>
+                        Trades <strong className="text-white">{metrics.totalTrades}</strong>
+                      </span>
+                      <span>
+                        Win{' '}
+                        <strong className={metrics.winRatePct >= 50 ? 'text-emerald-400' : 'text-amber-300'}>
+                          {metrics.winRatePct.toFixed(1)}%
+                        </strong>
+                      </span>
+                      <span>
+                        Net{' '}
+                        <strong className={metrics.netProfitPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                          {metrics.netProfitPct >= 0 ? '+' : ''}
+                          {metrics.netProfitPct.toFixed(2)}%
+                        </strong>
+                      </span>
+                      <span>
+                        PF <strong className="text-teal-300">{metrics.profitFactor.toFixed(2)}</strong>
+                      </span>
+                      <span>
+                        MaxDD <strong className="text-rose-300">-{metrics.maxDrawdownPct.toFixed(2)}%</strong>
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-1.5">
+                    {onOpenPineStudio && (
+                      <button
+                        type="button"
+                        onClick={onOpenPineStudio}
+                        className="px-2 py-0.5 rounded bg-[#0f192b] hover:bg-[#172844] border border-[#1f3252] text-[10px] font-sans font-semibold text-slate-300 hover:text-white cursor-pointer"
+                      >
+                        Edit
+                      </button>
+                    )}
+                    {onRemovePineScript && (
+                      <button
+                        type="button"
+                        onClick={() => onRemovePineScript(script.id)}
+                        className="px-1.5 py-0.5 rounded text-slate-500 hover:text-rose-400 hover:bg-rose-950/30 cursor-pointer"
+                        title="Remove script from chart"
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 };
