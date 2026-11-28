@@ -67,60 +67,51 @@ const TradingViewGoldChart: React.FC<TradingViewGoldChartProps> = ({
   interval = '1',
   height = 520,
 }) => {
-  const containerRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!containerRef.current) return;
-    containerRef.current.innerHTML = '';
-
-    const widgetContainer = document.createElement('div');
-    widgetContainer.className = 'tradingview-widget-container__widget';
-    widgetContainer.style.height = '100%';
-    widgetContainer.style.width = '100%';
-    containerRef.current.appendChild(widgetContainer);
-
-    const script = document.createElement('script');
-    script.src = 'https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js';
-    script.type = 'text/javascript';
-    script.async = true;
-    script.innerHTML = JSON.stringify({
-      autosize: true,
-      symbol,
-      interval,
-      timezone: 'Etc/UTC',
-      theme: 'dark',
-      style: '1',
-      locale: 'en',
-      enable_publishing: false,
-      allow_symbol_change: true,
-      hide_top_toolbar: false,
-      hide_legend: false,
-      save_image: true,
-      calendar: false,
-      hide_volume: false,
-      studies: [
-        'STD;EMA',
-        'STD;EMA',
-        'STD;RSI',
-        'STD;Average_True_Range',
-      ],
-      support_host: 'https://www.tradingview.com',
-      backgroundColor: 'rgba(7, 11, 20, 1)',
-      gridColor: 'rgba(20, 32, 54, 0.4)',
-    });
-
-    containerRef.current.appendChild(script);
-
-    return () => {
-      if (containerRef.current) {
-        containerRef.current.innerHTML = '';
-      }
-    };
-  }, [symbol, interval]);
+  const host = typeof window !== 'undefined' ? window.location.hostname : 'localhost';
+  const pageUri = typeof window !== 'undefined' ? window.location.href : '';
+  const widgetConfig = {
+    autosize: true,
+    symbol,
+    interval,
+    timezone: 'Etc/UTC',
+    theme: 'dark',
+    style: '1',
+    locale: 'en',
+    enable_publishing: false,
+    allow_symbol_change: true,
+    hide_top_toolbar: false,
+    hide_legend: false,
+    save_image: true,
+    calendar: false,
+    hide_volume: false,
+    studies: [
+      'STD;EMA',
+      'STD;EMA',
+      'STD;RSI',
+      'STD;Average_True_Range',
+    ],
+    support_host: 'https://www.tradingview.com',
+    backgroundColor: 'rgba(7, 11, 20, 1)',
+    gridColor: 'rgba(20, 32, 54, 0.4)',
+    utm_source: host,
+    utm_medium: 'widget',
+    utm_campaign: 'advanced-chart',
+    ...(pageUri ? { 'page-uri': pageUri } : {}),
+  };
+  const iframeSrc = `https://www.tradingview-widget.com/embed-widget/advanced-chart/?locale=en#${encodeURIComponent(
+    JSON.stringify(widgetConfig)
+  )}`;
 
   return (
     <div className="w-full relative rounded-lg overflow-hidden border border-slate-800" style={{ height }}>
-      <div ref={containerRef} className="tradingview-widget-container w-full h-full" style={{ height: '100%' }} />
+      <iframe
+        key={`${symbol}_${interval}`}
+        src={iframeSrc}
+        title={`${symbol} TradingView Chart`}
+        className="w-full h-full border-0 block"
+        allowTransparency
+        scrolling="no"
+      />
     </div>
   );
 };

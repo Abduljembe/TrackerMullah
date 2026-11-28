@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, memo } from 'react';
+import React, { memo } from 'react';
 import { ExternalLink, AlertCircle, Sparkles } from 'lucide-react';
 
 interface TradingViewWidgetProps {
@@ -105,55 +105,8 @@ export const TradingViewWidget: React.FC<TradingViewWidgetProps> = memo(({
   isFullscreen = false,
   onSwitchToProRadar,
 }) => {
-  const containerRef = useRef<HTMLDivElement>(null);
   const tvSymbol = getTradingViewSymbol(ticker, market);
   const tvInterval = mapTimeframeToTvInterval(timeframe);
-
-  useEffect(() => {
-    if (!tvSymbol || !containerRef.current) return;
-
-    // Clear previous children
-    containerRef.current.innerHTML = '';
-
-    const widgetContainer = document.createElement('div');
-    widgetContainer.className = 'tradingview-widget-container__widget';
-    widgetContainer.style.height = '100%';
-    widgetContainer.style.width = '100%';
-    containerRef.current.appendChild(widgetContainer);
-
-    const script = document.createElement('script');
-    script.src = 'https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js';
-    script.type = 'text/javascript';
-    script.async = true;
-    script.innerHTML = JSON.stringify({
-      autosize: true,
-      symbol: tvSymbol,
-      interval: tvInterval,
-      timezone: 'Africa/Nairobi',
-      theme: 'dark',
-      style: '1',
-      locale: 'en',
-      enable_publishing: false,
-      allow_symbol_change: true,
-      hide_top_toolbar: false,
-      hide_legend: false,
-      save_image: true,
-      calendar: false,
-      hide_volume: false,
-      studies: ['STD;RSI'],
-      support_host: 'https://www.tradingview.com',
-      backgroundColor: 'rgba(7, 11, 20, 1)',
-      gridColor: 'rgba(20, 32, 54, 0.4)',
-    });
-
-    containerRef.current.appendChild(script);
-
-    return () => {
-      if (containerRef.current) {
-        containerRef.current.innerHTML = '';
-      }
-    };
-  }, [tvSymbol, tvInterval]);
 
   if (!tvSymbol) {
     return (
@@ -183,6 +136,36 @@ export const TradingViewWidget: React.FC<TradingViewWidgetProps> = memo(({
     );
   }
 
+  const host = typeof window !== 'undefined' ? window.location.hostname : 'localhost';
+  const pageUri = typeof window !== 'undefined' ? window.location.href : '';
+  const widgetConfig = {
+    autosize: true,
+    symbol: tvSymbol,
+    interval: tvInterval,
+    timezone: 'Africa/Nairobi',
+    theme: 'dark',
+    style: '1',
+    locale: 'en',
+    enable_publishing: false,
+    allow_symbol_change: true,
+    hide_top_toolbar: false,
+    hide_legend: false,
+    save_image: true,
+    calendar: false,
+    hide_volume: false,
+    studies: ['STD;RSI'],
+    support_host: 'https://www.tradingview.com',
+    backgroundColor: 'rgba(7, 11, 20, 1)',
+    gridColor: 'rgba(20, 32, 54, 0.4)',
+    utm_source: host,
+    utm_medium: 'widget',
+    utm_campaign: 'advanced-chart',
+    ...(pageUri ? { 'page-uri': pageUri } : {}),
+  };
+  const iframeSrc = `https://www.tradingview-widget.com/embed-widget/advanced-chart/?locale=en#${encodeURIComponent(
+    JSON.stringify(widgetConfig)
+  )}`;
+
   return (
     <div
       className="relative w-full rounded-2xl overflow-hidden border border-[#142036] bg-[#070b14] shadow-2xl"
@@ -194,9 +177,13 @@ export const TradingViewWidget: React.FC<TradingViewWidgetProps> = memo(({
         <span className="text-slate-500">({tvSymbol})</span>
       </div>
 
-      <div
-        ref={containerRef}
-        className="tradingview-widget-container w-full h-full"
+      <iframe
+        key={`${tvSymbol}_${tvInterval}`}
+        src={iframeSrc}
+        title={`${tvSymbol} TradingView Chart`}
+        className="w-full h-full border-0 block"
+        allowTransparency
+        scrolling="no"
       />
     </div>
   );

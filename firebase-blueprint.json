@@ -26,7 +26,7 @@
     },
     "UserTradingState": {
       "title": "UserTradingState",
-      "description": "Cross-device cloud state for Signal Scorecard, Paper Trading positions, closed trades, and custom EA bots",
+      "description": "Cross-device cloud state for Signal Scorecard, Paper Trading positions, closed trades, custom EA bots, Pine scripts, and chart drawings",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "maxLength": 128 },
@@ -35,6 +35,9 @@
         "closedTrades": { "type": "array" },
         "trackedSignals": { "type": "array" },
         "customBots": { "type": "array" },
+        "pineScripts": { "type": "array" },
+        "chartDrawings": { "type": "array" },
+        "pineBridgeConfig": { "type": "object" },
         "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["uid", "updatedAt"]

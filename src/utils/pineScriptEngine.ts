@@ -86,6 +86,28 @@ export interface PineScriptMeta {
   overlay: boolean;
 }
 
+export interface PineLatestSignal {
+  time: number;
+  barIndex: number;
+  action: 'BUY' | 'SELL' | 'EXIT';
+  text: string;
+  price: number;
+  stopPrice?: number;
+  limitPrice?: number;
+  isCurrentOpenBar: boolean;
+}
+
+export interface PineOptimizationCandidate {
+  rank: number;
+  overrides: Record<string, number | boolean | string>;
+  netProfitPct: number;
+  winRatePct: number;
+  profitFactor: number;
+  maxDrawdownPct: number;
+  totalTrades: number;
+  score: number;
+}
+
 export interface PineRunResult {
   ok: boolean;
   errors: PineDiagnostic[];
@@ -96,6 +118,7 @@ export interface PineRunResult {
   hlines: PineHLine[];
   markers: PineChartMarker[];
   strategyMetrics?: PineStrategyMetrics;
+  latestSignal?: PineLatestSignal;
 }
 
 export interface ActivePineScript {
@@ -1040,6 +1063,7 @@ export function compileAndRunPineScript(
   // Strategy simulation state
   const openPosRef: { current: OpenPositionState | null } = { current: null };
   const executedTrades: PineExecutedTrade[] = [];
+  let latestSignalEvent: PineLatestSignal | undefined;
 
   const getCallState = (uid: number): CallHistoryState => {
     let st = callStates.get(uid);
@@ -1928,6 +1952,31 @@ export function compileAndRunPineScript(
           color: colorStr.startsWith('#') ? colorStr : '#0df2c9',
           text: textStr.slice(0, 18),
         });
+
+        const upperText = `${textStr} ${titleExpr ? String(evalExpr(titleExpr, barIdx) || '') : ''}`.toUpperCase();
+        if (upperText.includes('BUY') || upperText.includes('LONG') || shape === 'arrowUp') {
+          latestSignalEvent = {
+            time: candles[barIdx].time,
+            barIndex: barIdx,
+            action: 'BUY',
+            text: textStr || 'BUY Signal',
+            price: candles[barIdx].close,
+            stopPrice: openPosRef.current?.stopPrice,
+            limitPrice: openPosRef.current?.limitPrice,
+            isCurrentOpenBar: false,
+          };
+        } else if (upperText.includes('SELL') || upperText.includes('SHORT') || shape === 'arrowDown') {
+          latestSignalEvent = {
+            time: candles[barIdx].time,
+            barIndex: barIdx,
+            action: 'SELL',
+            text: textStr || 'SELL Signal',
+            price: candles[barIdx].close,
+            stopPrice: openPosRef.current?.stopPrice,
+            limitPrice: openPosRef.current?.limitPrice,
+            isCurrentOpenBar: false,
+          };
+        }
       }
       return cond;
     }
@@ -1964,14 +2013,16 @@ export function compileAndRunPineScript(
       }
 
       if (!openPosRef.current) {
+        const sp = stopArg ? toNum(evalExpr(stopArg, barIdx)) : undefined;
+        const lp = limitArg ? toNum(evalExpr(limitArg, barIdx)) : undefined;
         openPosRef.current = {
           id,
           side,
           entryPrice: fillPrice,
           entryTime: candles[barIdx].time,
           entryBar: barIdx,
-          stopPrice: stopArg ? toNum(evalExpr(stopArg, barIdx)) : undefined,
-          limitPrice: limitArg ? toNum(evalExpr(limitArg, barIdx)) : undefined,
+          stopPrice: sp !== undefined && Number.isFinite(sp) ? sp : undefined,
+          limitPrice: lp !== undefined && Number.isFinite(lp) ? lp : undefined,
         };
         markers.push({
           time: candles[barIdx].time,
@@ -1980,6 +2031,16 @@ export function compileAndRunPineScript(
           color: side === 'LONG' ? '#10b981' : '#f43f5e',
           text: side === 'LONG' ? `BUY ${id}` : `SELL ${id}`,
         });
+        latestSignalEvent = {
+          time: candles[barIdx].time,
+          barIndex: barIdx,
+          action: side === 'LONG' ? 'BUY' : 'SELL',
+          text: `${side === 'LONG' ? 'BUY' : 'SELL'} ${id}`,
+          price: fillPrice,
+          stopPrice: openPosRef.current.stopPrice,
+          limitPrice: openPosRef.current.limitPrice,
+          isCurrentOpenBar: false,
+        };
       }
       return true;
     }
@@ -2016,6 +2077,10 @@ export function compileAndRunPineScript(
               openPos.side === 'LONG' ? openPos.entryPrice + ticks : openPos.entryPrice - ticks;
           }
         }
+        if (latestSignalEvent && latestSignalEvent.barIndex === openPos.entryBar) {
+          latestSignalEvent.stopPrice = openPos.stopPrice;
+          latestSignalEvent.limitPrice = openPos.limitPrice;
+        }
       }
       return true;
     }
@@ -2049,6 +2114,14 @@ export function compileAndRunPineScript(
           color: pnlPct >= 0 ? '#0df2c9' : '#fbbf24',
           text: `EXIT ${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(1)}%`,
         });
+        latestSignalEvent = {
+          time: candles[barIdx].time,
+          barIndex: barIdx,
+          action: 'EXIT',
+          text: `EXIT ${openPos.id}`,
+          price: fillPrice,
+          isCurrentOpenBar: false,
+        };
         openPosRef.current = null;
       }
       return true;
@@ -2385,6 +2458,13 @@ export function compileAndRunPineScript(
   // Sort markers ascending by timestamp (required by lightweight-charts)
   markers.sort((a, b) => a.time - b.time);
 
+  if (latestSignalEvent) {
+    latestSignalEvent = {
+      ...latestSignalEvent,
+      isCurrentOpenBar: latestSignalEvent.barIndex >= candles.length - 2,
+    };
+  }
+
   return {
     ok: true,
     errors: [],
@@ -2395,5 +2475,157 @@ export function compileAndRunPineScript(
     hlines: hlinesList,
     markers,
     strategyMetrics,
+    latestSignal: latestSignalEvent,
   };
+}
+
+/**
+ * Deterministic, bounded parameter sweep over numeric input.int / input.float parameters.
+ * Evaluates up to maxEvaluations parameter sets cleanly in ~40ms and ranks by Profit Factor,
+ * Net Return %, Win Rate %, and Drawdown penalty.
+ */
+export function optimizePineScriptParameters(
+  code: string,
+  candles: Candle[],
+  baseOverrides?: Record<string, number | boolean | string>,
+  maxEvaluations = 36
+): PineOptimizationCandidate[] {
+  if (!candles || candles.length < 20) return [];
+  const baseline = compileAndRunPineScript(code, candles, baseOverrides);
+  if (!baseline.ok || !baseline.strategyMetrics) return [];
+
+  const numericInputs = baseline.inputs.filter(
+    (inp) => (inp.inputType === 'int' || inp.inputType === 'float') && typeof inp.defaultValue === 'number'
+  );
+  if (numericInputs.length === 0) {
+    return [
+      {
+        rank: 1,
+        overrides: { ...(baseOverrides || {}) },
+        netProfitPct: baseline.strategyMetrics.netProfitPct,
+        winRatePct: baseline.strategyMetrics.winRatePct,
+        profitFactor: baseline.strategyMetrics.profitFactor,
+        maxDrawdownPct: baseline.strategyMetrics.maxDrawdownPct,
+        totalTrades: baseline.strategyMetrics.totalTrades,
+        score: baseline.strategyMetrics.netProfitPct,
+      },
+    ];
+  }
+
+  const targetInputs = numericInputs.slice(0, 3);
+  const buildValues = (inp: PineInputDef): number[] => {
+    const baseVal =
+      typeof baseOverrides?.[inp.key] === 'number'
+        ? (baseOverrides[inp.key] as number)
+        : Number(inp.defaultValue);
+    const minVal = typeof inp.min === 'number' ? inp.min : inp.inputType === 'int' ? 2 : 0.2;
+    const maxVal = typeof inp.max === 'number' ? inp.max : Math.max(minVal + 5, baseVal * 2.2);
+    const step = inp.step ?? (inp.inputType === 'float' ? 0.25 : 1);
+
+    const factors = [0.65, 0.85, 1.0, 1.25, 1.5];
+    const vals = new Set<number>();
+    for (const f of factors) {
+      let candidate = baseVal * f;
+      if (inp.inputType === 'int') {
+        candidate = Math.round(candidate);
+      } else {
+        const inv = step > 0 ? Math.round(1 / step) : 10;
+        candidate = Math.round(candidate * Math.max(1, inv)) / Math.max(1, inv);
+      }
+      candidate = Math.max(minVal, Math.min(maxVal, candidate));
+      vals.add(Number(candidate.toFixed(4)));
+    }
+    return Array.from(vals).sort((a, b) => a - b);
+  };
+
+  const grids = targetInputs.map((inp) => ({
+    key: inp.key,
+    values: buildValues(inp),
+  }));
+
+  // Build candidate override combinations bounded by maxEvaluations
+  const candidateConfigs: Array<Record<string, number | boolean | string>> = [];
+  const seenKeys = new Set<string>();
+  const pushConfig = (cfg: Record<string, number | boolean | string>) => {
+    if (candidateConfigs.length >= maxEvaluations) return;
+    const sig = JSON.stringify(cfg);
+    if (seenKeys.has(sig)) return;
+    seenKeys.add(sig);
+    candidateConfigs.push(cfg);
+  };
+
+  pushConfig({ ...(baseOverrides || {}) });
+
+  if (grids.length === 1) {
+    for (const v of grids[0].values) {
+      pushConfig({ ...(baseOverrides || {}), [grids[0].key]: v });
+    }
+  } else if (grids.length === 2) {
+    for (const v0 of grids[0].values) {
+      for (const v1 of grids[1].values) {
+        pushConfig({ ...(baseOverrides || {}), [grids[0].key]: v0, [grids[1].key]: v1 });
+      }
+    }
+  } else {
+    // 3 inputs: evaluate focal grid + 1D coordinate variations around base
+    const g0 = grids[0].values;
+    const g1 = grids[1].values;
+    const g2 = grids[2].values;
+    const pickSubset = (arr: number[]) =>
+      arr.length <= 3 ? arr : [arr[0], arr[Math.floor(arr.length / 2)], arr[arr.length - 1]];
+    for (const v0 of pickSubset(g0)) {
+      for (const v1 of pickSubset(g1)) {
+        for (const v2 of pickSubset(g2)) {
+          pushConfig({
+            ...(baseOverrides || {}),
+            [grids[0].key]: v0,
+            [grids[1].key]: v1,
+            [grids[2].key]: v2,
+          });
+        }
+      }
+    }
+    // Fill remaining slots with 1D sweeps
+    for (const g of grids) {
+      for (const v of g.values) {
+        pushConfig({ ...(baseOverrides || {}), [g.key]: v });
+      }
+    }
+  }
+
+  const scored: PineOptimizationCandidate[] = [];
+  for (const overrides of candidateConfigs) {
+    const run = compileAndRunPineScript(code, candles, overrides);
+    if (!run.ok || !run.strategyMetrics) continue;
+    const m = run.strategyMetrics;
+    const tradeBonus =
+      m.totalTrades === 0
+        ? -1000
+        : m.totalTrades >= 3
+        ? Math.min(8, m.totalTrades * 0.6)
+        : m.totalTrades * 1.5;
+    const score =
+      m.netProfitPct * 1.4 +
+      Math.min(5, m.profitFactor) * 10 +
+      (m.winRatePct - 50) * 0.25 -
+      m.maxDrawdownPct * 1.1 +
+      tradeBonus;
+
+    scored.push({
+      rank: 0,
+      overrides,
+      netProfitPct: m.netProfitPct,
+      winRatePct: m.winRatePct,
+      profitFactor: m.profitFactor,
+      maxDrawdownPct: m.maxDrawdownPct,
+      totalTrades: m.totalTrades,
+      score,
+    });
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, 8).map((item, idx) => ({
+    ...item,
+    rank: idx + 1,
+  }));
 }

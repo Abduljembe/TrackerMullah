@@ -55,7 +55,20 @@ import { useFinance } from '../../context/FinanceContext.tsx';
 import { InvestmentItem } from '../../types/finance.ts';
 import { CandlestickChart, ChartStyleType } from '../common/CandlestickChart.tsx';
 import { PineScriptStudio } from '../common/PineScriptStudio.tsx';
-import { ActivePineScript } from '../../utils/pineScriptEngine.ts';
+import { ActivePineScript, compileAndRunPineScript } from '../../utils/pineScriptEngine.ts';
+import {
+  PINE_BRIDGE_UPDATED_EVENT,
+  PineBridgeConfig,
+  PineScannerHit,
+  executePineSignalToPaper,
+  loadPineBridgeConfig,
+  scanWatchlistWithPineScripts,
+} from '../../utils/pineSignalBridge.ts';
+import {
+  PINE_BRIDGE_HYDRATED_EVENT,
+  PINE_SCRIPTS_HYDRATED_EVENT,
+  scheduleTradingCloudPush,
+} from '../../utils/tradingCloudSync.ts';
 import { TradingViewWidget } from '../common/TradingViewWidget.tsx';
 import { PaperTradingDesk, PrefillOrderData } from '../common/PaperTradingDesk.tsx';
 import { ChartScreenshotAnalyzerModal } from '../common/ChartScreenshotAnalyzerModal.tsx';
@@ -1718,9 +1731,6 @@ export const StockRadarView: React.FC = () => {
   const macroContext = useMemo(() => extractMacroCorrelationContext(liveTvQuotes), [liveTvQuotes]);
   const radarNewsGuard = useNewsGuard(selectedStock.ticker, 30);
 
-  // Dual Chart Mode: Entire Forex, Metals, Indices & US use 'tradingview' live feed. NSE stocks or charts with active Pine Scripts use 'radar'.
-  const [chartViewMode, setChartViewMode] = useState<'radar' | 'tradingview'>('tradingview');
-
   const [activePineScripts, setActivePineScripts] = useState<ActivePineScript[]>(() => {
     try {
       const saved = localStorage.getItem('njia_active_pine_scripts');
@@ -1732,11 +1742,42 @@ export const StockRadarView: React.FC = () => {
     return [];
   });
 
+  // Dual Chart Mode: Entire Forex, Metals, Indices & US use 'tradingview' live feed. NSE stocks or charts with active Pine Scripts use 'radar'.
+  const [chartViewMode, setChartViewMode] = useState<'radar' | 'tradingview'>(() =>
+    selectedStock.market === 'NSE' || activePineScripts.some((s) => s.enabled) ? 'radar' : 'tradingview'
+  );
+
+  const [pineBridgeConfig, setPineBridgeConfig] = useState<PineBridgeConfig>(() => loadPineBridgeConfig());
+  const [pineScannerHits, setPineScannerHits] = useState<PineScannerHit[]>([]);
+  const lastAlertedHitsRef = useRef<Set<string>>(new Set());
+
   useEffect(() => {
     try {
       localStorage.setItem('njia_active_pine_scripts', JSON.stringify(activePineScripts));
+      scheduleTradingCloudPush();
     } catch {}
   }, [activePineScripts]);
+
+  useEffect(() => {
+    const reloadScripts = () => {
+      try {
+        const saved = localStorage.getItem('njia_active_pine_scripts');
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (Array.isArray(parsed)) setActivePineScripts(parsed);
+        }
+      } catch {}
+    };
+    const reloadBridge = () => setPineBridgeConfig(loadPineBridgeConfig());
+    window.addEventListener(PINE_SCRIPTS_HYDRATED_EVENT, reloadScripts);
+    window.addEventListener(PINE_BRIDGE_UPDATED_EVENT, reloadBridge);
+    window.addEventListener(PINE_BRIDGE_HYDRATED_EVENT, reloadBridge);
+    return () => {
+      window.removeEventListener(PINE_SCRIPTS_HYDRATED_EVENT, reloadScripts);
+      window.removeEventListener(PINE_BRIDGE_UPDATED_EVENT, reloadBridge);
+      window.removeEventListener(PINE_BRIDGE_HYDRATED_EVENT, reloadBridge);
+    };
+  }, []);
 
   const hasEnabledPineScript = useMemo(
     () => activePineScripts.some((s) => s.enabled),
@@ -2546,6 +2587,84 @@ Summary: ${sig.summary}`;
     currentTvQuote ? currentTvQuote.changePercent : selectedStock.changePercent;
   const currentDisplayChangeValue =
     currentTvQuote ? currentTvQuote.changeValue : selectedStock.changeValue;
+
+  // Pine-to-Paper Auto-Execution Bridge (#3)
+  useEffect(() => {
+    if (!pineBridgeConfig.autoPaperEnabled || activeCandles.length < 20) return;
+    const enabledScripts = activePineScripts.filter((s) => s.enabled);
+    if (enabledScripts.length === 0) return;
+
+    for (const script of enabledScripts) {
+      const evalRes = compileAndRunPineScript(script.code, activeCandles, script.inputOverrides);
+      if (!evalRes.ok || !evalRes.latestSignal || !evalRes.latestSignal.isCurrentOpenBar) continue;
+      if (evalRes.latestSignal.action === 'EXIT') continue;
+
+      const execRes = executePineSignalToPaper({
+        ticker: selectedStock.ticker,
+        timeframe,
+        candles: activeCandles,
+        scriptId: script.id,
+        scriptName: script.name,
+        signal: evalRes.latestSignal,
+        forceManual: false,
+      });
+      if (execRes.opened && pineBridgeConfig.autoAlertEnabled) {
+        playAlertChime();
+      }
+    }
+  }, [
+    pineBridgeConfig.autoPaperEnabled,
+    pineBridgeConfig.autoAlertEnabled,
+    activePineScripts,
+    activeCandles,
+    selectedStock.ticker,
+    timeframe,
+  ]);
+
+  // Background Watchlist Auto-Scanner (#1)
+  useEffect(() => {
+    const enabledScripts = activePineScripts.filter((s) => s.enabled);
+    if (enabledScripts.length === 0 || pineBridgeConfig.watchlist.length === 0) return;
+
+    let cancelled = false;
+    const runScan = async () => {
+      const hits = await scanWatchlistWithPineScripts({
+        watchlist: pineBridgeConfig.watchlist,
+        scripts: enabledScripts,
+        timeframe,
+      });
+      if (cancelled) return;
+      setPineScannerHits(hits);
+
+      const newFreshHits = hits.filter((h) => h.isFreshBar && !lastAlertedHitsRef.current.has(h.id));
+      if (newFreshHits.length > 0) {
+        newFreshHits.forEach((h) => lastAlertedHitsRef.current.add(h.id));
+        if (pineBridgeConfig.autoAlertEnabled) {
+          playAlertChime();
+          if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+            const top = newFreshHits[0];
+            try {
+              new Notification(`Pine Signal: ${top.ticker} ${top.action}`, {
+                body: `${top.scriptName} @ ${top.price} (${top.timeframe})`,
+              });
+            } catch {}
+          }
+        }
+      }
+    };
+
+    const timer = setInterval(runScan, Math.max(15000, pineBridgeConfig.scannerIntervalSec * 1000));
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [
+    activePineScripts,
+    pineBridgeConfig.watchlist,
+    pineBridgeConfig.scannerIntervalSec,
+    pineBridgeConfig.autoAlertEnabled,
+    timeframe,
+  ]);
 
   // Fast Pro Trading Hotkeys: Shift+B (Buy), Shift+S (Sell), Shift+R (Refresh Quotes)
   useEffect(() => {
@@ -4326,6 +4445,17 @@ Summary: ${sig.summary}`;
                 onToggleScript={handleTogglePineScript}
                 onRemoveScript={handleRemovePineScript}
                 onUpdateScriptOverrides={handleUpdatePineOverrides}
+                scannerHits={pineScannerHits}
+                onScannerHitsChange={setPineScannerHits}
+                onSelectTicker={(sym) => {
+                  const match = FEATURED_ASSETS.find(
+                    (a) => a.ticker.toUpperCase() === sym.toUpperCase()
+                  );
+                  if (match) {
+                    setSelectedStock(match);
+                    setChartViewMode('radar');
+                  }
+                }}
               />
             )}
           </div>

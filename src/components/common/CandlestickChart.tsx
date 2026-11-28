@@ -50,6 +50,10 @@ import {
   Clock,
   Sparkles,
   Info,
+  MousePointer,
+  Minus,
+  Undo2,
+  Target,
 } from 'lucide-react';
 
 import {
@@ -61,6 +65,17 @@ import {
   PineRunResult,
   compileAndRunPineScript,
 } from '../../utils/pineScriptEngine.ts';
+import {
+  ChartDrawingItem,
+  ChartDrawingPoint,
+  DrawingToolMode,
+  CHART_DRAWINGS_UPDATED_EVENT,
+  addChartDrawing,
+  clearChartDrawingsForTicker,
+  loadChartDrawingsForTicker,
+  removeChartDrawing,
+} from '../../utils/chartDrawings.ts';
+import { CHART_DRAWINGS_HYDRATED_EVENT } from '../../utils/tradingCloudSync.ts';
 
 export type ChartStyleType = 'candles' | 'hollow' | 'line' | 'area' | 'bars';
 
@@ -140,6 +155,54 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const [showBollinger, setShowBollinger] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [priceLineAlerts, setPriceLineAlerts] = useState<number[]>([]);
+
+  // Interactive Chart Drawing Tools state (persisted per ticker & synced in Firestore)
+  const [activeDrawingTool, setActiveDrawingTool] = useState<DrawingToolMode>('cursor');
+  const [pendingDrawPoint, setPendingDrawPoint] = useState<ChartDrawingPoint | null>(null);
+  const [chartDrawings, setChartDrawings] = useState<ChartDrawingItem[]>(() =>
+    loadChartDrawingsForTicker(ticker)
+  );
+  const drawingToolRef = useRef<DrawingToolMode>('cursor');
+  const pendingPointRef = useRef<ChartDrawingPoint | null>(null);
+  const candlesRef = useRef<Candle[]>(candles);
+
+  useEffect(() => {
+    drawingToolRef.current = activeDrawingTool;
+  }, [activeDrawingTool]);
+
+  useEffect(() => {
+    pendingPointRef.current = pendingDrawPoint;
+  }, [pendingDrawPoint]);
+
+  useEffect(() => {
+    candlesRef.current = candles;
+  }, [candles]);
+
+  useEffect(() => {
+    setChartDrawings(loadChartDrawingsForTicker(ticker));
+    setPendingDrawPoint(null);
+  }, [ticker]);
+
+  useEffect(() => {
+    const reload = () => setChartDrawings(loadChartDrawingsForTicker(ticker));
+    window.addEventListener(CHART_DRAWINGS_UPDATED_EVENT, reload);
+    window.addEventListener(CHART_DRAWINGS_HYDRATED_EVENT, reload);
+    return () => {
+      window.removeEventListener(CHART_DRAWINGS_UPDATED_EVENT, reload);
+      window.removeEventListener(CHART_DRAWINGS_HYDRATED_EVENT, reload);
+    };
+  }, [ticker]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPendingDrawPoint(null);
+        setActiveDrawingTool('cursor');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   useEffect(() => {
     if (preferredChartStyle) {
@@ -232,6 +295,10 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       .join('|');
   }, [activePineScripts]);
 
+  const drawingsSignature = useMemo(() => {
+    return chartDrawings.map((d) => `${d.id}:${d.createdAt}`).join('|');
+  }, [chartDrawings]);
+
   // Track previous params to detect if we can do an in-place candle tick update
   const prevTickerRef = useRef(ticker);
   const prevTfRef = useRef(timeframe);
@@ -240,12 +307,13 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const prevVolModeRef = useRef(volumeDisplayMode);
   const prevObOverlayRef = useRef(showOrderFlowOverlay);
   const prevPineSigRef = useRef(pineSignature);
+  const prevDrawSigRef = useRef(drawingsSignature);
 
   // Main Chart Initialization
   useEffect(() => {
     if (!chartContainerRef.current) return;
 
-    // Check if this is a live tick update (same ticker, timeframe, style, overlay, pine scripts, and candle length)
+    // Check if this is a live tick update (same ticker, timeframe, style, overlay, pine scripts, drawings, and candle length)
     const isLiveTick =
       chartRef.current &&
       mainSeriesRef.current &&
@@ -255,6 +323,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       prevVolModeRef.current === volumeDisplayMode &&
       prevObOverlayRef.current === showOrderFlowOverlay &&
       prevPineSigRef.current === pineSignature &&
+      prevDrawSigRef.current === drawingsSignature &&
       activePineScripts.filter((s) => s.enabled).length === 0 &&
       prevCandleLenRef.current === candles.length &&
       candles.length > 0;
@@ -265,6 +334,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     prevVolModeRef.current = volumeDisplayMode;
     prevObOverlayRef.current = showOrderFlowOverlay;
     prevPineSigRef.current = pineSignature;
+    prevDrawSigRef.current = drawingsSignature;
     prevCandleLenRef.current = candles.length;
 
     if (isLiveTick && mainSeriesRef.current) {
@@ -734,6 +804,104 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       markersPluginRef.current = createSeriesMarkers(mainSeries, combinedMarkers);
     }
 
+    // 6D. Render Persistent Interactive Chart Drawings (H-Lines, Trendlines, Fib Retracements, R:R Boxes)
+    const roundPrice = (v: number) => Number(v.toFixed(isSmallPipPrice ? 4 : v >= 100 ? 2 : 3));
+    for (const drawing of chartDrawings) {
+      if (drawing.type === 'hline') {
+        priceLinesRef.current.push(
+          mainSeries.createPriceLine({
+            price: drawing.p1.price,
+            color: drawing.color || '#38bdf8',
+            lineWidth: 2,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: drawing.label || `S/R ${roundPrice(drawing.p1.price)}`,
+          })
+        );
+      } else if (drawing.type === 'trendline' && drawing.p2) {
+        const pts = [drawing.p1, drawing.p2].sort((a, b) => a.time - b.time);
+        const t1 = pts[0].time;
+        const t2 = pts[1].time <= t1 ? t1 + 60 : pts[1].time;
+        const tlSeries = chart.addSeries(LineSeries, {
+          color: drawing.color || '#f59e0b',
+          lineWidth: 2,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          title: 'Trendline',
+        });
+        tlSeries.setData([
+          { time: t1 as Time, value: pts[0].price },
+          { time: t2 as Time, value: pts[1].price },
+        ]);
+      } else if (drawing.type === 'fib' && drawing.p2) {
+        const hi = Math.max(drawing.p1.price, drawing.p2.price);
+        const lo = Math.min(drawing.p1.price, drawing.p2.price);
+        const span = hi - lo;
+        if (span > 0) {
+          const fibRatios = [
+            { r: 0, label: '0%', color: '#94a3b8' },
+            { r: 0.236, label: '23.6%', color: '#38bdf8' },
+            { r: 0.382, label: '38.2%', color: '#38bdf8' },
+            { r: 0.5, label: '50.0%', color: '#f59e0b' },
+            { r: 0.618, label: '61.8%', color: '#0df2c9' },
+            { r: 0.786, label: '78.6%', color: '#a855f7' },
+            { r: 1, label: '100%', color: '#94a3b8' },
+          ];
+          for (const fib of fibRatios) {
+            const lvl = hi - span * fib.r;
+            priceLinesRef.current.push(
+              mainSeries.createPriceLine({
+                price: lvl,
+                color: fib.color,
+                lineWidth: fib.r === 0.618 || fib.r === 0.5 ? 2 : 1,
+                lineStyle: fib.r === 0 || fib.r === 1 ? LineStyle.Solid : LineStyle.Dotted,
+                axisLabelVisible: true,
+                title: `Fib ${fib.label}`,
+              })
+            );
+          }
+        }
+      } else if (drawing.type === 'rr_long' || drawing.type === 'rr_short') {
+        const entry = drawing.p1.price;
+        const sl = drawing.stopPrice;
+        const tp = drawing.targetPrice;
+        priceLinesRef.current.push(
+          mainSeries.createPriceLine({
+            price: entry,
+            color: '#38bdf8',
+            lineWidth: 2,
+            lineStyle: LineStyle.Solid,
+            axisLabelVisible: true,
+            title: `${drawing.type === 'rr_long' ? 'LONG' : 'SHORT'} Entry`,
+          })
+        );
+        if (typeof sl === 'number' && Number.isFinite(sl)) {
+          priceLinesRef.current.push(
+            mainSeries.createPriceLine({
+              price: sl,
+              color: '#f43f5e',
+              lineWidth: 2,
+              lineStyle: LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: 'SL (-1R)',
+            })
+          );
+        }
+        if (typeof tp === 'number' && Number.isFinite(tp)) {
+          priceLinesRef.current.push(
+            mainSeries.createPriceLine({
+              price: tp,
+              color: '#10b981',
+              lineWidth: 2,
+              lineStyle: LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: 'TP (+2R)',
+            })
+          );
+        }
+      }
+    }
+
     // 6C. Render Synced Oscillator Sub-Pane if any active Pine Script uses overlay=false
     let oscChart: IChartApi | null = null;
     if (hasSubPaneOscillator && oscContainerRef.current) {
@@ -874,6 +1042,94 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       }
     });
 
+    // 7B. Subscribe to Interactive Chart Click for Drawing Tools
+    chart.subscribeClick((param) => {
+      const tool = drawingToolRef.current;
+      if (tool === 'cursor' || !param.point || !mainSeriesRef.current || candlesRef.current.length === 0) {
+        return;
+      }
+      const clickedPrice = mainSeriesRef.current.coordinateToPrice(param.point.y);
+      if (clickedPrice === null || !Number.isFinite(clickedPrice)) return;
+
+      let clickedTime = typeof param.time === 'number' ? param.time : NaN;
+      if (!Number.isFinite(clickedTime)) {
+        const tCoord = chart.timeScale().coordinateToTime(param.point.x);
+        if (typeof tCoord === 'number') clickedTime = tCoord;
+      }
+      if (!Number.isFinite(clickedTime)) {
+        clickedTime = candlesRef.current[candlesRef.current.length - 1].time;
+      }
+
+      const pt: ChartDrawingPoint = { time: clickedTime, price: Number(clickedPrice) };
+      const pDigits = clickedPrice < 10 ? 4 : clickedPrice >= 100 ? 2 : 3;
+
+      if (tool === 'hline') {
+        const created: ChartDrawingItem = {
+          id: `draw_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          ticker,
+          type: 'hline',
+          p1: pt,
+          label: `S/R ${clickedPrice.toFixed(pDigits)}`,
+          color: '#38bdf8',
+          createdAt: Date.now(),
+        };
+        addChartDrawing(created);
+        setChartDrawings(loadChartDrawingsForTicker(ticker));
+        setActiveDrawingTool('cursor');
+        return;
+      }
+
+      if (tool === 'rr_long' || tool === 'rr_short') {
+        const recent = candlesRef.current.slice(-15);
+        let trSum = 0;
+        for (let i = 1; i < recent.length; i++) {
+          const cur = recent[i];
+          const prev = recent[i - 1];
+          trSum += Math.max(cur.high - cur.low, Math.abs(cur.high - prev.close), Math.abs(cur.low - prev.close));
+        }
+        const atr = recent.length > 1 ? trSum / (recent.length - 1) : Math.max(clickedPrice * 0.005, 0.0005);
+        const risk = atr * 1.25;
+        const isLong = tool === 'rr_long';
+        const stopPrice = Number((isLong ? clickedPrice - risk : clickedPrice + risk).toFixed(pDigits));
+        const targetPrice = Number((isLong ? clickedPrice + risk * 2 : clickedPrice - risk * 2).toFixed(pDigits));
+
+        const created: ChartDrawingItem = {
+          id: `draw_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          ticker,
+          type: tool,
+          p1: pt,
+          stopPrice,
+          targetPrice,
+          createdAt: Date.now(),
+        };
+        addChartDrawing(created);
+        setChartDrawings(loadChartDrawingsForTicker(ticker));
+        setActiveDrawingTool('cursor');
+        return;
+      }
+
+      if (tool === 'trendline' || tool === 'fib') {
+        const p1 = pendingPointRef.current;
+        if (!p1) {
+          setPendingDrawPoint(pt);
+          return;
+        }
+        const created: ChartDrawingItem = {
+          id: `draw_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          ticker,
+          type: tool,
+          p1,
+          p2: pt,
+          color: tool === 'trendline' ? '#f59e0b' : '#0df2c9',
+          createdAt: Date.now(),
+        };
+        addChartDrawing(created);
+        setChartDrawings(loadChartDrawingsForTicker(ticker));
+        setPendingDrawPoint(null);
+        setActiveDrawingTool('cursor');
+      }
+    });
+
     // Fit content on initial load
     chart.timeScale().fitContent();
 
@@ -951,6 +1207,8 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     hasSubPaneOscillator,
     pineSignature,
     activePineScripts,
+    chartDrawings,
+    drawingsSignature,
   ]);
 
   // TradingView Control Handlers
@@ -1459,6 +1717,93 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           >
             {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
           </button>
+        </div>
+      </div>
+
+      {/* Interactive Chart Drawing Tools Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-[#070d17] border border-[#142036] text-[11px]">
+        <div className="flex flex-wrap items-center gap-1">
+          <span className="text-[10px] font-mono uppercase tracking-wider text-slate-500 mr-1.5">
+            Draw Tools
+          </span>
+          {(
+            [
+              { id: 'cursor', label: 'Cursor', icon: MousePointer, title: 'Pan & Crosshair (Esc)' },
+              { id: 'hline', label: 'H-Line', icon: Minus, title: 'Click chart to place Horizontal S/R Level' },
+              { id: 'trendline', label: 'Trendline', icon: TrendingUp, title: 'Click 2 points to draw Trendline' },
+              { id: 'fib', label: 'Fib 0–1', icon: Sliders, title: 'Click Swing High & Swing Low for Fibonacci levels' },
+              { id: 'rr_long', label: 'Long R:R', icon: Target, title: 'Click Entry price to plot 1:2 Long Entry / SL / TP' },
+              { id: 'rr_short', label: 'Short R:R', icon: Target, title: 'Click Entry price to plot 1:2 Short Entry / SL / TP' },
+            ] as const
+          ).map((tool) => {
+            const Icon = tool.icon;
+            const isActive = activeDrawingTool === tool.id;
+            return (
+              <button
+                key={tool.id}
+                type="button"
+                onClick={() => {
+                  setActiveDrawingTool(tool.id);
+                  setPendingDrawPoint(null);
+                }}
+                title={tool.title}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md font-mono font-semibold transition-colors cursor-pointer ${
+                  isActive
+                    ? tool.id === 'rr_short'
+                      ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                      : 'bg-teal-500/20 text-[#0df2c9] border border-teal-500/40'
+                    : 'text-slate-400 hover:text-white hover:bg-[#0f1829]'
+                }`}
+              >
+                <Icon className="w-3 h-3" />
+                <span>{tool.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-2">
+          {activeDrawingTool !== 'cursor' && (
+            <span className="text-[10px] font-mono text-amber-300">
+              {pendingDrawPoint
+                ? 'Click 2nd anchor point on canvas (Esc to cancel)'
+                : activeDrawingTool === 'trendline' || activeDrawingTool === 'fib'
+                ? 'Click 1st anchor point on canvas'
+                : 'Click price level on canvas to place'}
+            </span>
+          )}
+
+          {chartDrawings.length > 0 && (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  const latest = chartDrawings[0];
+                  if (latest) {
+                    removeChartDrawing(latest.id);
+                    setChartDrawings(loadChartDrawingsForTicker(ticker));
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#0e1726] hover:bg-[#16243b] border border-[#1b2b45] text-[10px] text-slate-300 cursor-pointer"
+                title="Remove last drawing"
+              >
+                <Undo2 className="w-3 h-3" />
+                <span>Undo</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  clearChartDrawingsForTicker(ticker);
+                  setChartDrawings([]);
+                }}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#0e1726] hover:bg-rose-950/40 border border-[#1b2b45] text-[10px] text-slate-300 hover:text-rose-300 cursor-pointer"
+                title={`Clear all ${chartDrawings.length} drawings for ${ticker}`}
+              >
+                <Trash2 className="w-3 h-3" />
+                <span className="tabular-nums">Clear ({chartDrawings.length})</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
 

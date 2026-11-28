@@ -2,17 +2,39 @@ import { doc, getDoc, onSnapshot, setDoc, Unsubscribe } from 'firebase/firestore
 import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
 
 export const CLOUD_TRADING_HYDRATED_EVENT = 'mullah-cloud-trading-hydrated';
+export const PINE_SCRIPTS_HYDRATED_EVENT = 'njia-pine-scripts-hydrated';
+export const CHART_DRAWINGS_HYDRATED_EVENT = 'njia-chart-drawings-hydrated';
+export const PINE_BRIDGE_HYDRATED_EVENT = 'njia-pine-bridge-hydrated';
 
 const SCORECARD_KEY = 'mullah_signal_scorecard_v1';
 const PAPER_BALANCE_KEY = 'njia_paper_balance';
 const PAPER_POSITIONS_KEY = 'njia_paper_positions';
 const PAPER_TRADES_KEY = 'njia_paper_trades';
 const CUSTOM_BOTS_KEY = 'njia_custom_scalping_eas';
+const PINE_SCRIPTS_KEY = 'njia_active_pine_scripts';
+const CHART_DRAWINGS_KEY = 'njia_chart_drawings';
+const PINE_BRIDGE_CONFIG_KEY = 'njia_pine_bridge_config';
 
 let pushTimer: ReturnType<typeof setTimeout> | null = null;
 let lastHydratedUid: string | null = null;
 let activeUnsubscribe: Unsubscribe | null = null;
 let lastPushedUpdatedAt = '';
+
+function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefinedDeep(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
 
 function readJsonArray<T>(key: string): T[] {
   try {
@@ -22,6 +44,29 @@ function readJsonArray<T>(key: string): T[] {
     return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];
+  }
+}
+
+function readSanitizedBridgeConfig(): Record<string, unknown> | undefined {
+  try {
+    const raw = localStorage.getItem(PINE_BRIDGE_CONFIG_KEY);
+    if (!raw) return undefined;
+    const obj = JSON.parse(raw);
+    if (!obj || typeof obj !== 'object') return undefined;
+    const watchlist = Array.isArray(obj.watchlist)
+      ? obj.watchlist.map((x: unknown) => String(x || '').trim().toUpperCase()).filter(Boolean).slice(0, 20)
+      : [];
+    const secNum = Number(obj.scannerIntervalSec);
+    const scannerIntervalSec =
+      Number.isFinite(secNum) && secNum >= 15 && secNum <= 600 ? Math.round(secNum) : 60;
+    return {
+      autoPaperEnabled: Boolean(obj.autoPaperEnabled),
+      autoAlertEnabled: obj.autoAlertEnabled === undefined ? true : Boolean(obj.autoAlertEnabled),
+      scannerIntervalSec,
+      watchlist,
+    };
+  } catch {
+    return undefined;
   }
 }
 
@@ -73,10 +118,41 @@ function applyCloudTradingSnapshot(data: Record<string, unknown>, preferRemote =
     localStorage.setItem(CUSTOM_BOTS_KEY, JSON.stringify(mergedBots));
   }
 
+  let pineUpdated = false;
+  if (Array.isArray(data.pineScripts)) {
+    const localScripts = readJsonArray<Record<string, unknown>>(PINE_SCRIPTS_KEY);
+    const mergedScripts = preferRemote
+      ? data.pineScripts.slice(0, 30)
+      : mergeById(data.pineScripts, localScripts, 30);
+    localStorage.setItem(PINE_SCRIPTS_KEY, JSON.stringify(mergedScripts));
+    pineUpdated = true;
+  }
+
+  let drawingsUpdated = false;
+  if (Array.isArray(data.chartDrawings)) {
+    const localDrawings = readJsonArray<Record<string, unknown>>(CHART_DRAWINGS_KEY);
+    const mergedDrawings = preferRemote
+      ? data.chartDrawings.slice(0, 120)
+      : mergeById(data.chartDrawings, localDrawings, 120);
+    localStorage.setItem(CHART_DRAWINGS_KEY, JSON.stringify(mergedDrawings));
+    drawingsUpdated = true;
+  }
+
+  let bridgeUpdated = false;
+  if (data.pineBridgeConfig && typeof data.pineBridgeConfig === 'object') {
+    if (preferRemote || !localStorage.getItem(PINE_BRIDGE_CONFIG_KEY)) {
+      localStorage.setItem(PINE_BRIDGE_CONFIG_KEY, JSON.stringify(data.pineBridgeConfig));
+      bridgeUpdated = true;
+    }
+  }
+
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(CLOUD_TRADING_HYDRATED_EVENT));
     window.dispatchEvent(new CustomEvent('mullah-signal-scorecard-updated'));
     window.dispatchEvent(new CustomEvent('njia-paper-positions-updated'));
+    if (pineUpdated) window.dispatchEvent(new CustomEvent(PINE_SCRIPTS_HYDRATED_EVENT));
+    if (drawingsUpdated) window.dispatchEvent(new CustomEvent(CHART_DRAWINGS_HYDRATED_EVENT));
+    if (bridgeUpdated) window.dispatchEvent(new CustomEvent(PINE_BRIDGE_HYDRATED_EVENT));
   }
 }
 
@@ -137,18 +213,25 @@ export async function pushTradingCloudStateNow(explicitUid?: string): Promise<vo
     .slice(0, 40)
     .map(({ generateMql5Code: _fn, ...rest }) => rest);
 
+  const pineScripts = readJsonArray<Record<string, unknown>>(PINE_SCRIPTS_KEY).slice(0, 30);
+  const chartDrawings = readJsonArray<Record<string, unknown>>(CHART_DRAWINGS_KEY).slice(0, 120);
+  const pineBridgeConfig = readSanitizedBridgeConfig();
+
   const updatedAt = new Date().toISOString().slice(0, 64);
   lastPushedUpdatedAt = updatedAt;
 
-  const payload = {
+  const payload = stripUndefinedDeep({
     uid,
     paperBalance,
     paperPositions: readJsonArray(PAPER_POSITIONS_KEY).slice(0, 100),
     closedTrades: readJsonArray(PAPER_TRADES_KEY).slice(0, 200),
     trackedSignals: readJsonArray(SCORECARD_KEY).slice(0, 120),
     customBots,
+    pineScripts,
+    chartDrawings,
+    ...(pineBridgeConfig ? { pineBridgeConfig } : {}),
     updatedAt,
-  };
+  });
 
   try {
     const ref = doc(db, 'users', uid, 'trading', 'state');

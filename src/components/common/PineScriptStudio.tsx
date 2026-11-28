@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Code2,
   Sparkles,
@@ -12,13 +12,36 @@ import {
   SlidersHorizontal,
   Wand2,
   Plus,
+  Gauge,
+  Radar,
+  Bell,
+  Cloud,
+  Send,
+  Zap,
+  RefreshCw,
 } from 'lucide-react';
+import { onAuthStateChanged } from 'firebase/auth';
+import { auth } from '../../lib/firebase.ts';
+import { pushTradingCloudStateNow, PINE_BRIDGE_HYDRATED_EVENT } from '../../utils/tradingCloudSync.ts';
 import { Candle, Timeframe } from '../../utils/stockCandles.ts';
 import {
   ActivePineScript,
   PINE_PRESET_TEMPLATES,
+  PineOptimizationCandidate,
   compileAndRunPineScript,
+  optimizePineScriptParameters,
 } from '../../utils/pineScriptEngine.ts';
+import {
+  DEFAULT_SCANNER_WATCHLIST,
+  PINE_BRIDGE_UPDATED_EVENT,
+  PineBridgeConfig,
+  PineScannerHit,
+  executePineSignalToPaper,
+  loadPineBridgeConfig,
+  savePineBridgeConfig,
+  scanWatchlistWithPineScripts,
+} from '../../utils/pineSignalBridge.ts';
+import { playAlertChime } from './PriceAlertsModal.tsx';
 
 interface PineScriptStudioProps {
   ticker: string;
@@ -29,6 +52,9 @@ interface PineScriptStudioProps {
   onToggleScript: (id: string) => void;
   onRemoveScript: (id: string) => void;
   onUpdateScriptOverrides: (id: string, overrides: Record<string, number | boolean | string>) => void;
+  onSelectTicker?: (ticker: string) => void;
+  scannerHits?: PineScannerHit[];
+  onScannerHitsChange?: (hits: PineScannerHit[]) => void;
 }
 
 const AI_QUICK_PROMPTS = [
@@ -36,6 +62,23 @@ const AI_QUICK_PROMPTS = [
   'SuperTrend + ADX trend continuation with Buy/Sell arrows',
   'Bollinger Bands squeeze breakout strategy with TP/SL',
   'Stochastic + RSI double oversold oscillator sub-pane',
+];
+
+const WATCHLIST_CANDIDATES = [
+  'XAU/USD',
+  'EUR/USD',
+  'GBP/JPY',
+  'GBP/USD',
+  'USD/JPY',
+  'USD/CHF',
+  'AUD/USD',
+  'NAS100',
+  'US500',
+  'US30',
+  'XAG/USD',
+  'USD/KES',
+  'BTC/USD',
+  'ETH/USD',
 ];
 
 export const PineScriptStudio: React.FC<PineScriptStudioProps> = ({
@@ -47,6 +90,9 @@ export const PineScriptStudio: React.FC<PineScriptStudioProps> = ({
   onToggleScript,
   onRemoveScript,
   onUpdateScriptOverrides,
+  onSelectTicker,
+  scannerHits: externalScannerHits,
+  onScannerHitsChange,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -77,13 +123,45 @@ export const PineScriptStudio: React.FC<PineScriptStudioProps> = ({
   const [aiError, setAiError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
+  // Parameter Optimizer (#2)
+  const [optResults, setOptResults] = useState<PineOptimizationCandidate[]>([]);
+  const [isOptimizing, setIsOptimizing] = useState(false);
+
+  // Auto-Scanner (#1), Paper Bridge (#3) & Cloud Sync (#5)
+  const [bridgeConfig, setBridgeConfig] = useState<PineBridgeConfig>(() => loadPineBridgeConfig());
+  const [internalScannerHits, setInternalScannerHits] = useState<PineScannerHit[]>([]);
+  const [isScanning, setIsScanning] = useState(false);
+  const [lastScanTime, setLastScanTime] = useState<string | null>(null);
+  const [cloudUid, setCloudUid] = useState<string | null>(() => auth.currentUser?.uid || null);
+  const [isSyncingCloud, setIsSyncingCloud] = useState(false);
+
+  const scannerHits = externalScannerHits ?? internalScannerHits;
+  const setScannerHits = (hits: PineScannerHit[]) => {
+    setInternalScannerHits(hits);
+    onScannerHitsChange?.(hits);
+  };
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setCloudUid(user?.uid || null);
+    });
+    const reloadBridge = () => setBridgeConfig(loadPineBridgeConfig());
+    window.addEventListener(PINE_BRIDGE_UPDATED_EVENT, reloadBridge);
+    window.addEventListener(PINE_BRIDGE_HYDRATED_EVENT, reloadBridge);
+    return () => {
+      unsub();
+      window.removeEventListener(PINE_BRIDGE_UPDATED_EVENT, reloadBridge);
+      window.removeEventListener(PINE_BRIDGE_HYDRATED_EVENT, reloadBridge);
+    };
+  }, []);
+
   const livePreview = useMemo(() => {
     return compileAndRunPineScript(code, candles, draftOverrides);
   }, [code, candles, draftOverrides]);
 
   const showNotice = (msg: string) => {
     setStatusNotice(msg);
-    setTimeout(() => setStatusNotice(null), 3000);
+    setTimeout(() => setStatusNotice(null), 3500);
   };
 
   const handleLoadPreset = (presetId: string) => {
@@ -94,6 +172,7 @@ export const PineScriptStudio: React.FC<PineScriptStudioProps> = ({
     setCode(preset.code);
     setSourceTag('preset');
     setDraftOverrides({});
+    setOptResults([]);
     setAiExplanation(preset.description);
     setAiError(null);
   };
@@ -104,6 +183,7 @@ export const PineScriptStudio: React.FC<PineScriptStudioProps> = ({
     setCode(script.code);
     setSourceTag(script.source);
     setDraftOverrides(script.inputOverrides || {});
+    setOptResults([]);
     setAiExplanation(script.explanation || '');
     setAiError(null);
   };
@@ -121,6 +201,7 @@ export const PineScriptStudio: React.FC<PineScriptStudioProps> = ({
       setCode(content);
       setSourceTag('file');
       setDraftOverrides({});
+      setOptResults([]);
       setAiExplanation(`Loaded from file ${file.name}`);
       showNotice(`Loaded ${file.name}`);
     };
@@ -196,6 +277,7 @@ export const PineScriptStudio: React.FC<PineScriptStudioProps> = ({
       setCode(generatedCode);
       setSourceTag('ai');
       setDraftOverrides({});
+      setOptResults([]);
       setAiExplanation(generatedExplanation);
 
       if (autoInject) {
@@ -236,6 +318,107 @@ export const PineScriptStudio: React.FC<PineScriptStudioProps> = ({
     }
   };
 
+  const handleRunOptimizer = () => {
+    setIsOptimizing(true);
+    setTimeout(() => {
+      const ranked = optimizePineScriptParameters(code, candles, draftOverrides, 36);
+      setOptResults(ranked);
+      setIsOptimizing(false);
+      if (ranked.length === 0) {
+        showNotice('Optimizer requires a strategy script with >= 20 bars.');
+      } else {
+        showNotice(`Tested ${ranked.length} top parameter profiles on ${ticker}`);
+      }
+    }, 10);
+  };
+
+  const handleApplyOptimizedCandidate = (candidate: PineOptimizationCandidate) => {
+    setDraftOverrides(candidate.overrides);
+    if (editingScriptId && activeScripts.some((s) => s.id === editingScriptId)) {
+      onUpdateScriptOverrides(editingScriptId, candidate.overrides);
+      showNotice(`Applied rank #${candidate.rank} parameters to chart`);
+    } else {
+      handleInject(scriptName, code, sourceTag, aiExplanation);
+    }
+  };
+
+  const handleManualScan = async () => {
+    const enabledCount = activeScripts.filter((s) => s.enabled).length;
+    if (enabledCount === 0) {
+      showNotice('Inject or enable at least 1 Pine script first to scan the watchlist.');
+      return;
+    }
+    setIsScanning(true);
+    try {
+      const hits = await scanWatchlistWithPineScripts({
+        watchlist: bridgeConfig.watchlist,
+        scripts: activeScripts,
+        timeframe,
+      });
+      setScannerHits(hits);
+      setLastScanTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+      if (hits.some((h) => h.isFreshBar) && bridgeConfig.autoAlertEnabled) {
+        playAlertChime();
+      }
+      showNotice(
+        hits.length > 0
+          ? `Scanner found ${hits.length} Pine signal(s) across ${bridgeConfig.watchlist.length} assets`
+          : `Scanned ${bridgeConfig.watchlist.length} assets — no recent setups`
+      );
+    } finally {
+      setIsScanning(false);
+    }
+  };
+
+  const handleSendLatestToPaper = () => {
+    if (!livePreview.ok || !livePreview.latestSignal || livePreview.latestSignal.action === 'EXIT') {
+      showNotice('No active BUY/SELL signal on this script yet.');
+      return;
+    }
+    const res = executePineSignalToPaper({
+      ticker,
+      timeframe,
+      candles,
+      scriptId: editingScriptId || 'pine_preview',
+      scriptName: scriptName || livePreview.meta.title,
+      signal: livePreview.latestSignal,
+      forceManual: true,
+    });
+    showNotice(
+      res.opened
+        ? `Opened Paper ${livePreview.latestSignal.action} on ${ticker}`
+        : res.reason || 'Paper order skipped'
+    );
+  };
+
+  const handleManualCloudSync = async () => {
+    if (!cloudUid) {
+      showNotice('Sign in to your account to enable cross-device Firestore Cloud Sync.');
+      return;
+    }
+    setIsSyncingCloud(true);
+    try {
+      await pushTradingCloudStateNow(cloudUid);
+      showNotice('Synced Pine scripts, chart drawings & bridge config to Cloud');
+    } catch {
+      showNotice('Cloud sync failed — saved locally');
+    } finally {
+      setIsSyncingCloud(false);
+    }
+  };
+
+  const toggleWatchlistTicker = (sym: string) => {
+    const exists = bridgeConfig.watchlist.includes(sym);
+    const nextList = exists
+      ? bridgeConfig.watchlist.filter((t) => t !== sym)
+      : [...bridgeConfig.watchlist, sym].slice(0, 20);
+    const updated = savePineBridgeConfig({
+      ...bridgeConfig,
+      watchlist: nextList.length > 0 ? nextList : DEFAULT_SCANNER_WATCHLIST,
+    });
+    setBridgeConfig(updated);
+  };
+
   const lineCount = code.split('\n').length;
 
   return (
@@ -265,6 +448,21 @@ export const PineScriptStudio: React.FC<PineScriptStudioProps> = ({
             </span>
           )}
 
+          <button
+            type="button"
+            onClick={handleManualCloudSync}
+            disabled={isSyncingCloud}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+              cloudUid
+                ? 'bg-[#0c1a2e] hover:bg-[#132642] border-teal-500/35 text-teal-300'
+                : 'bg-[#0d1626] border-[#1c2e4c] text-slate-400 hover:text-slate-200'
+            }`}
+            title={cloudUid ? 'Push scripts & chart drawings to Firestore now' : 'Sign in to sync across devices'}
+          >
+            <Cloud className="w-3.5 h-3.5" />
+            <span>{isSyncingCloud ? 'Syncing...' : cloudUid ? 'Cloud Synced' : 'Local Only'}</span>
+          </button>
+
           <input
             ref={fileInputRef}
             type="file"
@@ -288,6 +486,7 @@ export const PineScriptStudio: React.FC<PineScriptStudioProps> = ({
               setScriptName('Custom Pine Indicator');
               setSourceTag('custom');
               setDraftOverrides({});
+              setOptResults([]);
               setAiExplanation('');
               setCode(`//@version=5
 indicator("My Custom EMA", shorttitle="MyEMA", overlay=true)
@@ -398,9 +597,9 @@ plot(emaLine, title="EMA", color=#0df2c9, linewidth=2)`);
         )}
       </div>
 
-      {/* Section 2: Curated Templates + Active Injected Scripts */}
+      {/* Section 2: Editor + Optimizer + Active Scripts & Strategy Metrics */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
-        {/* Left/Main: Code Editor + Parameter Tuner */}
+        {/* Left/Main: Code Editor + Parameter Tuner + Parameter Optimizer */}
         <div className="xl:col-span-8 space-y-3">
           {/* Template Selector & Script Name */}
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -477,7 +676,7 @@ plot(emaLine, title="EMA", color=#0df2c9, linewidth=2)`);
               value={code}
               onChange={(e) => setCode(e.target.value)}
               spellCheck={false}
-              rows={13}
+              rows={12}
               className="w-full p-3 bg-[#050912] text-slate-100 font-mono text-xs leading-relaxed focus:outline-none resize-y"
               placeholder="//@version=5&#10;indicator('My Indicator', overlay=true)"
             />
@@ -500,13 +699,28 @@ plot(emaLine, title="EMA", color=#0df2c9, linewidth=2)`);
             </div>
           )}
 
-          {/* Interactive input.* Parameter Tuner */}
+          {/* Interactive input.* Parameter Tuner & 1-Click Optimizer (#2) */}
           {livePreview.inputs.length > 0 && (
-            <div className="rounded-xl bg-[#060b14] border border-[#162540] p-3 space-y-2.5">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-300">
-                <SlidersHorizontal className="w-3.5 h-3.5 text-[#0df2c9]" />
-                <span>Script Inputs (Live Tuning)</span>
+            <div className="rounded-xl bg-[#060b14] border border-[#162540] p-3 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-300">
+                  <SlidersHorizontal className="w-3.5 h-3.5 text-[#0df2c9]" />
+                  <span>Script Inputs (Live Tuning)</span>
+                </div>
+
+                {livePreview.strategyMetrics && (
+                  <button
+                    type="button"
+                    onClick={handleRunOptimizer}
+                    disabled={isOptimizing || !livePreview.ok}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0d1c33] hover:bg-[#142b4d] border border-teal-500/40 text-[11px] font-bold text-[#0df2c9] disabled:opacity-50 transition-colors cursor-pointer"
+                  >
+                    <Gauge className="w-3.5 h-3.5" />
+                    <span>{isOptimizing ? 'Sweeping...' : '1-Click Optimize Params'}</span>
+                  </button>
+                )}
               </div>
+
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                 {livePreview.inputs.map((inp) => {
                   const curVal =
@@ -594,11 +808,64 @@ plot(emaLine, title="EMA", color=#0df2c9, linewidth=2)`);
                   );
                 })}
               </div>
+
+              {/* Optimizer Ranked Candidates */}
+              {optResults.length > 0 && (
+                <div className="pt-2 border-t border-[#162540] space-y-2">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-semibold text-teal-300">
+                      Top Optimized Parameter Sets on {ticker} ({timeframe})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setOptResults([])}
+                      className="text-slate-500 hover:text-slate-300 cursor-pointer"
+                    >
+                      Hide
+                    </button>
+                  </div>
+                  <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                    {optResults.map((cand) => (
+                      <div
+                        key={cand.rank}
+                        className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-[#0b1322] border border-[#192946] text-[11px] font-mono tabular-nums"
+                      >
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-bold text-[#0df2c9]">#{cand.rank}</span>
+                          <span className={cand.netProfitPct >= 0 ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
+                            {cand.netProfitPct >= 0 ? '+' : ''}
+                            {cand.netProfitPct.toFixed(2)}%
+                          </span>
+                          <span className="text-slate-300">Win {cand.winRatePct.toFixed(0)}%</span>
+                          <span className="text-teal-300">PF {cand.profitFactor.toFixed(2)}</span>
+                          <span className="text-rose-300">DD -{cand.maxDrawdownPct.toFixed(1)}%</span>
+                          <span className="text-slate-400">({cand.totalTrades}t)</span>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <span className="text-slate-400 font-sans">
+                            {Object.entries(cand.overrides)
+                              .map(([k, v]) => `${k}=${v}`)
+                              .join(', ')}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleApplyOptimizedCandidate(cand)}
+                            className="px-2 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-500/40 text-emerald-300 font-sans font-bold cursor-pointer"
+                          >
+                            Apply
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
 
-        {/* Right Column: Active Chart Scripts + Live Strategy Backtest Preview */}
+        {/* Right Column: Active Chart Scripts + Paper Auto-Bridge (#3) + Live Strategy Metrics */}
         <div className="xl:col-span-4 space-y-4">
           {/* Active Scripts List */}
           <div className="rounded-xl bg-[#060b14] border border-[#162540] p-3.5 space-y-2.5">
@@ -610,7 +877,7 @@ plot(emaLine, title="EMA", color=#0df2c9, linewidth=2)`);
             </div>
 
             {activeScripts.length === 0 ? (
-              <div className="py-5 text-center text-xs text-slate-500">
+              <div className="py-4 text-center text-xs text-slate-500">
                 No Pine scripts injected yet. Pick a template, upload a .pine file, or use AI above.
               </div>
             ) : (
@@ -670,6 +937,60 @@ plot(emaLine, title="EMA", color=#0df2c9, linewidth=2)`);
             )}
           </div>
 
+          {/* Pine-to-Paper Terminal Auto-Execution Bridge (#3) */}
+          <div className="rounded-xl bg-[#060b14] border border-[#162540] p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+                <Zap className="w-3.5 h-3.5 text-[#0df2c9]" />
+                <span>Pine-to-Paper Bridge</span>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  setBridgeConfig(
+                    savePineBridgeConfig({
+                      ...bridgeConfig,
+                      autoPaperEnabled: !bridgeConfig.autoPaperEnabled,
+                    })
+                  )
+                }
+                className={`px-2.5 py-0.5 rounded text-[11px] font-mono font-bold transition-colors cursor-pointer ${
+                  bridgeConfig.autoPaperEnabled
+                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/45'
+                    : 'bg-[#0b1322] text-slate-400 border border-[#1c2e4c]'
+                }`}
+              >
+                {bridgeConfig.autoPaperEnabled ? 'AUTO ON' : 'MANUAL'}
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-400 leading-relaxed">
+              Automatically mirrors fresh Pine BUY/SELL bar signals into your Paper Trading Desk with 1% risk sizing &amp; SL/TP protection.
+            </p>
+            {livePreview.ok && livePreview.latestSignal && livePreview.latestSignal.action !== 'EXIT' && (
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <span className="text-[11px] font-mono text-slate-300">
+                  Latest:{' '}
+                  <strong
+                    className={
+                      livePreview.latestSignal.action === 'BUY' ? 'text-emerald-400' : 'text-rose-400'
+                    }
+                  >
+                    {livePreview.latestSignal.action}
+                  </strong>{' '}
+                  @ {livePreview.latestSignal.price}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleSendLatestToPaper}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0df2c9] hover:bg-[#19ffd6] text-slate-950 text-[11px] font-bold cursor-pointer"
+                >
+                  <Send className="w-3 h-3" />
+                  <span>Send to Paper</span>
+                </button>
+              </div>
+            )}
+          </div>
+
           {/* Strategy Backtest Telemetry Preview */}
           {livePreview.ok && livePreview.strategyMetrics && (
             <div className="rounded-xl bg-[#060b14] border border-[#162540] p-3.5 space-y-3">
@@ -716,7 +1037,7 @@ plot(emaLine, title="EMA", color=#0df2c9, linewidth=2)`);
               </div>
 
               {livePreview.strategyMetrics.trades.length > 0 && (
-                <div className="space-y-1 max-h-44 overflow-y-auto pr-1">
+                <div className="space-y-1 max-h-40 overflow-y-auto pr-1">
                   <div className="text-[10px] font-mono uppercase text-slate-500">
                     Recent Simulated Trades
                   </div>
@@ -743,6 +1064,156 @@ plot(emaLine, title="EMA", color=#0df2c9, linewidth=2)`);
             </div>
           )}
         </div>
+      </div>
+
+      {/* Section 3: Pine Strategy Auto-Scanner & Live Alerts (#1) */}
+      <div className="rounded-xl bg-[#060b14] border border-[#162540] p-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2 text-xs font-bold text-white">
+              <Radar className="w-4 h-4 text-[#0df2c9]" />
+              <span>Pine Strategy Watchlist Auto-Scanner &amp; Live Alerts</span>
+              {lastScanTime && (
+                <span className="text-[10px] font-mono text-slate-400 font-normal">
+                  Last scan {lastScanTime}
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              Evaluates your active Pine scripts across {bridgeConfig.watchlist.length} watchlist pairs on {timeframe} bars.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                setBridgeConfig(
+                  savePineBridgeConfig({
+                    ...bridgeConfig,
+                    autoAlertEnabled: !bridgeConfig.autoAlertEnabled,
+                  })
+                )
+              }
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                bridgeConfig.autoAlertEnabled
+                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                  : 'bg-[#0b1322] border-[#1c2e4c] text-slate-400'
+              }`}
+            >
+              <Bell className="w-3 h-3" />
+              <span>{bridgeConfig.autoAlertEnabled ? 'Chime & Alerts On' : 'Alerts Muted'}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isScanning}
+              onClick={handleManualScan}
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#0df2c9] hover:bg-[#19ffd6] text-slate-950 text-xs font-bold disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isScanning ? 'animate-spin' : ''}`} />
+              <span>{isScanning ? 'Scanning...' : 'Scan Watchlist Now'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Watchlist Asset Selector */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {WATCHLIST_CANDIDATES.map((sym) => {
+            const active = bridgeConfig.watchlist.includes(sym);
+            return (
+              <button
+                key={sym}
+                type="button"
+                onClick={() => toggleWatchlistTicker(sym)}
+                className={`px-2 py-0.5 rounded text-[10px] font-mono font-semibold border transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-teal-500/15 border-teal-500/40 text-[#0df2c9]'
+                    : 'bg-[#0b1322] border-[#192946] text-slate-400 hover:text-white'
+                }`}
+              >
+                {sym}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Scanner Hits List */}
+        {scannerHits.length === 0 ? (
+          <div className="py-3 text-xs text-slate-500 font-mono">
+            Click &ldquo;Scan Watchlist Now&rdquo; (with at least 1 script injected) to detect live Pine entries across your selected pairs.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+            {scannerHits.map((hit) => (
+              <div
+                key={hit.id}
+                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[#0b1322] border border-[#192946] text-xs"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 font-mono">
+                    <span className="font-bold text-white">{hit.ticker}</span>
+                    <span
+                      className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${
+                        hit.action === 'BUY'
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : 'bg-rose-500/20 text-rose-300'
+                      }`}
+                    >
+                      {hit.action}
+                    </span>
+                    <span className="text-slate-300 tabular-nums">{hit.price}</span>
+                    {hit.isFreshBar && (
+                      <span className="text-[10px] text-[#0df2c9] font-semibold">LIVE BAR</span>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-slate-400 truncate mt-0.5">
+                    {hit.scriptName} · SL {hit.stopLoss} · TP {hit.takeProfit} ({hit.detectedAt})
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {onSelectTicker && (
+                    <button
+                      type="button"
+                      onClick={() => onSelectTicker(hit.ticker)}
+                      className="px-2 py-1 rounded bg-[#112038] hover:bg-[#193054] border border-[#22395e] text-[10px] font-semibold text-slate-200 cursor-pointer"
+                    >
+                      Chart
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      executePineSignalToPaper({
+                        ticker: hit.ticker,
+                        timeframe: hit.timeframe,
+                        candles,
+                        scriptId: hit.scriptId,
+                        scriptName: hit.scriptName,
+                        signal: {
+                          time: hit.barTime,
+                          barIndex: candles.length - 1,
+                          action: hit.action,
+                          text: hit.text,
+                          price: hit.price,
+                          stopPrice: hit.stopLoss,
+                          limitPrice: hit.takeProfit,
+                          isCurrentOpenBar: true,
+                        },
+                        forceManual: true,
+                      });
+                      showNotice(`Paper ${hit.action} placed on ${hit.ticker}`);
+                    }}
+                    className="px-2 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-500/40 text-[10px] font-bold text-emerald-300 cursor-pointer"
+                  >
+                    Paper
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

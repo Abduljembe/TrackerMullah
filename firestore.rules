@@ -17,9 +17,18 @@ service cloud.firestore {
       return request.resource.data;
     }
 
+    function isValidPineBridgeConfig(cfg) {
+      return cfg is map
+        && cfg.keys().hasOnly(['autoPaperEnabled', 'autoAlertEnabled', 'scannerIntervalSec', 'watchlist'])
+        && (!('autoPaperEnabled' in cfg) || cfg.autoPaperEnabled is bool)
+        && (!('autoAlertEnabled' in cfg) || cfg.autoAlertEnabled is bool)
+        && (!('scannerIntervalSec' in cfg) || (cfg.scannerIntervalSec is number && cfg.scannerIntervalSec >= 15 && cfg.scannerIntervalSec <= 600))
+        && (!('watchlist' in cfg) || (cfg.watchlist is list && cfg.watchlist.size() <= 20));
+    }
+
     function isValidTradingState(data, userId) {
       return data.keys().hasAll(['uid', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'paperBalance', 'paperPositions', 'closedTrades', 'trackedSignals', 'customBots', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'paperBalance', 'paperPositions', 'closedTrades', 'trackedSignals', 'customBots', 'pineScripts', 'chartDrawings', 'pineBridgeConfig', 'updatedAt'])
         && data.uid is string
         && data.uid.size() > 0
         && data.uid.size() <= 128
@@ -31,7 +40,10 @@ service cloud.firestore {
         && (!('paperPositions' in data) || (data.paperPositions is list && data.paperPositions.size() <= 100))
         && (!('closedTrades' in data) || (data.closedTrades is list && data.closedTrades.size() <= 200))
         && (!('trackedSignals' in data) || (data.trackedSignals is list && data.trackedSignals.size() <= 120))
-        && (!('customBots' in data) || (data.customBots is list && data.customBots.size() <= 40));
+        && (!('customBots' in data) || (data.customBots is list && data.customBots.size() <= 40))
+        && (!('pineScripts' in data) || (data.pineScripts is list && data.pineScripts.size() <= 30))
+        && (!('chartDrawings' in data) || (data.chartDrawings is list && data.chartDrawings.size() <= 120))
+        && (!('pineBridgeConfig' in data) || isValidPineBridgeConfig(data.pineBridgeConfig));
     }
 
     // Test collection for initial connectivity validation
@@ -42,23 +54,23 @@ service cloud.firestore {
 
     // User profile: only owner can read and write
     match /users/{userId} {
-      allow read, write: if isSignedIn() && request.auth.uid == userId;
+      allow get, list, create, update, delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
     }
 
     // User financial records: only owner can access
     match /users/{userId}/finance/{document=**} {
-      allow read, write: if isSignedIn() && request.auth.uid == userId;
+      allow read, write: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
     }
 
-    // User trading state (Scorecard, Paper Positions/Trades, Custom Bots): strictly owner-isolated & schema-validated
+    // User trading state (Scorecard, Paper Positions/Trades, Custom Bots, Pine Scripts & Chart Drawings): strictly owner-isolated & schema-validated
     match /users/{userId}/trading/{docId} {
-      allow get: if isSignedIn() && isValidId(docId) && request.auth.uid == userId;
-      allow list: if isSignedIn() && request.auth.uid == userId && resource.data.uid == request.auth.uid;
-      allow create: if isSignedIn() && isValidId(docId) && request.auth.uid == userId && isValidTradingState(incoming(), userId);
-      allow update: if isSignedIn() && isValidId(docId) && request.auth.uid == userId
+      allow get: if isSignedIn() && isValidId(userId) && isValidId(docId) && request.auth.uid == userId;
+      allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId && resource.data.uid == request.auth.uid;
+      allow create: if isSignedIn() && isValidId(userId) && isValidId(docId) && request.auth.uid == userId && isValidTradingState(incoming(), userId);
+      allow update: if isSignedIn() && isValidId(userId) && isValidId(docId) && request.auth.uid == userId
         && isValidTradingState(incoming(), userId)
         && incoming().uid == resource.data.uid;
-      allow delete: if isSignedIn() && isValidId(docId) && request.auth.uid == userId;
+      allow delete: if isSignedIn() && isValidId(userId) && isValidId(docId) && request.auth.uid == userId;
     }
   }
 }
