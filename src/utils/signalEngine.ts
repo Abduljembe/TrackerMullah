@@ -18,6 +18,27 @@ export interface SignalCandleInput {
   timeLabel?: string;
 }
 
+export interface OrderBlockZoneInput {
+  type: 'BULLISH' | 'BEARISH';
+  kind?: string;
+  priceLow: number;
+  priceHigh: number;
+  midpoint: number;
+  status?: string;
+}
+
+export interface LiquidityPoolInput {
+  type: string;
+  price: number;
+}
+
+export interface ScorecardEdgeInput {
+  winRate: number;
+  sampleSize: number;
+  scoreDelta: number;
+  note: string;
+}
+
 export interface MacroCorrelationContext {
   dxyChangePercent?: number;
   dxyRecAll?: number;
@@ -857,6 +878,57 @@ function evaluateSingleTimeframeScore(
   return { direction, composite, avgTrend, avgOsc, avgPriceAction, eff, candleStats, confluenceCount, candleTrigger };
 }
 
+function lookupHtfCandles(
+  htfCandles: Record<string, SignalCandleInput[]> | undefined,
+  htfLabel: string
+): SignalCandleInput[] | undefined {
+  if (!htfCandles) return undefined;
+  const clean = htfLabel.trim().toUpperCase();
+  const aliasMap: Record<string, string[]> = {
+    '15M': ['15m', 'M15', '15M', '15'],
+    'M15': ['15m', 'M15', '15M', '15'],
+    '1H': ['1H', 'H1', '1h', '60'],
+    'H1': ['1H', 'H1', '1h', '60'],
+    '4H': ['4H', 'H4', '4h', '240'],
+    'H4': ['4H', 'H4', '4h', '240'],
+    '1D': ['1D', 'D1', '1d', 'D'],
+    'D1': ['1D', 'D1', '1d', 'D'],
+    '1W': ['1W', 'W1', '1w', 'W'],
+    'W1': ['1W', 'W1', '1w', 'W'],
+  };
+  const keysToTry = [htfLabel, clean, ...(aliasMap[clean] || [])];
+  for (const k of keysToTry) {
+    const arr = htfCandles[k];
+    if (Array.isArray(arr) && arr.length >= 26) return arr;
+  }
+  return undefined;
+}
+
+function parseEffectiveSpreadPrice(
+  symbol: string,
+  spotPrice: number,
+  bid?: number,
+  ask?: number,
+  pipSpreadStr?: string
+): number {
+  if (typeof bid === 'number' && typeof ask === 'number' && bid > 0 && ask > bid) {
+    return ask - bid;
+  }
+  if (!pipSpreadStr) return 0;
+  const numMatch = pipSpreadStr.replace(/,/g, '').match(/([0-9]+(?:\.[0-9]+)?)/);
+  if (!numMatch) return 0;
+  const val = parseFloat(numMatch[1]);
+  if (!Number.isFinite(val) || val <= 0) return 0;
+  const lower = pipSpreadStr.toLowerCase();
+  const s = symbol.toUpperCase();
+  if (lower.includes('pip')) {
+    if (s.includes('XAU') || s.includes('GOLD')) return val * 0.1;
+    if (s.includes('JPY') || s.includes('KES') || spotPrice >= 20) return val * 0.01;
+    return val * 0.0001;
+  }
+  return val;
+}
+
 /**
  * Evaluates live TradingView timeframe indicators + Higher-Timeframe (HTF) confluence +
  * ADX anti-chop filter + Session timing so weak/conflicting markets return NEUTRAL / WAIT.
@@ -870,7 +942,9 @@ export function evaluateDirectionalConfluence(
   symbolHint?: string,
   marketHint?: string,
   macroContext?: MacroCorrelationContext,
-  newsHazard?: NewsHazardInput
+  newsHazard?: NewsHazardInput,
+  htfCandles?: Record<string, SignalCandleInput[]>,
+  scorecardEdge?: ScorecardEdgeInput
 ): {
   direction: SignalDirection;
   action: SignalAction;
@@ -891,6 +965,7 @@ export function evaluateDirectionalConfluence(
   macroNote: string;
   newsBlocked: boolean;
   candleTrigger?: string;
+  scorecardNote?: string;
   computedIndicators?: ComputedSignalLevels['computedIndicators'];
 } {
   const tf = getTimeframeProfile(timeframe);
@@ -909,19 +984,24 @@ export function evaluateDirectionalConfluence(
   const direction: SignalDirection =
     Math.abs(composite) < 0.03 ? inferredFallback : composite > 0 ? 'BUY' : 'SELL';
 
-  // Evaluate Higher-Timeframe (HTF) Trend Chain when multi-timeframe quote data exists
+  // Evaluate Higher-Timeframe (HTF) Trend Chain from real HTF OHLCV candles and/or multi-timeframe quote data
   const htfChain = getHigherTimeframeChain(timeframe);
   const hasMtfData = Boolean(quote?.timeframeSignals && Object.keys(quote.timeframeSignals).length > 1);
   const htfTimeframes: { tf: string; direction: SignalDirection; score: number }[] = [];
+  let htfRealOhlcvCount = 0;
 
-  if (hasMtfData && htfChain.length > 0) {
+  if (htfChain.length > 0) {
     for (const htf of htfChain) {
-      const hRes = evaluateSingleTimeframeScore(quote, spotPrice, htf);
-      htfTimeframes.push({
-        tf: htf,
-        direction: hRes.direction,
-        score: Number(hRes.composite.toFixed(2)),
-      });
+      const htfBars = lookupHtfCandles(htfCandles, htf);
+      if (htfBars || hasMtfData) {
+        if (htfBars) htfRealOhlcvCount++;
+        const hRes = evaluateSingleTimeframeScore(quote, spotPrice, htf, htfBars);
+        htfTimeframes.push({
+          tf: htf,
+          direction: hRes.direction,
+          score: Number(hRes.composite.toFixed(2)),
+        });
+      }
     }
   }
 
@@ -934,11 +1014,12 @@ export function evaluateDirectionalConfluence(
     (htfOpposing.length === htfTimeframes.length ||
       (htfTimeframes[0] && htfTimeframes[0].direction !== direction && Math.abs(htfTimeframes[0].score) >= 0.24));
 
+  const htfVerifiedTag = htfRealOhlcvCount > 0 ? ' OHLCV' : '';
   const htfSummary =
     htfTimeframes.length === 0
       ? `${tf.label} Macro Anchor`
       : htfAligned
-      ? `${htfAgreeing.map((h) => h.tf).join('+')} Aligned (${direction})`
+      ? `${htfAgreeing.map((h) => h.tf).join('+')}${htfVerifiedTag} Aligned (${direction})`
       : `Conflict vs ${htfOpposing.map((h) => `${h.tf} ${h.direction}`).join(', ')}`;
 
   // ADX Anti-Chop Filter (prefers timeframe/candle ADX over daily ADX)
@@ -978,10 +1059,11 @@ export function evaluateDirectionalConfluence(
         ? -9
         : -2
       : 0;
-  const htfBoost = htfTimeframes.length === 0 ? 0 : htfAligned ? 4 : primaryHtfConflict ? -14 : -6;
+  const htfBoost = htfTimeframes.length === 0 ? 0 : htfAligned ? (htfRealOhlcvCount > 0 ? 5 : 4) : primaryHtfConflict ? -14 : -6;
   const newsPenalty = newsHazard?.severity === 'MEDIUM_CAUTION' ? -4 : 0;
   const candleBoost = candleAligned ? 3 : 0;
   const confluenceBonus = confluenceCount >= 4 ? 3 : confluenceCount <= 2 ? -6 : 0;
+  const scorecardDelta = scorecardEdge?.scoreDelta || 0;
 
   const rawConf =
     70 +
@@ -992,7 +1074,8 @@ export function evaluateDirectionalConfluence(
     macroEval.scoreDelta +
     newsPenalty +
     candleBoost +
-    confluenceBonus;
+    confluenceBonus +
+    scorecardDelta;
   const confidenceScore = Math.round(Math.min(96, Math.max(48, rawConf)));
 
   // Strict Tradeable Gate: emit BUY/SELL only on genuine high-conviction alignment; otherwise NO SIGNAL / NEUTRAL
@@ -1093,6 +1176,7 @@ export function evaluateDirectionalConfluence(
     macroNote: macroEval.note,
     newsBlocked,
     candleTrigger: single.candleTrigger,
+    scorecardNote: scorecardEdge?.note,
     computedIndicators: {
       rsi: typeof eff.rsi === 'number' ? eff.rsi : undefined,
       macd: typeof eff.macd === 'number' ? eff.macd : undefined,
@@ -1152,6 +1236,8 @@ export interface ComputedSignalLevels {
   macroNote: string;
   newsBlocked: boolean;
   candleTrigger?: string;
+  scorecardNote?: string;
+  spreadGuardNote?: string;
   computedIndicators?: {
     rsi?: number;
     macd?: number;
@@ -1192,7 +1278,7 @@ export function getSymbolPrecision(symbol: string, spotPrice: number, market?: s
 
 /**
  * Computes institutional SL, Pullback/Market Entry, Auto-Breakeven Trigger,
- * High-Probability TP1, and Pivot/BB-Snapped TP2 strictly capped <= 1:5.0 R:R.
+ * High-Probability TP1, and Pivot/BB/OB/Liquidity-Snapped TP2 strictly capped <= 1:5.0 R:R.
  */
 export function computeTimeframeSignalLevels(params: {
   symbol: string;
@@ -1206,13 +1292,51 @@ export function computeTimeframeSignalLevels(params: {
   customTargetRR?: number;
   macroContext?: MacroCorrelationContext;
   newsHazard?: NewsHazardInput;
+  htfCandles?: Record<string, SignalCandleInput[]>;
+  orderBlocks?: OrderBlockZoneInput[];
+  liquidityPools?: LiquidityPoolInput[];
+  scorecardEdge?: ScorecardEdgeInput;
+  bid?: number;
+  ask?: number;
+  pipSpreadStr?: string;
 }): ComputedSignalLevels {
-  const { symbol, spotPrice, timeframe, quote, candles, market, preferredDirection, customSlDistance, customTargetRR, macroContext, newsHazard } = params;
+  const {
+    symbol,
+    spotPrice,
+    timeframe,
+    quote,
+    candles,
+    market,
+    preferredDirection,
+    customSlDistance,
+    customTargetRR,
+    macroContext,
+    newsHazard,
+    htfCandles,
+    orderBlocks,
+    liquidityPools,
+    scorecardEdge,
+    bid,
+    ask,
+    pipSpreadStr,
+  } = params;
   const s = symbol.toUpperCase();
   const tf = getTimeframeProfile(timeframe);
   const decimals = getSymbolPrecision(s, spotPrice, market);
 
-  const evalRes = evaluateDirectionalConfluence(quote, spotPrice, timeframe, preferredDirection, candles, s, market, macroContext, newsHazard);
+  const evalRes = evaluateDirectionalConfluence(
+    quote,
+    spotPrice,
+    timeframe,
+    preferredDirection,
+    candles,
+    s,
+    market,
+    macroContext,
+    newsHazard,
+    htfCandles,
+    scorecardEdge
+  );
   const baseEff = resolveQuoteForTimeframe(quote, timeframe);
   const candleStats = computeCandleTechnicalSummary(candles);
   const eff = candleStats
@@ -1357,25 +1481,47 @@ export function computeTimeframeSignalLevels(params: {
     }
   }
 
-  // Upgrade #5a: Structural Stop Loss Buffer behind EMA20/EMA50 when protective
+  // Upgrade #5a: Swing-Structure SL (20-bar OHLCV Swing High/Low) + EMA20/EMA50 Structural Buffer
   let slNote = `${tf.label} ATR Structural Invalidation`;
   if (!customSlDistance) {
-    const emaPad = (hasPerTfAtr ? eff.atr! : slDistanceRaw * 0.65) * 0.28;
-    const candidateEmas = [eff.ema20, eff.ema50].filter((v): v is number => typeof v === 'number' && v > 0);
-    for (const emaVal of candidateEmas) {
-      if (direction === 'BUY' && emaVal < effectiveEntry) {
-        const distBehindEma = (effectiveEntry - emaVal) + emaPad;
-        if (distBehindEma >= slDistanceRaw * 0.78 && distBehindEma <= slDistanceRaw * 1.32) {
-          slDistanceRaw = distBehindEma;
-          slNote = `Protected below ${emaVal === eff.ema50 ? '50' : '20'} EMA + ATR buffer`;
-          break;
+    const atrPad = (hasPerTfAtr ? eff.atr! : slDistanceRaw * 0.65) * 0.25;
+    let snappedSwing = false;
+
+    if (candleStats) {
+      if (direction === 'BUY' && candleStats.swingLow > 0 && candleStats.swingLow < effectiveEntry) {
+        const swingDist = (effectiveEntry - candleStats.swingLow) + atrPad;
+        if (swingDist >= slDistanceRaw * 0.72 && swingDist <= slDistanceRaw * 1.45) {
+          slDistanceRaw = swingDist;
+          slNote = `Protected below 20-bar Swing Low (${candleStats.swingLow.toFixed(decimals)}) + ATR buffer`;
+          snappedSwing = true;
         }
-      } else if (direction === 'SELL' && emaVal > effectiveEntry) {
-        const distBehindEma = (emaVal - effectiveEntry) + emaPad;
-        if (distBehindEma >= slDistanceRaw * 0.78 && distBehindEma <= slDistanceRaw * 1.32) {
-          slDistanceRaw = distBehindEma;
-          slNote = `Protected above ${emaVal === eff.ema50 ? '50' : '20'} EMA + ATR buffer`;
-          break;
+      } else if (direction === 'SELL' && candleStats.swingHigh > effectiveEntry) {
+        const swingDist = (candleStats.swingHigh - effectiveEntry) + atrPad;
+        if (swingDist >= slDistanceRaw * 0.72 && swingDist <= slDistanceRaw * 1.45) {
+          slDistanceRaw = swingDist;
+          slNote = `Protected above 20-bar Swing High (${candleStats.swingHigh.toFixed(decimals)}) + ATR buffer`;
+          snappedSwing = true;
+        }
+      }
+    }
+
+    if (!snappedSwing) {
+      const candidateEmas = [eff.ema20, eff.ema50].filter((v): v is number => typeof v === 'number' && v > 0);
+      for (const emaVal of candidateEmas) {
+        if (direction === 'BUY' && emaVal < effectiveEntry) {
+          const distBehindEma = (effectiveEntry - emaVal) + atrPad;
+          if (distBehindEma >= slDistanceRaw * 0.78 && distBehindEma <= slDistanceRaw * 1.32) {
+            slDistanceRaw = distBehindEma;
+            slNote = `Protected below ${emaVal === eff.ema50 ? '50' : '20'} EMA + ATR buffer`;
+            break;
+          }
+        } else if (direction === 'SELL' && emaVal > effectiveEntry) {
+          const distBehindEma = (emaVal - effectiveEntry) + atrPad;
+          if (distBehindEma >= slDistanceRaw * 0.78 && distBehindEma <= slDistanceRaw * 1.32) {
+            slDistanceRaw = distBehindEma;
+            slNote = `Protected above ${emaVal === eff.ema50 ? '50' : '20'} EMA + ATR buffer`;
+            break;
+          }
         }
       }
     }
@@ -1394,36 +1540,61 @@ export function computeTimeframeSignalLevels(params: {
   let tp1Note = `High-probability bank target + move SL to Breakeven`;
   let tp2Note = `ATR trend extension (capped <= 1:${MAX_RISK_REWARD.toFixed(1)})`;
 
-  // Upgrade #5b: Pivot & Bollinger Band Liquidity Snapping (front-run S/R by 4% so TP actually fills)
-  const structuralTargets = [
-    quote?.pivotMiddle,
-    quote?.pivotR1,
-    quote?.pivotS1,
-    quote?.pivotR2,
-    quote?.pivotS2,
-    eff.bbUpper,
-    eff.bbLower,
-    quote?.high,
-    quote?.low,
-  ].filter((v): v is number => typeof v === 'number' && v > 0);
-
-  const inDirectionDistances = structuralTargets
-    .map((lvl) => (direction === 'BUY' ? lvl - effectiveEntry : effectiveEntry - lvl))
-    .filter((d) => d > slDistance * 0.95)
-    .sort((a, b) => a - b);
-
-  const tp1Snap = inDirectionDistances.find((d) => d >= tp1Distance * 0.88 && d <= tp1Distance * 1.16);
-  if (tp1Snap) {
-    tp1Distance = Number((tp1Snap * 0.96).toFixed(decimals));
-    tp1Note = `Front-runs Pivot/BB liquidity obstacle for higher TP1 fill`;
+  // Upgrade #5b: Order Block, FVG, Liquidity Pool (BSL/SSL) & Pivot/BB Snapping (front-run S/R by 4% so TP actually fills)
+  const obTargets: { price: number; source: string }[] = [];
+  if (Array.isArray(orderBlocks)) {
+    for (const ob of orderBlocks) {
+      if (ob.status === 'SWEPT') continue;
+      if (direction === 'BUY' && ob.type === 'BEARISH') {
+        const lvl = ob.priceLow > effectiveEntry ? ob.priceLow : ob.midpoint;
+        obTargets.push({ price: lvl, source: ob.kind === 'FVG' ? 'Bearish FVG Imbalance' : 'Supply Order Block' });
+      } else if (direction === 'SELL' && ob.type === 'BULLISH') {
+        const lvl = ob.priceHigh < effectiveEntry ? ob.priceHigh : ob.midpoint;
+        obTargets.push({ price: lvl, source: ob.kind === 'FVG' ? 'Bullish FVG Imbalance' : 'Demand Order Block' });
+      }
+    }
+  }
+  if (Array.isArray(liquidityPools)) {
+    for (const pool of liquidityPools) {
+      if (pool.price > 0) {
+        obTargets.push({
+          price: pool.price,
+          source: pool.type.includes('BSL') ? 'BSL Liquidity Pool' : pool.type.includes('SSL') ? 'SSL Liquidity Pool' : 'Liquidity Pool',
+        });
+      }
+    }
   }
 
-  const tp2Snap = inDirectionDistances.find(
-    (d) => d > tp1Distance * 1.25 && d >= tp2Distance * 0.85 && d <= Math.min(tp2Distance * 1.15, slDistance * MAX_RISK_REWARD)
+  const baseTargets: { price: number; source: string }[] = [
+    ...obTargets,
+    ...(typeof quote?.pivotMiddle === 'number' && quote.pivotMiddle > 0 ? [{ price: quote.pivotMiddle, source: 'Pivot Middle' }] : []),
+    ...(typeof quote?.pivotR1 === 'number' && quote.pivotR1 > 0 ? [{ price: quote.pivotR1, source: 'Pivot R1' }] : []),
+    ...(typeof quote?.pivotS1 === 'number' && quote.pivotS1 > 0 ? [{ price: quote.pivotS1, source: 'Pivot S1' }] : []),
+    ...(typeof quote?.pivotR2 === 'number' && quote.pivotR2 > 0 ? [{ price: quote.pivotR2, source: 'Pivot R2' }] : []),
+    ...(typeof quote?.pivotS2 === 'number' && quote.pivotS2 > 0 ? [{ price: quote.pivotS2, source: 'Pivot S2' }] : []),
+    ...(typeof eff.bbUpper === 'number' && eff.bbUpper > 0 ? [{ price: eff.bbUpper, source: 'Bollinger Upper' }] : []),
+    ...(typeof eff.bbLower === 'number' && eff.bbLower > 0 ? [{ price: eff.bbLower, source: 'Bollinger Lower' }] : []),
+    ...(typeof quote?.high === 'number' && quote.high > 0 ? [{ price: quote.high, source: 'Session High' }] : []),
+    ...(typeof quote?.low === 'number' && quote.low > 0 ? [{ price: quote.low, source: 'Session Low' }] : []),
+  ];
+
+  const inDirectionTargets = baseTargets
+    .map((t) => ({ dist: direction === 'BUY' ? t.price - effectiveEntry : effectiveEntry - t.price, source: t.source }))
+    .filter((t) => t.dist > slDistance * 0.95)
+    .sort((a, b) => a.dist - b.dist);
+
+  const tp1Snap = inDirectionTargets.find((t) => t.dist >= tp1Distance * 0.88 && t.dist <= tp1Distance * 1.16);
+  if (tp1Snap) {
+    tp1Distance = Number((tp1Snap.dist * 0.96).toFixed(decimals));
+    tp1Note = `Front-runs ${tp1Snap.source} for higher TP1 fill`;
+  }
+
+  const tp2Snap = inDirectionTargets.find(
+    (t) => t.dist > tp1Distance * 1.25 && t.dist >= tp2Distance * 0.85 && t.dist <= Math.min(tp2Distance * 1.15, slDistance * MAX_RISK_REWARD)
   );
   if (tp2Snap) {
-    tp2Distance = Number((tp2Snap * 0.96).toFixed(decimals));
-    tp2Note = `Snapped inside Pivot/BB structural target (high fill zone)`;
+    tp2Distance = Number((tp2Snap.dist * 0.96).toFixed(decimals));
+    tp2Note = `Anchored inside ${tp2Snap.source} liquidity zone`;
   }
 
   // Strictly enforce TP2 <= MAX_RISK_REWARD * slDistance and TP2 > TP1
@@ -1432,6 +1603,38 @@ export function computeTimeframeSignalLevels(params: {
   }
   if (tp2Distance <= tp1Distance * 1.15) {
     tp2Distance = Number(Math.min(slDistance * MAX_RISK_REWARD, tp1Distance * 1.55).toFixed(decimals));
+  }
+
+  // Spread-to-Target Scalp Guard: block short-TF signals when live spread eats >25% of TP1 (>35% on Intraday/Swing)
+  const effectiveSpread = parseEffectiveSpreadPrice(s, spotPrice, bid, ask, pipSpreadStr);
+  const spreadToTp1Pct = tp1Distance > 0 && effectiveSpread > 0 ? (effectiveSpread / tp1Distance) * 100 : 0;
+  const maxAllowedSpreadPct = tf.category === 'Ultra-Scalp' || tf.category === 'Scalp' ? 25 : 35;
+  let finalIsTradeable = evalRes.isTradeable;
+  let finalAction: SignalAction = preferredDirection
+    ? evalRes.confidenceScore >= 84
+      ? preferredDirection === 'BUY'
+        ? 'STRONG BUY'
+        : 'STRONG SELL'
+      : preferredDirection
+    : evalRes.action;
+  let finalGrade = evalRes.signalGrade;
+  let finalWaitReason = evalRes.waitReason;
+  let finalSetupLabel = evalRes.setupLabel;
+  let spreadGuardNote: string | undefined;
+
+  if (effectiveSpread > 0) {
+    const pctRounded = Math.round(spreadToTp1Pct);
+    if (!preferredDirection && finalIsTradeable && spreadToTp1Pct > maxAllowedSpreadPct) {
+      finalIsTradeable = false;
+      finalAction = 'NEUTRAL';
+      finalGrade = 'WAIT';
+      executionMode = 'WAIT_FOR_CONFIRMATION';
+      finalWaitReason = `Spread-to-Target Guard: spread (${effectiveSpread.toFixed(decimals)}) consumes ${pctRounded}% of ${tf.label} TP1 (> ${maxAllowedSpreadPct}% cap) — wait for tighter spread or switch to 1H+.`;
+      finalSetupLabel = `${tf.label} No Signal (Wide Spread ${pctRounded}% of TP1)`;
+      spreadGuardNote = `Spread Blocked (${pctRounded}% of TP1)`;
+    } else {
+      spreadGuardNote = `Spread ${pctRounded}% of TP1 (OK)`;
+    }
   }
 
   const entryRounded = Number(effectiveEntry.toFixed(decimals));
@@ -1457,13 +1660,13 @@ export function computeTimeframeSignalLevels(params: {
     timeframeLabel: tf.label,
     category: tf.category,
     direction,
-    action,
+    action: finalAction,
     confidenceScore: evalRes.confidenceScore,
     compositeScore: evalRes.compositeScore,
-    setupLabel: evalRes.setupLabel,
-    isTradeable: evalRes.isTradeable,
-    waitReason: evalRes.waitReason,
-    signalGrade: evalRes.signalGrade,
+    setupLabel: finalSetupLabel,
+    isTradeable: finalIsTradeable,
+    waitReason: finalWaitReason,
+    signalGrade: finalGrade,
     confluenceCount: evalRes.confluenceCount,
     htfAligned: evalRes.htfAligned,
     htfSummary: evalRes.htfSummary,
@@ -1497,6 +1700,8 @@ export function computeTimeframeSignalLevels(params: {
     macroNote: evalRes.macroNote,
     newsBlocked: evalRes.newsBlocked,
     candleTrigger: evalRes.candleTrigger,
+    scorecardNote: evalRes.scorecardNote,
+    spreadGuardNote,
     computedIndicators: evalRes.computedIndicators,
   };
 }

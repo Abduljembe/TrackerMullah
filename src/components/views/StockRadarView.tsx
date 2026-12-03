@@ -114,7 +114,8 @@ import {
 } from '../../utils/tradingViewSync.ts';
 import { computeTimeframeSignalLevels, getTimeframeProfile, resolveQuoteForTimeframe, sanitizeRiskRewardString, MAX_RISK_REWARD } from '../../utils/signalEngine.ts';
 import { SignalScorecardDesk } from '../common/SignalScorecardDesk.tsx';
-import { recordTrackedSignal, evaluateTrackedSignalsAgainstQuotes } from '../../utils/signalScorecard.ts';
+import { recordTrackedSignal, evaluateTrackedSignalsAgainstQuotes, computeSymbolScorecardEdge, SCORECARD_EVENT } from '../../utils/signalScorecard.ts';
+import { detectRealOrderBlocksAndPools } from '../../utils/orderFlowEngine.ts';
 import { openPaperTradeFromSignal, parseNumericLevel } from '../../utils/paperTradeManager.ts';
 import { useNewsGuard } from '../../utils/newsGuard.ts';
 
@@ -168,6 +169,8 @@ export interface TradingSignal {
   macroNote?: string;
   newsBlocked?: boolean;
   candleTrigger?: string;
+  scorecardNote?: string;
+  spreadGuardNote?: string;
 }
 
 export interface StockProfile {
@@ -1725,6 +1728,19 @@ export const StockRadarView: React.FC = () => {
   const [livePriceFlash, setLivePriceFlash] = useState<'up' | 'down' | null>(null);
   const [liveCandles, setLiveCandles] = useState<Candle[]>([]);
   const [hasRealHistoryCandles, setHasRealHistoryCandles] = useState<boolean>(false);
+  const [htfCandlesMap, setHtfCandlesMap] = useState<Record<string, Candle[]>>({});
+  const [scorecardVersion, setScorecardVersion] = useState<number>(0);
+  const [actionableOnly, setActionableOnly] = useState<boolean>(false);
+
+  useEffect(() => {
+    const onScoreUpdate = () => setScorecardVersion((v) => v + 1);
+    window.addEventListener(SCORECARD_EVENT, onScoreUpdate);
+    window.addEventListener('storage', onScoreUpdate);
+    return () => {
+      window.removeEventListener(SCORECARD_EVENT, onScoreUpdate);
+      window.removeEventListener('storage', onScoreUpdate);
+    };
+  }, []);
 
   // Real-time TradingView WebSocket / SSE feed quotes
   const liveTvQuotes = useTradingViewQuotes(2000);
@@ -1945,11 +1961,12 @@ export const StockRadarView: React.FC = () => {
   const [forexViewMode, setForexViewMode] = useState<'grid' | 'table'>('grid');
   const [forexSentimentFilter, setForexSentimentFilter] = useState<'ALL' | 'BULLISH' | 'BEARISH' | 'NEUTRAL'>('ALL');
 
-  // Live timeframe-aligned signal evaluator for any asset (replaces static hardcoded defaultSignal)
+  // Live timeframe-aligned signal evaluator for any asset (with Scorecard self-calibration + Spread guard)
   const getLiveAssetSignal = useCallback(
     (asset: StockProfile, candlesOverride?: Candle[]) => {
       const tvQ = lookupTradingViewQuote(liveTvQuotes, asset.ticker);
       const spot = tvQ && tvQ.price > 0 ? tvQ.price : asset.currentPrice;
+      const edge = computeSymbolScorecardEdge(asset.ticker, timeframe || '15m');
       const computed = computeTimeframeSignalLevels({
         symbol: asset.ticker.replace('/', ''),
         spotPrice: spot,
@@ -1958,20 +1975,40 @@ export const StockRadarView: React.FC = () => {
         candles: candlesOverride,
         market: asset.market,
         macroContext,
+        scorecardEdge: edge || undefined,
+        pipSpreadStr: asset.pipSpread,
       });
       return {
         action: computed.action,
         direction: computed.direction,
         isTradeable: computed.isTradeable && computed.action !== 'NEUTRAL',
         score: computed.confidenceScore,
+        confluenceCount: computed.confluenceCount,
+        adxValue: computed.computedIndicators?.adx ?? tvQ?.adx ?? 0,
+        signalGrade: computed.signalGrade,
         setup: computed.setupLabel,
         computed,
         spot,
         tvQ,
       };
     },
-    [liveTvQuotes, timeframe, macroContext]
+    [liveTvQuotes, timeframe, macroContext, scorecardVersion]
   );
+
+  // Top 3 Live A+ Setups Leaderboard ranked across all featured assets
+  const topLiveSetups = useMemo(() => {
+    const scored = FEATURED_ASSETS.map((asset) => {
+      const sig = getLiveAssetSignal(asset);
+      return { asset, sig };
+    }).filter((entry) => entry.sig.isTradeable);
+
+    scored.sort((a, b) => {
+      const scoreA = a.sig.score + a.sig.confluenceCount * 4 + (a.sig.adxValue >= 25 ? 4 : 0);
+      const scoreB = b.sig.score + b.sig.confluenceCount * 4 + (b.sig.adxValue >= 25 ? 4 : 0);
+      return scoreB - scoreA;
+    });
+    return scored.slice(0, 3);
+  }, [getLiveAssetSignal]);
 
   // Dedicated full roster of all 34 Forex pairs
   const allForexPairs = useMemo(() => {
@@ -2079,7 +2116,7 @@ export const StockRadarView: React.FC = () => {
     }, 50);
   };
 
-  // Filter stocks, forex pairs, metals & indices
+  // Filter stocks, forex pairs, metals & indices (with Actionable Setups Only option)
   const filteredStocks = useMemo(() => {
     return FEATURED_ASSETS.filter((stock) => {
       if (filterMarket === 'FOREX' && stock.market !== 'FOREX') return false;
@@ -2087,6 +2124,11 @@ export const StockRadarView: React.FC = () => {
       if (filterMarket === 'INDICES' && stock.market !== 'INDICES') return false;
       if (filterMarket === 'NSE' && stock.market !== 'NSE') return false;
       if (filterMarket === 'US' && stock.market !== 'US') return false;
+
+      if (actionableOnly) {
+        const sig = getLiveAssetSignal(stock);
+        if (!sig.isTradeable) return false;
+      }
 
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
@@ -2098,7 +2140,7 @@ export const StockRadarView: React.FC = () => {
       }
       return true;
     });
-  }, [filterMarket, searchQuery]);
+  }, [filterMarket, searchQuery, actionableOnly, getLiveAssetSignal]);
 
   // Fetch AI Analysis with Signal
   const fetchStockAnalysis = async (stock: StockProfile, targetTf?: string) => {
@@ -2495,6 +2537,42 @@ Summary: ${sig.summary}`;
     };
   }, [selectedStock.ticker, selectedStock.currentPrice, selectedStock.changeValue, timeframe, selectedStock.historicalPoints]);
 
+  // Multi-Timeframe Real OHLCV Verification Fetch (15m, 1H, 4H, 1D) for HTF Conflict Guard & MTF Matrix
+  useEffect(() => {
+    let active = true;
+    setHtfCandlesMap({});
+    const framesToFetch = ['15m', '1H', '4H', '1D'];
+
+    Promise.all(
+      framesToFetch.map(async (tfKey) => {
+        try {
+          const res = await fetch(
+            `/api/stocks/history?ticker=${encodeURIComponent(selectedStock.ticker)}&timeframe=${encodeURIComponent(tfKey)}`
+          );
+          if (!res.ok) return [tfKey, null] as const;
+          const json = await res.json();
+          if (json?.success && Array.isArray(json.candles) && json.candles.length >= 26) {
+            return [tfKey, enrichCandlesWithIndicators(json.candles)] as const;
+          }
+        } catch {
+          // ignore network errors
+        }
+        return [tfKey, null] as const;
+      })
+    ).then((entries) => {
+      if (!active) return;
+      const next: Record<string, Candle[]> = {};
+      for (const [k, bars] of entries) {
+        if (bars) next[k] = bars;
+      }
+      setHtfCandlesMap(next);
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [selectedStock.ticker]);
+
   const currentTvQuote = lookupTradingViewQuote(liveTvQuotes, selectedStock.ticker);
   const lastTvPriceRef = useRef<{ ticker: string; price: number } | null>(null);
 
@@ -2754,6 +2832,14 @@ Summary: ${sig.summary}`;
     }
   };
 
+  const effectiveHtfCandles = useMemo(() => {
+    const merged: Record<string, Candle[]> = { ...htfCandlesMap };
+    if (hasRealHistoryCandles && activeCandles.length >= 26) {
+      merged[getTimeframeProfile(timeframe || '15m').label] = activeCandles;
+    }
+    return merged;
+  }, [htfCandlesMap, hasRealHistoryCandles, activeCandles, timeframe]);
+
   const activeSignal = useMemo(() => {
     const p = currentDisplayPrice;
     const currentTv = currentTvQuote;
@@ -2765,6 +2851,11 @@ Summary: ${sig.summary}`;
     const macdVal = tfQuote.macd;
     const macdSig = tfQuote.macdSignal;
 
+    const orderFlowZones = hasRealHistoryCandles && activeCandles.length >= 12
+      ? detectRealOrderBlocksAndPools(activeCandles, p, selectedStock.ticker)
+      : null;
+    const scorecardEdge = computeSymbolScorecardEdge(selectedStock.ticker, tfProfile.label);
+
     const computed = computeTimeframeSignalLevels({
       symbol: selectedStock.ticker.replace('/', ''),
       spotPrice: p,
@@ -2774,6 +2865,11 @@ Summary: ${sig.summary}`;
       market: selectedStock.market,
       macroContext,
       newsHazard: radarNewsGuard,
+      htfCandles: effectiveHtfCandles,
+      orderBlocks: orderFlowZones?.orderBlocks,
+      liquidityPools: orderFlowZones?.liquidityPools,
+      scorecardEdge: scorecardEdge || undefined,
+      pipSpreadStr: selectedStock.pipSpread,
     });
 
     const effRsi = typeof rsiVal === 'number' ? rsiVal : computed.computedIndicators?.rsi;
@@ -2888,6 +2984,8 @@ Summary: ${sig.summary}`;
       macroNote: computed.macroNote,
       newsBlocked: computed.newsBlocked,
       candleTrigger: computed.candleTrigger,
+      scorecardNote: computed.scorecardNote,
+      spreadGuardNote: computed.spreadGuardNote,
       confirmationScore: !computed.isTradeable
         ? (computed.waitReason || `No Signal (${computed.htfSummary})`)
         : typeof effAdx === 'number'
@@ -2934,7 +3032,7 @@ Summary: ${sig.summary}`;
       },
       multiAspectAnalysis: aiAligned ? matchedAiReport?.multiAspectAnalysis : undefined,
     };
-  }, [aiReport, selectedStock, currentDisplayPrice, currentTvQuote, timeframe, activeCandles, hasRealHistoryCandles, macroContext, radarNewsGuard]);
+  }, [aiReport, selectedStock, currentDisplayPrice, currentTvQuote, timeframe, activeCandles, hasRealHistoryCandles, effectiveHtfCandles, scorecardVersion, macroContext, radarNewsGuard]);
 
   // Automatically open a deduplicated Paper Trade ONLY when signal is tradeable (passes HTF + Anti-Chop filter)
   useEffect(() => {
@@ -3253,9 +3351,69 @@ Summary: ${sig.summary}`;
           </div>
         </div>
 
+        {/* Top 3 Live A+ Setups Leaderboard & Actionable-Only Filter */}
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#091221] border border-[#172844]">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <span className="text-[10px] font-mono font-black uppercase tracking-wider text-[#0df2c9] flex items-center gap-1 shrink-0">
+              <Flame className="w-3.5 h-3.5 text-[#0df2c9]" />
+              <span>Top Live Setups ({timeframe}):</span>
+            </span>
+            {topLiveSetups.length === 0 ? (
+              <span className="text-[11px] font-mono text-amber-300">
+                All pairs flat / choppy right now — standing by for 3/5+ alignment
+              </span>
+            ) : (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {topLiveSetups.map(({ asset, sig }, idx) => {
+                  const isBull = sig.direction === 'BUY';
+                  const isCur = selectedStock.ticker === asset.ticker;
+                  return (
+                    <button
+                      key={asset.ticker}
+                      type="button"
+                      onClick={() => setSelectedStock(asset)}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-mono font-bold border transition-all cursor-pointer ${
+                        isCur
+                          ? 'bg-teal-500/20 border-teal-400 text-white shadow-sm'
+                          : isBull
+                          ? 'bg-emerald-500/10 hover:bg-emerald-500/20 border-emerald-500/35 text-emerald-300'
+                          : 'bg-rose-500/10 hover:bg-rose-500/20 border-rose-500/35 text-rose-300'
+                      }`}
+                    >
+                      <span className="text-slate-400">#{idx + 1}</span>
+                      <span className="text-white">{asset.ticker}</span>
+                      <span>{sig.action}</span>
+                      <span className="text-[#0df2c9]">{sig.score}%</span>
+                      <span className="text-[9px] text-slate-400">{sig.signalGrade}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setActionableOnly((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-[11px] font-mono font-bold border transition-colors cursor-pointer shrink-0 ${
+              actionableOnly
+                ? 'bg-teal-500/20 border-teal-400/60 text-[#0df2c9]'
+                : 'bg-[#0d182b] border-[#1d3152] text-slate-400 hover:text-white'
+            }`}
+            title="Hide NO SIGNAL pairs from the ticker strip and show only confirmed BUY/SELL setups"
+          >
+            <Filter className="w-3 h-3" />
+            <span>Actionable Only {actionableOnly ? `(${filteredStocks.length})` : ''}</span>
+          </button>
+        </div>
+
         {/* Horizontal Ticker Chips with Live Signal Badges */}
         <div className="flex items-center gap-2 overflow-x-auto pb-1 scrollbar-none">
-          {filteredStocks.map((stock) => {
+          {filteredStocks.length === 0 ? (
+            <div className="px-4 py-2.5 rounded-xl bg-[#0c1322] border border-amber-500/30 text-xs font-mono text-amber-300">
+              No actionable BUY/SELL setups match the current filter on {timeframe} — toggle "Actionable Only" off to browse all markets.
+            </div>
+          ) : filteredStocks.map((stock) => {
             const isSelected = selectedStock.ticker === stock.ticker;
             const tvQ = lookupTradingViewQuote(liveTvQuotes, stock.ticker);
 
@@ -4543,6 +4701,7 @@ Summary: ${sig.summary}`;
               currentPrice={currentDisplayPrice}
               pipSpread={selectedStock.pipSpread}
               activeTimeframe={timeframe}
+              htfCandles={effectiveHtfCandles}
               onSelectTimeframe={(tf) => {
                 setTimeframe(tf as Timeframe);
               }}
@@ -4576,6 +4735,8 @@ Summary: ${sig.summary}`;
                 macroNote: activeSignal.macroNote,
                 newsBlocked: activeSignal.newsBlocked,
                 candleTrigger: activeSignal.candleTrigger,
+                scorecardNote: activeSignal.scorecardNote,
+                spreadGuardNote: activeSignal.spreadGuardNote,
               }}
               onExecutePaperTrade={handleExecuteSignalToPaper}
               onOpenPriceAlert={(_target) => {

@@ -389,3 +389,81 @@ export async function dispatchSignalWebhook(payload: {
     copiedOnly: channels.length === 0,
   };
 }
+
+export interface SymbolScorecardEdge {
+  symbol: string;
+  timeframe?: string;
+  winRate: number;
+  sampleSize: number;
+  avgR: number;
+  scoreDelta: number;
+  note: string;
+}
+
+/**
+ * Self-calibrating Scorecard feedback loop: evaluates historical resolved outcomes
+ * for a symbol (preferring same timeframe when >=4 samples exist, else overall symbol).
+ */
+export function computeSymbolScorecardEdge(
+  symbol: string,
+  timeframe?: string,
+  recordsOverride?: TrackedSignalRecord[]
+): SymbolScorecardEdge | null {
+  const cleanSym = symbol.trim().toUpperCase().replace('/', '');
+  if (!cleanSym) return null;
+
+  const list = recordsOverride ?? loadTrackedSignals();
+  const resolvedForSym = list.filter(
+    (rec) =>
+      rec.symbol.replace('/', '').toUpperCase() === cleanSym &&
+      (rec.status === 'TP1_HIT' || rec.status === 'TP2_HIT' || rec.status === 'STOPPED_OUT')
+  );
+
+  if (resolvedForSym.length < 4) return null;
+
+  const cleanTf = timeframe?.trim().toUpperCase();
+  const tfMatches = cleanTf
+    ? resolvedForSym.filter((rec) => rec.timeframe.trim().toUpperCase() === cleanTf)
+    : [];
+  const sample = tfMatches.length >= 4 ? tfMatches : resolvedForSym;
+  const usedTfLabel = tfMatches.length >= 4 ? cleanTf : undefined;
+
+  const wins = sample.filter((r) => r.status === 'TP1_HIT' || r.status === 'TP2_HIT').length;
+  const winRate = Math.round((wins / sample.length) * 100);
+  const avgR = Number(
+    (
+      sample.reduce((sum, r) => {
+        if (typeof r.realizedR === 'number' && Number.isFinite(r.realizedR)) return sum + r.realizedR;
+        return sum + (r.status === 'STOPPED_OUT' ? -1 : 1.2);
+      }, 0) / sample.length
+    ).toFixed(2)
+  );
+
+  let scoreDelta = 0;
+  let tag = 'Neutral';
+  if (winRate < 42) {
+    scoreDelta = -8;
+    tag = 'Cold Streak';
+  } else if (winRate < 52) {
+    scoreDelta = -4;
+    tag = 'Caution';
+  } else if (winRate >= 70 && avgR > 0.3) {
+    scoreDelta = 4;
+    tag = 'Hot Edge';
+  } else if (winRate >= 58 && avgR > 0) {
+    scoreDelta = 2;
+    tag = 'Proven';
+  }
+
+  const tfTxt = usedTfLabel ? ` ${usedTfLabel}` : '';
+  const signTxt = scoreDelta > 0 ? `+${scoreDelta}%` : scoreDelta < 0 ? `${scoreDelta}%` : '0%';
+  return {
+    symbol: cleanSym,
+    timeframe: usedTfLabel,
+    winRate,
+    sampleSize: sample.length,
+    avgR,
+    scoreDelta,
+    note: `Scorecard ${tag}${tfTxt}: ${winRate}% WR / ${avgR >= 0 ? '+' : ''}${avgR}R (${sample.length} trades, ${signTxt})`,
+  };
+}

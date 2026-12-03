@@ -54,6 +54,8 @@ import {
   Minus,
   Undo2,
   Target,
+  Bell,
+  BellOff,
 } from 'lucide-react';
 
 import {
@@ -68,14 +70,18 @@ import {
 import {
   ChartDrawingItem,
   ChartDrawingPoint,
+  DrawingAlertHit,
   DrawingToolMode,
   CHART_DRAWINGS_UPDATED_EVENT,
   addChartDrawing,
   clearChartDrawingsForTicker,
+  evaluateDrawingCrossAlert,
   loadChartDrawingsForTicker,
+  markChartDrawingTriggered,
   removeChartDrawing,
 } from '../../utils/chartDrawings.ts';
 import { CHART_DRAWINGS_HYDRATED_EVENT } from '../../utils/tradingCloudSync.ts';
+import { playAlertChime } from './PriceAlertsModal.tsx';
 
 export type ChartStyleType = 'candles' | 'hollow' | 'line' | 'area' | 'bars';
 
@@ -162,9 +168,12 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const [chartDrawings, setChartDrawings] = useState<ChartDrawingItem[]>(() =>
     loadChartDrawingsForTicker(ticker)
   );
+  const [drawAlertsEnabled, setDrawAlertsEnabled] = useState<boolean>(true);
+  const [triggeredDrawAlert, setTriggeredDrawAlert] = useState<DrawingAlertHit | null>(null);
   const drawingToolRef = useRef<DrawingToolMode>('cursor');
   const pendingPointRef = useRef<ChartDrawingPoint | null>(null);
   const candlesRef = useRef<Candle[]>(candles);
+  const prevLivePriceForDrawRef = useRef<{ ticker: string; price: number } | null>(null);
 
   useEffect(() => {
     drawingToolRef.current = activeDrawingTool;
@@ -181,7 +190,59 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   useEffect(() => {
     setChartDrawings(loadChartDrawingsForTicker(ticker));
     setPendingDrawPoint(null);
+    setTriggeredDrawAlert(null);
   }, [ticker]);
+
+  // Price-to-Drawing Alert Engine: fires audio + banner + Notification + webhook when live price crosses any H-Line, Trendline, Fib, or R:R level
+  useEffect(() => {
+    if (!currentLivePrice || !(currentLivePrice > 0)) return;
+    const prev = prevLivePriceForDrawRef.current;
+    if (prev && prev.ticker === ticker && prev.price !== currentLivePrice && drawAlertsEnabled && chartDrawings.length > 0) {
+      const nowSec = candles.length > 0 ? candles[candles.length - 1].time : Math.floor(Date.now() / 1000);
+      const hits = evaluateDrawingCrossAlert(chartDrawings, prev.price, currentLivePrice, nowSec, ticker);
+      if (hits.length > 0) {
+        playAlertChime();
+        const topHit = hits[0];
+        setTriggeredDrawAlert(topHit);
+        hits.forEach((h) => markChartDrawingTriggered(h.drawingId));
+        setChartDrawings(loadChartDrawingsForTicker(ticker));
+
+        if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+          try {
+            new Notification(`${ticker} Chart Level Hit`, {
+              body: `${topHit.label} ${topHit.direction === 'CROSSED_ABOVE' ? 'crossed above' : 'crossed below'} @ ${topHit.livePrice}`,
+            });
+          } catch {}
+        }
+
+        const tgToken = localStorage.getItem('mullah_tg_token') || '';
+        const tgChatId = localStorage.getItem('mullah_tg_chat_id') || '';
+        const discordUrl = localStorage.getItem('mullah_discord_webhook') || '';
+        const msg = `🔔 *CHART DRAWING ALERT* — #${ticker.replace('/', '')}\n📍 ${topHit.label} (${topHit.direction === 'CROSSED_ABOVE' ? 'Crossed Above ↗️' : 'Crossed Below ↘️'})\n💹 Live Price: \`${topHit.livePrice}\``;
+        if (tgToken && tgChatId) {
+          fetch(`https://api.telegram.org/bot${tgToken}/sendMessage`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ chat_id: tgChatId, text: msg, parse_mode: 'Markdown' }),
+          }).catch(() => {});
+        }
+        if (discordUrl) {
+          fetch(discordUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ content: msg }),
+          }).catch(() => {});
+        }
+      }
+    }
+    prevLivePriceForDrawRef.current = { ticker, price: currentLivePrice };
+  }, [currentLivePrice, ticker, drawAlertsEnabled, chartDrawings, candles]);
+
+  useEffect(() => {
+    if (!triggeredDrawAlert) return;
+    const t = setTimeout(() => setTriggeredDrawAlert(null), 8500);
+    return () => clearTimeout(t);
+  }, [triggeredDrawAlert]);
 
   useEffect(() => {
     const reload = () => setChartDrawings(loadChartDrawingsForTicker(ticker));
@@ -1072,6 +1133,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           label: `S/R ${clickedPrice.toFixed(pDigits)}`,
           color: '#38bdf8',
           createdAt: Date.now(),
+          alertEnabled: true,
         };
         addChartDrawing(created);
         setChartDrawings(loadChartDrawingsForTicker(ticker));
@@ -1101,6 +1163,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           stopPrice,
           targetPrice,
           createdAt: Date.now(),
+          alertEnabled: true,
         };
         addChartDrawing(created);
         setChartDrawings(loadChartDrawingsForTicker(ticker));
@@ -1122,6 +1185,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           p2: pt,
           color: tool === 'trendline' ? '#f59e0b' : '#0df2c9',
           createdAt: Date.now(),
+          alertEnabled: true,
         };
         addChartDrawing(created);
         setChartDrawings(loadChartDrawingsForTicker(ticker));
@@ -1773,6 +1837,23 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             </span>
           )}
 
+          <button
+            type="button"
+            onClick={() => setDrawAlertsEnabled((v) => !v)}
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-mono font-bold transition-colors cursor-pointer ${
+              drawAlertsEnabled
+                ? 'bg-teal-500/15 border-teal-500/40 text-[#0df2c9]'
+                : 'bg-[#0e1726] border-[#1b2b45] text-slate-500 hover:text-slate-300'
+            }`}
+            title="Audio + Telegram/Discord alert when live price crosses any drawn H-Line, Trendline, or Fib 50%/61.8% level"
+          >
+            {drawAlertsEnabled ? <Bell className="w-3 h-3" /> : <BellOff className="w-3 h-3" />}
+            <span>
+              Draw Alerts {drawAlertsEnabled ? 'ON' : 'OFF'}
+              {chartDrawings.length > 0 ? ` (${chartDrawings.filter((d) => d.alertEnabled !== false).length})` : ''}
+            </span>
+          </button>
+
           {chartDrawings.length > 0 && (
             <div className="flex items-center gap-1">
               <button
@@ -1806,6 +1887,27 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           )}
         </div>
       </div>
+
+      {/* Price-to-Drawing Alert Toast Banner */}
+      {triggeredDrawAlert && (
+        <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-teal-500/15 border border-teal-500/45 text-xs font-mono text-teal-200 animate-in fade-in duration-200">
+          <div className="flex items-center gap-2 min-w-0">
+            <Bell className="w-3.5 h-3.5 text-[#0df2c9] shrink-0 animate-bounce" />
+            <span className="truncate">
+              <strong className="text-white">{triggeredDrawAlert.ticker}</strong>{' '}
+              {triggeredDrawAlert.direction === 'CROSSED_ABOVE' ? 'crossed above' : 'crossed below'}{' '}
+              <strong className="text-[#0df2c9]">{triggeredDrawAlert.label}</strong> @ {triggeredDrawAlert.livePrice}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setTriggeredDrawAlert(null)}
+            className="text-[10px] text-slate-400 hover:text-white px-1.5 py-0.5 rounded hover:bg-slate-800 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Interactive TradingView Canvas Container with Legend Overlay */}
       <div className="relative w-full rounded-2xl overflow-hidden border border-[#142036] bg-[#070b14] shadow-inner">
