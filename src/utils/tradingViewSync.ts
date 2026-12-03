@@ -246,7 +246,31 @@ function mergeQuotesSafely(
     const existing = next[k];
     if (existing && !existing.isFallback && q.isFallback) continue;
     if (existing?.isLiveDerivTechnicals && !q.isLiveDerivTechnicals) continue;
-    next[k] = q;
+    if (existing && !existing.isFallback && !q.isFallback && existing.time && q.time) {
+      const existingTs = Date.parse(existing.time);
+      const incomingTs = Date.parse(q.time);
+      if (Number.isFinite(existingTs) && Number.isFinite(incomingTs) && incomingTs < existingTs) {
+        // Keep newer WS/SSE price/bid/ask while enriching technical indicators if incoming brings them
+        if (q.timeframeSignals && !existing.timeframeSignals) {
+          next[k] = {
+            ...q,
+            price: existing.price,
+            bid: existing.bid,
+            ask: existing.ask,
+            changePercent: existing.changePercent,
+            changeValue: existing.changeValue,
+            high: existing.high,
+            low: existing.low,
+            open: existing.open,
+            time: existing.time,
+          };
+        }
+        continue;
+      }
+    }
+    next[k] = existing?.timeframeSignals && !q.timeframeSignals
+      ? { ...q, timeframeSignals: existing.timeframeSignals }
+      : q;
   }
   return next;
 }
@@ -299,7 +323,7 @@ function ensureSharedStream() {
       if (subscribers.size > 0) {
         setTimeout(() => {
           if (subscribers.size > 0) ensureSharedStream();
-        }, 3000);
+        }, 1200);
       }
     };
   } catch {
@@ -310,7 +334,7 @@ function ensureSharedStream() {
 async function fetchSharedQuotes(force = false): Promise<Record<string, LiveTvQuote>> {
   const now = Date.now();
   const hasLiveGold = Boolean(sharedQuotesCache['OANDA:XAUUSD'] && !sharedQuotesCache['OANDA:XAUUSD'].isFallback);
-  if (!force && hasLiveGold && now - lastSharedFetch < 900 && Object.keys(sharedQuotesCache).length > 0) {
+  if (!force && hasLiveGold && now - lastSharedFetch < 350 && Object.keys(sharedQuotesCache).length > 0) {
     return sharedQuotesCache;
   }
   if (!force && inflightPromise) return inflightPromise;
@@ -464,7 +488,7 @@ export function extractMacroCorrelationContext(quotes: Record<string, LiveTvQuot
 /**
  * Shared React hook to subscribe any desk or panel to live TradingView quotes.
  */
-export function useTradingViewQuotes(pollMs: number = 2500): Record<string, LiveTvQuote> {
+export function useTradingViewQuotes(pollMs: number = 1500): Record<string, LiveTvQuote> {
   const [quotes, setQuotes] = useState<Record<string, LiveTvQuote>>(sharedQuotesCache);
 
   useEffect(() => {
@@ -477,6 +501,9 @@ export function useTradingViewQuotes(pollMs: number = 2500): Record<string, Live
 
     if (Object.keys(sharedQuotesCache).length > 0) {
       setQuotes({ ...sharedQuotesCache });
+      if (Date.now() - lastSseMessageAt > Math.max(pollMs, 1000)) {
+        fetchSharedQuotes();
+      }
     } else {
       fetchSharedQuotes();
     }
@@ -484,7 +511,7 @@ export function useTradingViewQuotes(pollMs: number = 2500): Record<string, Live
     // Fallback poll when SSE hasn't delivered a tick recently OR when TradingView live feed hasn't hydrated yet
     const timer = setInterval(() => {
       const hasLiveGold = Boolean(sharedQuotesCache['OANDA:XAUUSD'] && !sharedQuotesCache['OANDA:XAUUSD'].isFallback);
-      if (!hasLiveGold || Date.now() - lastSseMessageAt > Math.max(pollMs, 3500)) {
+      if (!hasLiveGold || Date.now() - lastSseMessageAt > Math.max(pollMs, 900)) {
         fetchSharedQuotes(!hasLiveGold);
       }
     }, pollMs);

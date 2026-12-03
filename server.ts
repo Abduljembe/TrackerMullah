@@ -220,13 +220,31 @@ function isServerMarketOpen(symbol: string, now = new Date()): boolean {
 
 let tvQuotesCache: Record<string, TradingViewQuote> = {};
 let lastTvQuotesFetch = 0;
+let tvScannerBgPromise: Promise<void> | null = null;
 const tvWsLastTickBySymbol: Record<string, number> = {};
+const tvWsLastBidAskBySymbol: Record<string, number> = {};
 let tvWsConnected = false;
 let tvWsLastTickAt = 0;
 let tvWsConnecting = false;
 let tvWsStarted = false;
 const tvSseClients = new Set<express.Response>();
 let tvBroadcastTimer: NodeJS.Timeout | null = null;
+
+function sanitizeBidAskForPrice(
+  price: number,
+  bid: number | undefined,
+  ask: number | undefined
+): { bid?: number; ask?: number } {
+  const validBid = typeof bid === 'number' && Number.isFinite(bid) && bid > 0 ? bid : undefined;
+  const validAsk = typeof ask === 'number' && Number.isFinite(ask) && ask > 0 ? ask : undefined;
+  if (!validBid || !validAsk || !(price > 0)) return {};
+  if (validAsk < validBid) return {};
+  const maxSkew = price * 0.004;
+  if (Math.abs(validBid - price) > maxSkew || Math.abs(validAsk - price) > maxSkew) {
+    return {};
+  }
+  return { bid: validBid, ask: validAsk };
+}
 
 function broadcastTvQuotesToSse() {
   if (tvSseClients.size === 0 || tvBroadcastTimer) return;
@@ -236,6 +254,7 @@ function broadcastTvQuotesToSse() {
     const payload = `data: ${JSON.stringify({
       success: true,
       timestamp: new Date().toISOString(),
+      wsConnected: tvWsConnected,
       quotes: tvQuotesCache,
     })}\n\n`;
     for (const client of tvSseClients) {
@@ -245,7 +264,7 @@ function broadcastTvQuotesToSse() {
         tvSseClients.delete(client);
       }
     }
-  }, 200);
+  }, 45);
 }
 
 function applyTvQuoteAliases(target: Record<string, TradingViewQuote>, rawSym: string, q: TradingViewQuote) {
@@ -471,13 +490,20 @@ function startTradingViewWebSocketStream() {
               const v = msg.p[1].v || {};
               if (!rawSym) continue;
               const prev = tvQuotesCache[rawSym];
-              const bidVal = typeof v.bid === 'number' && v.bid > 0 ? v.bid : prev?.bid;
-              const askVal = typeof v.ask === 'number' && v.ask > 0 ? v.ask : prev?.ask;
+              const hasWsBid = typeof v.bid === 'number' && v.bid > 0;
+              const hasWsAsk = typeof v.ask === 'number' && v.ask > 0;
+              const rawBid = hasWsBid ? v.bid : prev?.bid;
+              const rawAsk = hasWsAsk ? v.ask : prev?.ask;
               const lpPrice = typeof v.lp === 'number' && v.lp > 0 ? v.lp : undefined;
               const prevLivePrice = prev && !prev.isFallback && prev.price > 0 ? prev.price : undefined;
-              const midFallback = bidVal && askVal ? Number(((bidVal + askVal) / 2).toFixed(rawSym.includes('JPY') ? 3 : rawSym.includes('XAU') ? 3 : 5)) : undefined;
+              const midFallback = rawBid && rawAsk ? Number(((rawBid + rawAsk) / 2).toFixed(rawSym.includes('JPY') ? 3 : rawSym.includes('XAU') ? 3 : 5)) : undefined;
               const price = lpPrice ?? prevLivePrice ?? midFallback;
               if (typeof price !== 'number' || price <= 0) continue;
+
+              if (hasWsBid || hasWsAsk) {
+                tvWsLastBidAskBySymbol[rawSym] = nowMs;
+              }
+              const { bid: bidVal, ask: askVal } = sanitizeBidAskForPrice(price, rawBid, rawAsk);
 
               const merged: TradingViewQuote = {
                 ...(prev || {}),
@@ -853,11 +879,26 @@ function injectDerivQuotes(target: Record<string, TradingViewQuote>, timeIso: st
 export async function fetchLiveTradingViewQuotes(forceRefresh = false): Promise<Record<string, TradingViewQuote>> {
   startTradingViewWebSocketStream();
   const now = Date.now();
-  const wsFresh = tvWsConnected && now - tvWsLastTickAt < 15000 && Boolean(tvQuotesCache['OANDA:XAUUSD'] && !tvQuotesCache['OANDA:XAUUSD'].isFallback);
-  // When live TradingView WebSocket is streaming ticks, only refresh REST technical indicators every 5s unless forced
-  const cacheTtl = wsFresh ? 5000 : 800;
-  if (!forceRefresh && now - lastTvQuotesFetch < cacheTtl && tvQuotesCache['OANDA:XAUUSD'] && !tvQuotesCache['OANDA:XAUUSD'].isFallback) {
-    return tvQuotesCache;
+  const hasCachedLiveGold = Boolean(tvQuotesCache['OANDA:XAUUSD'] && !tvQuotesCache['OANDA:XAUUSD'].isFallback);
+  const wsFresh = tvWsConnected && now - tvWsLastTickAt < 15000 && hasCachedLiveGold;
+
+  // When TradingView WebSocket is actively streaming into tvQuotesCache, return cache immediately (0ms delay!)
+  // and refresh REST technical indicator columns non-blockingly in background every 5s.
+  if (!forceRefresh && hasCachedLiveGold) {
+    if (wsFresh) {
+      if (now - lastTvQuotesFetch >= 5000 && !tvScannerBgPromise) {
+        tvScannerBgPromise = fetchLiveTradingViewQuotes(true)
+          .then(() => {})
+          .catch(() => {})
+          .finally(() => {
+            tvScannerBgPromise = null;
+          });
+      }
+      return tvQuotesCache;
+    }
+    if (now - lastTvQuotesFetch < 800) {
+      return tvQuotesCache;
+    }
   }
 
   const forexTickers = [
@@ -997,17 +1038,27 @@ export async function fetchLiveTradingViewQuotes(forceRefresh = false): Promise<
 
         const bidAskOffset = tfOffset + tfColumns.length;
         const stockBaseIdx = baseTvColumns.length;
-        const rawBid = typeof item.d[bidAskOffset] === 'number' ? Number(item.d[bidAskOffset]) : existing?.bid;
-        const rawAsk = typeof item.d[bidAskOffset + 1] === 'number' ? Number(item.d[bidAskOffset + 1]) : existing?.ask;
+        const hasFreshWsBidAsk =
+          hasFreshWsTick &&
+          tvWsLastBidAskBySymbol[rawSym] &&
+          Date.now() - tvWsLastBidAskBySymbol[rawSym] < 15000;
+        const resolvedPrice = hasFreshWsTick ? existing.price : scannerPrice;
+        const candidateBid = hasFreshWsBidAsk
+          ? existing?.bid
+          : (typeof item.d[bidAskOffset] === 'number' && Number(item.d[bidAskOffset]) > 0 ? Number(item.d[bidAskOffset]) : existing?.bid);
+        const candidateAsk = hasFreshWsBidAsk
+          ? existing?.ask
+          : (typeof item.d[bidAskOffset + 1] === 'number' && Number(item.d[bidAskOffset + 1]) > 0 ? Number(item.d[bidAskOffset + 1]) : existing?.ask);
+        const cleanBidAsk = sanitizeBidAskForPrice(resolvedPrice, candidateBid, candidateAsk);
         const scannerChp = typeof item.d[1] === 'number' && Number.isFinite(Number(item.d[1])) ? Math.round(Number(item.d[1]) * 100) / 100 : 0;
         const scannerCh = typeof item.d[2] === 'number' && Number.isFinite(Number(item.d[2])) ? Number(item.d[2]) : 0;
         const useWsChange = hasFreshWsTick && (existing.changePercent !== 0 || existing.changeValue !== 0 || scannerCh === 0);
 
         const q: TradingViewQuote = {
           symbol: rawSym,
-          price: hasFreshWsTick ? existing.price : scannerPrice,
-          bid: typeof rawBid === 'number' && rawBid > 0 ? rawBid : existing?.bid,
-          ask: typeof rawAsk === 'number' && rawAsk > 0 ? rawAsk : existing?.ask,
+          price: resolvedPrice,
+          bid: cleanBidAsk.bid,
+          ask: cleanBidAsk.ask,
           changePercent: useWsChange ? existing.changePercent : scannerChp,
           changeValue: useWsChange ? existing.changeValue : scannerCh,
           high: hasFreshWsTick && existing.high > 0 ? Math.max(existing.high, Number(item.d[3]) || existing.high) : Number(item.d[3]) || scannerPrice,
@@ -1331,8 +1382,21 @@ export async function fetchLiveTradingViewQuotes(forceRefresh = false): Promise<
     injectDerivQuotes(updated, timeIso);
 
     if (Object.keys(updated).length > 0) {
+      // Preserve any real-time WS ticks that arrived while async scanner HTTP calls were in flight
+      for (const [symKey, tickAt] of Object.entries(tvWsLastTickBySymbol)) {
+        const latestWs = tvQuotesCache[symKey];
+        if (latestWs && !latestWs.isFallback && tickAt > now) {
+          const prevUpdated = updated[symKey];
+          const mergedLatest: TradingViewQuote = {
+            ...(prevUpdated || {}),
+            ...latestWs,
+            timeframeSignals: prevUpdated?.timeframeSignals || latestWs.timeframeSignals,
+          };
+          applyTvQuoteAliases(updated, symKey, mergedLatest);
+        }
+      }
       tvQuotesCache = updated;
-      lastTvQuotesFetch = now;
+      lastTvQuotesFetch = Date.now();
     }
   } catch (err) {
     console.warn('Error fetching TradingView live quotes:', err);
@@ -1350,6 +1414,7 @@ app.get('/api/tradingview/prices', async (req, res) => {
       success: true,
       timestamp: new Date().toISOString(),
       wsConnected: tvWsConnected,
+      wsLastTickAt: tvWsLastTickAt,
       count: Object.keys(quotes).length,
       quotes,
     });
@@ -1363,6 +1428,8 @@ app.get('/api/tradingview/stream', async (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.setTimeout?.(0);
   res.flushHeaders?.();
 
   tvSseClients.add(res);
@@ -1380,6 +1447,7 @@ app.get('/api/tradingview/stream', async (req, res) => {
     res.write(`data: ${JSON.stringify({
       success: true,
       timestamp: new Date().toISOString(),
+      wsConnected: tvWsConnected,
       quotes,
     })}\n\n`);
   } catch {}
@@ -1389,11 +1457,12 @@ app.get('/api/tradingview/stream', async (req, res) => {
 app.get('/api/tradingview/price', async (req, res) => {
   const sym = String(req.query.symbol || 'XAUUSD').toUpperCase();
   const clean = sym.replace('/', '');
-  const quotes = await fetchLiveTradingViewQuotes();
-  const quote = quotes[clean] || quotes[sym] || quotes[`OANDA:${clean}`] || quotes[`FX:${clean}`] || quotes[`NASDAQ:${clean}`] || quotes[`SP:${clean}`];
+  const force = req.query.force === '1' || req.query.refresh === '1';
+  const quotes = await fetchLiveTradingViewQuotes(force);
+  const quote = quotes[clean] || quotes[sym] || quotes[`OANDA:${clean}`] || quotes[`FX:${clean}`] || quotes[`FX_IDC:${clean}`] || quotes[`NASDAQ:${clean}`] || quotes[`SP:${clean}`] || quotes[`NSEKE:${clean}`];
 
   if (quote) {
-    return res.json({ success: true, quote });
+    return res.json({ success: true, wsConnected: tvWsConnected, timestamp: new Date().toISOString(), quote });
   }
   return res.status(404).json({ error: `Price for ${sym} not found in TradingView scanner feed.` });
 });
@@ -3990,11 +4059,265 @@ Provide a crisp, actionable, financial analysis with real numbers, valuation con
   }
 });
 
-// Endpoint 2.4: Real Historical OHLCV Candles via Binance (Crypto Taker-Buy Delta) + Yahoo Finance (Equities, Forex, Metals, Indices)
+// Real-time TradingView WebSocket OHLCV Candle Streamer (eliminates delayed Yahoo futures prices)
+const tvCandlesMicroCache = new Map<string, { fetchedAt: number; candles: any[]; tvSymbol: string }>();
+const tvCandlesInFlight = new Map<string, Promise<any[]>>();
+
+function resolveTradingViewChartSymbol(rawTicker: string): string | null {
+  const upper = rawTicker.toUpperCase().trim();
+  const clean = upper.replace(/[/_\s-]/g, '');
+
+  const explicitMap: Record<string, string> = {
+    XAUUSD: 'OANDA:XAUUSD',
+    GOLD: 'OANDA:XAUUSD',
+    XAGUSD: 'OANDA:XAGUSD',
+    SILVER: 'OANDA:XAGUSD',
+    XPTUSD: 'OANDA:XPTUSD',
+    PLATINUM: 'OANDA:XPTUSD',
+    XPDUSD: 'OANDA:XPDUSD',
+    PALLADIUM: 'OANDA:XPDUSD',
+    XAUEUR: 'OANDA:XAUEUR',
+    HGCOPPER: 'COMEX:HG1!',
+    COPPER: 'COMEX:HG1!',
+    ALUUSD: 'COMEX:ALI1!',
+    WTIUSD: 'NYMEX:CL1!',
+    WTICOUSD: 'NYMEX:CL1!',
+    WTIOIL: 'NYMEX:CL1!',
+    OILCRUDE: 'NYMEX:CL1!',
+    BRENT: 'ICEEUR:BRN1!',
+    US500: 'SP:SPX',
+    SPX500: 'SP:SPX',
+    SP500: 'SP:SPX',
+    SPX: 'SP:SPX',
+    NAS100: 'NASDAQ:NDX',
+    USTEC: 'NASDAQ:NDX',
+    USTECH: 'NASDAQ:NDX',
+    US30: 'DJ:DJI',
+    DJ30: 'DJ:DJI',
+    WALLST: 'DJ:DJI',
+    GER40: 'XETR:DAX',
+    DAX: 'XETR:DAX',
+    UK100: 'TVC:UKX',
+    FRA40: 'EURONEXT:PX1',
+    JPN225: 'TVC:NI225',
+    JAP225: 'TVC:NI225',
+    HK50: 'TVC:HSI',
+    AUS200: 'OANDA:AU200AUD',
+    EUSTX50: 'TVC:SX5E',
+    DXY: 'TVC:DXY',
+    US10Y: 'TVC:US10Y',
+    AAPL: 'NASDAQ:AAPL',
+    NVDA: 'NASDAQ:NVDA',
+    MSFT: 'NASDAQ:MSFT',
+    TSLA: 'NASDAQ:TSLA',
+    AMZN: 'NASDAQ:AMZN',
+    GOOGL: 'NASDAQ:GOOGL',
+    META: 'NASDAQ:META',
+    QQQ: 'NASDAQ:QQQ',
+    SPY: 'AMEX:SPY',
+    SCOM: 'NSEKE:SCOM',
+    EQTY: 'NSEKE:EQTY',
+    KCB: 'NSEKE:KCB',
+    EABL: 'NSEKE:EABL',
+    SCBK: 'NSEKE:SCBK',
+    BAT: 'NSEKE:BAT',
+    USDKES: 'FX_IDC:USDKES',
+    GBPKES: 'FX_IDC:GBPKES',
+    EURKES: 'FX_IDC:EURKES',
+    USDUGX: 'FX_IDC:USDUGX',
+    USDTZS: 'FX_IDC:USDTZS',
+    USDSGD: 'FX_IDC:USDSGD',
+    BTCUSD: 'BINANCE:BTCUSDT',
+    BTCUSDT: 'BINANCE:BTCUSDT',
+    ETHUSD: 'BINANCE:ETHUSDT',
+    ETHUSDT: 'BINANCE:ETHUSDT',
+    SOLUSD: 'BINANCE:SOLUSDT',
+    SOLUSDT: 'BINANCE:SOLUSDT',
+    XRPUSD: 'BINANCE:XRPUSDT',
+    XRPUSDT: 'BINANCE:XRPUSDT',
+    LTCUSD: 'BINANCE:LTCUSDT',
+    DOGEUSD: 'BINANCE:DOGEUSDT',
+    ADAUSD: 'BINANCE:ADAUSDT',
+    BNBUSD: 'BINANCE:BNBUSDT',
+    BNBUSDT: 'BINANCE:BNBUSDT',
+  };
+
+  if (explicitMap[clean]) return explicitMap[clean];
+  if (upper.includes(':')) return upper;
+
+  // Standard 6-char FX pairs (e.g. EUR/USD -> FX:EURUSD)
+  if (/^[A-Z]{6}$/.test(clean) && !clean.startsWith('1HZ')) {
+    return `FX:${clean}`;
+  }
+  return null;
+}
+
+function mapTimeframeToTvResolution(rawTf: string): { resolution: string; count: number; isIntraday: boolean } {
+  const trimmed = String(rawTf || '15m').trim();
+  if (trimmed === '1m') return { resolution: '1', count: 120, isIntraday: true };
+  if (trimmed === '3m') return { resolution: '3', count: 120, isIntraday: true };
+  if (trimmed === '5m') return { resolution: '5', count: 120, isIntraday: true };
+  if (trimmed === '15m') return { resolution: '15', count: 120, isIntraday: true };
+  if (trimmed === '30m') return { resolution: '30', count: 120, isIntraday: true };
+  if (trimmed === '45m') return { resolution: '45', count: 120, isIntraday: true };
+  const up = trimmed.toUpperCase();
+  if (up === '1H') return { resolution: '60', count: 120, isIntraday: true };
+  if (up === '2H') return { resolution: '120', count: 120, isIntraday: true };
+  if (up === '4H') return { resolution: '240', count: 120, isIntraday: true };
+  if (up === '1D') return { resolution: '1D', count: 140, isIntraday: false };
+  if (up === '1W') return { resolution: '1W', count: 120, isIntraday: false };
+  if (up === '1M') return { resolution: '1M', count: 60, isIntraday: false };
+  if (up === '6M') return { resolution: '1D', count: 180, isIntraday: false };
+  if (up === '1Y') return { resolution: '1D', count: 260, isIntraday: false };
+  if (up === 'ALL') return { resolution: '1W', count: 160, isIntraday: false };
+  return { resolution: '15', count: 120, isIntraday: true };
+}
+
+function formatTvCandleRow(t: number, o: number, h: number, l: number, c: number, v: number, isIntraday: boolean) {
+  const d = new Date(t * 1000);
+  const timeLabel = isIntraday
+    ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
+    : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  const fullDate = isIntraday
+    ? `${d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} ${timeLabel}`
+    : d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+  const dec = o < 10 ? 5 : o < 50 ? 3 : 2;
+  return {
+    time: t,
+    timeLabel,
+    fullDate,
+    open: Number(o.toFixed(dec)),
+    high: Number(h.toFixed(dec)),
+    low: Number(l.toFixed(dec)),
+    close: Number(c.toFixed(dec)),
+    volume: Math.round(Number.isFinite(v) && v >= 0 ? v : 0),
+  };
+}
+
+async function fetchTradingViewWsCandles(
+  tvSymbol: string,
+  resolution: string,
+  count: number,
+  isIntraday: boolean,
+  forceRefresh = false
+): Promise<any[]> {
+  if (typeof WebSocket === 'undefined') return [];
+  const cacheKey = `${tvSymbol}|${resolution}|${count}`;
+  const now = Date.now();
+  const cached = tvCandlesMicroCache.get(cacheKey);
+  if (!forceRefresh && cached && now - cached.fetchedAt < 1800 && cached.candles.length >= 5) {
+    return cached.candles;
+  }
+  const existingFlight = tvCandlesInFlight.get(cacheKey);
+  if (existingFlight) return existingFlight;
+
+  const flight = new Promise<any[]>((resolve) => {
+    let settled = false;
+    let ws: WebSocket | null = null;
+    const collected: any[] = [];
+    const finish = (rows: any[]) => {
+      if (settled) return;
+      settled = true;
+      try { ws?.close(); } catch {}
+      if (rows.length >= 5) {
+        tvCandlesMicroCache.set(cacheKey, { fetchedAt: Date.now(), candles: rows, tvSymbol });
+      }
+      resolve(rows);
+    };
+    const timer = setTimeout(() => finish(collected), 4200);
+
+    try {
+      const socket = new (WebSocket as any)('wss://data.tradingview.com/socket.io/websocket', {
+        headers: {
+          Origin: 'https://www.tradingview.com',
+          'User-Agent': TV_REQUEST_HEADERS['User-Agent'],
+        },
+      });
+      ws = socket;
+      const pack = (m: string, p: any[]) => {
+        const s = JSON.stringify({ m, p });
+        return `~m~${s.length}~m~${s}`;
+      };
+      const chartSession = `cs_${Math.random().toString(36).slice(2, 10)}`;
+
+      socket.onopen = () => {
+        socket.send(pack('set_auth_token', ['unauthorized_user_token']));
+        socket.send(pack('chart_create_session', [chartSession, '']));
+        socket.send(
+          pack('resolve_symbol', [
+            chartSession,
+            'sds_sym_1',
+            `=${JSON.stringify({ symbol: tvSymbol, adjustment: 'splits', session: 'regular' })}`,
+          ])
+        );
+        socket.send(pack('create_series', [chartSession, 'sds_1', 's1', 'sds_sym_1', resolution, count, '']));
+      };
+
+      socket.onmessage = (event: any) => {
+        const raw = typeof event.data === 'string' ? event.data : String(event.data || '');
+        if (!raw) return;
+        const hbMatches = raw.match(/~h~\d+/g);
+        if (hbMatches) {
+          for (const hb of hbMatches) {
+            try { socket.send(`~m~${hb.length}~m~${hb}`); } catch {}
+          }
+        }
+        const parts = raw.split(/~m~\d+~m~/).filter(Boolean);
+        for (const part of parts) {
+          if (!part.startsWith('{')) continue;
+          try {
+            const msg = JSON.parse(part);
+            const seriesArr = (msg.m === 'timescale_update' || msg.m === 'du') ? msg.p?.[1]?.sds_1?.s : null;
+            if (Array.isArray(seriesArr) && seriesArr.length > 0) {
+              collected.length = 0;
+              for (const item of seriesArr) {
+                const v = item?.v;
+                if (!Array.isArray(v) || v.length < 5) continue;
+                const t = Number(v[0]);
+                const o = Number(v[1]);
+                const h = Number(v[2]);
+                const l = Number(v[3]);
+                const c = Number(v[4]);
+                const vol = Number(v[5] ?? 0);
+                if (!Number.isFinite(t) || !(o > 0) || !(h > 0) || !(l > 0) || !(c > 0)) continue;
+                collected.push(formatTvCandleRow(t, o, h, l, c, vol, isIntraday));
+              }
+            } else if (msg.m === 'series_completed' && collected.length > 0) {
+              clearTimeout(timer);
+              finish([...collected]);
+              return;
+            } else if (msg.m === 'symbol_error' || msg.m === 'series_error') {
+              clearTimeout(timer);
+              finish([]);
+              return;
+            }
+          } catch {}
+        }
+      };
+
+      socket.onerror = () => {
+        clearTimeout(timer);
+        finish([...collected]);
+      };
+    } catch {
+      clearTimeout(timer);
+      finish([]);
+    }
+  }).finally(() => {
+    tvCandlesInFlight.delete(cacheKey);
+  });
+
+  tvCandlesInFlight.set(cacheKey, flight);
+  return flight;
+}
+
+// Endpoint 2.4: Real-Time Historical & Live OHLCV Candles via Binance (Crypto Taker-Buy) + TradingView WebSocket (Forex, Metals, Indices, Equities) + Yahoo Fallback
 app.get('/api/stocks/history', async (req, res) => {
   try {
     const rawTicker = String(req.query.ticker || '').toUpperCase().trim();
-    const tf = String(req.query.timeframe || '1D').toUpperCase();
+    const rawTf = String(req.query.timeframe || '1D').trim();
+    const tf = rawTf.toUpperCase();
+    const force = req.query.force === '1' || req.query.refresh === '1';
     if (!rawTicker) {
       return res.status(400).json({ success: false, error: 'Ticker is required' });
     }
@@ -4006,7 +4329,7 @@ app.get('/api/stocks/history', async (req, res) => {
       return res.json({ success: false, candles: [], reason: 'deriv_ws' });
     }
 
-    // Try Binance public spot klines first for major Crypto pairs (gives genuine volume + takerBuyVolume!)
+    // 1. Binance public spot klines first for major Crypto pairs (matches BINANCE:* on TradingView + provides takerBuyVolume)
     const binanceMap: Record<string, string> = {
       BTCUSD: 'BTCUSDT',
       BTCUSDT: 'BTCUSDT',
@@ -4018,6 +4341,8 @@ app.get('/api/stocks/history', async (req, res) => {
       BNBUSDT: 'BNBUSDT',
       XRPUSD: 'XRPUSDT',
       XRPUSDT: 'XRPUSDT',
+      LTCUSD: 'LTCUSDT',
+      LTCUSDT: 'LTCUSDT',
       ADAUSD: 'ADAUSDT',
       DOGEUSD: 'DOGEUSDT',
     };
@@ -4025,7 +4350,7 @@ app.get('/api/stocks/history', async (req, res) => {
     if (binanceSym) {
       try {
         const tfBinanceMap: Record<string, string> = {
-          '1M': req.query.timeframe === '1m' ? '1m' : '1M',
+          '1M': rawTf === '1m' ? '1m' : '1M',
           '3M': '3m',
           '5M': '5m',
           '15M': '15m',
@@ -4085,10 +4410,49 @@ app.get('/api/stocks/history', async (req, res) => {
           }
         }
       } catch {
-        // Fallback smoothly to Yahoo Finance below
+        // Fallback cleanly to TradingView WS / Yahoo Finance below
       }
     }
 
+    // 2. Real-time TradingView WebSocket OHLCV candles (Spot Gold/Silver, Forex, Indices, Equities, NSE)
+    const tvSymbol = resolveTradingViewChartSymbol(rawTicker);
+    if (tvSymbol) {
+      try {
+        const { resolution, count, isIntraday } = mapTimeframeToTvResolution(rawTf);
+        let tvCandles = await fetchTradingViewWsCandles(tvSymbol, resolution, count, isIntraday, force);
+        if (tvCandles.length < 5 && tvSymbol.startsWith('FX:')) {
+          const oandaAlt = `OANDA:${tvSymbol.slice(3)}`;
+          tvCandles = await fetchTradingViewWsCandles(oandaAlt, resolution, count, isIntraday, force);
+        }
+        if (tvCandles.length >= 5) {
+          // Align final candle close/high/low with freshest WS tick in memory if newer
+          const liveQuote = tvQuotesCache[tvSymbol] || tvQuotesCache[cleanNoSlash];
+          if (liveQuote && !liveQuote.isFallback && liveQuote.price > 0) {
+            const last = tvCandles[tvCandles.length - 1];
+            const lp = liveQuote.price;
+            const dec = lp < 10 ? 5 : lp < 50 ? 3 : 2;
+            tvCandles[tvCandles.length - 1] = {
+              ...last,
+              close: Number(lp.toFixed(dec)),
+              high: Number(Math.max(last.high, lp).toFixed(dec)),
+              low: Number(Math.min(last.low, lp).toFixed(dec)),
+            };
+          }
+          return res.json({
+            success: true,
+            ticker: rawTicker,
+            tvSymbol,
+            provider: 'tradingview_ws',
+            interval: resolution,
+            candles: tvCandles,
+          });
+        }
+      } catch {
+        // Fall through cleanly to Yahoo Finance fallback only if TV WS failed
+      }
+    }
+
+    // 3. Fallback: Yahoo Finance (only reached if TradingView WS returned insufficient bars)
     const yahooMap: Record<string, string> = {
       AAPL: 'AAPL',
       NVDA: 'NVDA',
@@ -4140,8 +4504,8 @@ app.get('/api/stocks/history', async (req, res) => {
 
     let range = '3mo';
     let interval = '1d';
-    if (tf === '1M' && req.query.timeframe === '1m') { range = '1d'; interval = '1m'; }
-    else if (tf === '3M' && req.query.timeframe === '3m') { range = '5d'; interval = '5m'; }
+    if (tf === '1M' && rawTf === '1m') { range = '1d'; interval = '1m'; }
+    else if (tf === '3M' && rawTf === '3m') { range = '5d'; interval = '5m'; }
     else if (tf === '5M') { range = '5d'; interval = '5m'; }
     else if (tf === '15M') { range = '5d'; interval = '15m'; }
     else if (tf === '30M' || tf === '45M') { range = '1mo'; interval = '30m'; }

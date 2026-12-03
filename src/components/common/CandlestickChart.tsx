@@ -23,6 +23,7 @@ import {
   Timeframe,
   ALL_TRADINGVIEW_TIMEFRAMES,
   TimeframeOption,
+  getTimeframeSeconds,
 } from '../../utils/stockCandles.ts';
 import { MarketSessionInfo } from '../../utils/marketHours.ts';
 import {
@@ -280,16 +281,24 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const exportMenuRef = useRef<HTMLDivElement>(null);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
 
-  // Live bar countdown timer (seconds remaining in current bar)
-  const [barCountdown, setBarCountdown] = useState<number>(45);
+  // Live bar countdown timer (exact seconds remaining in current TradingView bar)
+  const [barCountdown, setBarCountdown] = useState<number>(() => {
+    const tfSec = getTimeframeSeconds(timeframe);
+    const nowSec = Math.floor(Date.now() / 1000);
+    return Math.max(1, tfSec - (nowSec % tfSec));
+  });
 
   useEffect(() => {
+    const updateCountdown = () => {
+      const tfSec = getTimeframeSeconds(timeframe);
+      const nowSec = Math.floor(Date.now() / 1000);
+      setBarCountdown(Math.max(1, tfSec - (nowSec % tfSec)));
+    };
+    updateCountdown();
     if (!isMarketLive || !isLiveStreaming) return;
-    const timer = setInterval(() => {
-      setBarCountdown((prev) => (prev <= 1 ? 60 : prev - 1));
-    }, 1000);
+    const timer = setInterval(updateCountdown, 1000);
     return () => clearInterval(timer);
-  }, [isMarketLive, isLiveStreaming]);
+  }, [isMarketLive, isLiveStreaming, timeframe]);
 
   // Close menus on outside click
   useEffect(() => {
@@ -360,11 +369,12 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     return chartDrawings.map((d) => `${d.id}:${d.createdAt}`).join('|');
   }, [chartDrawings]);
 
-  // Track previous params to detect if we can do an in-place candle tick update
+  // Track previous params to detect if we can do an in-place candle tick / bar rollover update
   const prevTickerRef = useRef(ticker);
   const prevTfRef = useRef(timeframe);
   const prevStyleRef = useRef(chartStyle);
   const prevCandleLenRef = useRef(candles.length);
+  const prevLastCandleTimeRef = useRef(candles.length > 0 ? candles[candles.length - 1].time : 0);
   const prevVolModeRef = useRef(volumeDisplayMode);
   const prevObOverlayRef = useRef(showOrderFlowOverlay);
   const prevPineSigRef = useRef(pineSignature);
@@ -374,7 +384,12 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   useEffect(() => {
     if (!chartContainerRef.current) return;
 
-    // Check if this is a live tick update (same ticker, timeframe, style, overlay, pine scripts, drawings, and candle length)
+    const lastBarTime = candles.length > 0 ? candles[candles.length - 1].time : 0;
+    const canIncrementallyUpdate =
+      (prevCandleLenRef.current === candles.length && lastBarTime >= prevLastCandleTimeRef.current) ||
+      (candles.length === prevCandleLenRef.current + 1 && lastBarTime > prevLastCandleTimeRef.current);
+
+    // Check if this is a live tick or bar rollover update (same ticker, timeframe, style, overlays)
     const isLiveTick =
       chartRef.current &&
       mainSeriesRef.current &&
@@ -386,7 +401,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       prevPineSigRef.current === pineSignature &&
       prevDrawSigRef.current === drawingsSignature &&
       activePineScripts.filter((s) => s.enabled).length === 0 &&
-      prevCandleLenRef.current === candles.length &&
+      canIncrementallyUpdate &&
       candles.length > 0;
 
     prevTickerRef.current = ticker;
@@ -397,9 +412,10 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     prevPineSigRef.current = pineSignature;
     prevDrawSigRef.current = drawingsSignature;
     prevCandleLenRef.current = candles.length;
+    prevLastCandleTimeRef.current = lastBarTime;
 
     if (isLiveTick && mainSeriesRef.current) {
-      // In-place live series update for smooth TradingView tick animation
+      // In-place live series update for zero-flicker TradingView tick & bar rollover animation
       const last = candles[candles.length - 1];
       if (chartStyle === 'line' || chartStyle === 'area') {
         mainSeriesRef.current.update({
@@ -414,6 +430,18 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           low: last.low,
           close: last.close,
         });
+      }
+      if (ema20SeriesRef.current && last.ema20 !== undefined) {
+        ema20SeriesRef.current.update({ time: last.time as Time, value: last.ema20 });
+      }
+      if (ema50SeriesRef.current && last.ema50 !== undefined) {
+        ema50SeriesRef.current.update({ time: last.time as Time, value: last.ema50 });
+      }
+      if (bbUpperSeriesRef.current && last.bbUpper !== undefined) {
+        bbUpperSeriesRef.current.update({ time: last.time as Time, value: last.bbUpper });
+      }
+      if (bbLowerSeriesRef.current && last.bbLower !== undefined) {
+        bbLowerSeriesRef.current.update({ time: last.time as Time, value: last.bbLower });
       }
       return;
     }
@@ -577,14 +605,23 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     }
     mainSeriesRef.current = mainSeries;
 
-    // Apply 4-decimal precision for small pip prices (Forex)
-    const isSmallPipPrice = candles[0]?.close && candles[0].close < 10;
+    // Apply 5-decimal precision for small pip prices (Forex) and 3-decimal for JPY/Gold
+    const refClose = candles[0]?.close || 0;
+    const isSmallPipPrice = refClose > 0 && refClose < 10;
     if (isSmallPipPrice) {
       mainSeries.applyOptions({
         priceFormat: {
           type: 'price',
-          precision: 4,
-          minMove: 0.0001,
+          precision: 5,
+          minMove: 0.00001,
+        },
+      });
+    } else if (ticker.includes('JPY') || ticker.includes('XAU') || ticker.includes('XAG')) {
+      mainSeries.applyOptions({
+        priceFormat: {
+          type: 'price',
+          precision: 3,
+          minMove: 0.001,
         },
       });
     }

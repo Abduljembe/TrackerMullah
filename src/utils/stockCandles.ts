@@ -93,6 +93,27 @@ function stringToSeed(str: string): number {
   return Math.abs(hash) || 42;
 }
 
+export function getTimeframeSeconds(timeframe: Timeframe | string): number {
+  const raw = String(timeframe || '15m').trim();
+  if (raw === '1m') return 60;
+  if (raw === '3m') return 180;
+  if (raw === '5m') return 300;
+  if (raw === '15m') return 900;
+  if (raw === '30m') return 1800;
+  if (raw === '45m') return 2700;
+  const up = raw.toUpperCase();
+  if (up === '1H') return 3600;
+  if (up === '2H') return 7200;
+  if (up === '4H') return 14400;
+  if (up === '1D') return 86400;
+  if (up === '1W') return 7 * 86400;
+  if (up === '1M') return 30 * 86400;
+  if (up === '6M') return 4 * 86400;
+  if (up === '1Y') return 7 * 86400;
+  if (up === 'ALL') return 15 * 86400;
+  return 900;
+}
+
 export function generateCandles(
   ticker: string,
   currentPrice: number,

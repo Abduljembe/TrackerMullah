@@ -109,7 +109,6 @@ const TradingViewGoldChart: React.FC<TradingViewGoldChartProps> = ({
         src={iframeSrc}
         title={`${symbol} TradingView Chart`}
         className="w-full h-full border-0 block"
-        allowTransparency
         scrolling="no"
       />
     </div>

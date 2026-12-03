@@ -182,7 +182,6 @@ export const TradingViewWidget: React.FC<TradingViewWidgetProps> = memo(({
         src={iframeSrc}
         title={`${tvSymbol} TradingView Chart`}
         className="w-full h-full border-0 block"
-        allowTransparency
         scrolling="no"
       />
     </div>
