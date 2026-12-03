@@ -25,6 +25,12 @@ import {
 } from 'lucide-react';
 import { getDerivInstrument } from '../../utils/derivInstruments.ts';
 
+let spikeUidCounter = 0;
+function nextSpikeUid(): string {
+  spikeUidCounter += 1;
+  return `spike-${Date.now()}-${spikeUidCounter}`;
+}
+
 interface SpikeAlert {
   id: string;
   symbol: string;
@@ -147,7 +153,7 @@ export const DerivSpikeCrashRadar: React.FC<DerivSpikeCrashRadarProps> = ({ onQu
                 setTimeout(() => setFlashSymbol(null), 1800);
 
                 const alert: SpikeAlert = {
-                  id: `spike-${Date.now()}`,
+                  id: nextSpikeUid(),
                   symbol: sym,
                   type: 'BOOM_SPIKE',
                   timestamp: new Date().toLocaleTimeString(),
@@ -164,7 +170,7 @@ export const DerivSpikeCrashRadar: React.FC<DerivSpikeCrashRadarProps> = ({ onQu
                 setTimeout(() => setFlashSymbol(null), 1800);
 
                 const alert: SpikeAlert = {
-                  id: `spike-${Date.now()}`,
+                  id: nextSpikeUid(),
                   symbol: sym,
                   type: 'CRASH_DROP',
                   timestamp: new Date().toLocaleTimeString(),
@@ -213,7 +219,7 @@ export const DerivSpikeCrashRadar: React.FC<DerivSpikeCrashRadarProps> = ({ onQu
               const isBoom = item.spikeType === 'BOOM';
               const pts = isBoom ? 24.5 + Math.random() * 30 : 22.0 + Math.random() * 25;
               const newAlert: SpikeAlert = {
-                id: `spike-${Date.now()}`,
+                id: nextSpikeUid(),
                 symbol: item.symbol,
                 type: isBoom ? 'BOOM_SPIKE' : 'CRASH_DROP',
                 timestamp: new Date().toLocaleTimeString(),

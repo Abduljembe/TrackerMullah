@@ -77,6 +77,12 @@ interface JarvisMessage {
   isError?: boolean;
 }
 
+let jarvisUidCounter = 0;
+function nextJarvisUid(prefix: string): string {
+  jarvisUidCounter += 1;
+  return `${prefix}-${Date.now()}-${jarvisUidCounter}`;
+}
+
 const VALID_TABS = new Set<TabType>([
   'dashboard',
   'insights',
@@ -899,6 +905,7 @@ export const JarvisAssistant: React.FC = () => {
   const lastSpeakEndedAtRef = useRef<number>(0);
   const isProcessingCommandRef = useRef<boolean>(false);
   const lastCommandRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
+  const lastProactiveAlertRef = useRef<{ text: string; at: number }>({ text: '', at: 0 });
   const availableVoicesRef = useRef<SpeechSynthesisVoice[]>([]);
   const clientTtsCacheRef = useRef<Map<string, { base64: string; mimeType: string }>>(new Map());
   const cloudTtsCooldownUntilRef = useRef<number>(
@@ -2063,7 +2070,7 @@ export const JarvisAssistant: React.FC = () => {
               const existing = JSON.parse(localStorage.getItem('njia_price_alerts') || '[]');
               const list = Array.isArray(existing) ? existing : [];
               list.unshift({
-                id: `alert-${Date.now()}`,
+                id: nextJarvisUid('alert'),
                 ticker: symbol,
                 name: `${symbol} Voice Alert`,
                 condition,
@@ -2460,7 +2467,7 @@ export const JarvisAssistant: React.FC = () => {
             ...(riskPct !== undefined && Number.isFinite(riskPct) && riskPct > 0 ? { preferredRiskPct: riskPct } : {}),
             ...(bMode ? { briefingMode: bMode } : {}),
             notes: noteText
-              ? [{ id: `note-${Date.now()}`, text: noteText, createdAt: new Date().toISOString() }, ...prev.notes].slice(0, 30)
+              ? [{ id: nextJarvisUid('note'), text: noteText, createdAt: new Date().toISOString() }, ...prev.notes].slice(0, 30)
               : prev.notes,
           }));
           executedLabels.push(noteText ? `Remembered: ${noteText.slice(0, 24)}` : 'Preferences Saved');
@@ -2509,16 +2516,25 @@ export const JarvisAssistant: React.FC = () => {
       const text = detail?.text?.trim();
       if (!text) return;
 
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `proactive-${Date.now()}`,
-          role: 'assistant',
-          text,
-          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          actionsExecuted: ['Proactive Alert'],
-        },
-      ]);
+      const now = Date.now();
+      if (lastProactiveAlertRef.current.text === text && now - lastProactiveAlertRef.current.at < 1500) {
+        return;
+      }
+      lastProactiveAlertRef.current = { text, at: now };
+
+      setMessages((prev) => {
+        const nextId = nextJarvisUid('proactive');
+        return [
+          ...prev,
+          {
+            id: prev.some((m) => m.id === nextId) ? nextJarvisUid('proactive') : nextId,
+            role: 'assistant',
+            text,
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            actionsExecuted: ['Proactive Alert'],
+          },
+        ];
+      });
 
       if (jarvisStateRef.current === 'idle') {
         speakText(text, false);
@@ -2644,7 +2660,7 @@ export const JarvisAssistant: React.FC = () => {
               setMessages((prev) => [
                 ...prev,
                 {
-                  id: `usr-live-${Date.now()}`,
+                  id: nextJarvisUid('usr-live'),
                   role: 'user',
                   text,
                   timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
@@ -2665,7 +2681,7 @@ export const JarvisAssistant: React.FC = () => {
                 return [
                   ...prev,
                   {
-                    id: `jrv-live-${Date.now()}`,
+                    id: nextJarvisUid('jrv-live'),
                     role: 'assistant',
                     text,
                     timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
@@ -2787,7 +2803,7 @@ export const JarvisAssistant: React.FC = () => {
         setVoiceError(null);
 
         const userMsg: JarvisMessage = {
-          id: `usr-${Date.now()}`,
+          id: nextJarvisUid('usr'),
           role: 'user',
           text: trimmed,
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
@@ -2887,7 +2903,7 @@ export const JarvisAssistant: React.FC = () => {
           setMessages((prev) => [
             ...prev,
             {
-              id: `jrv-fast-${Date.now()}`,
+              id: nextJarvisUid('jrv-fast'),
               role: 'assistant',
               text: replyText,
               timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
@@ -2936,7 +2952,7 @@ export const JarvisAssistant: React.FC = () => {
         setMessages((prev) => [
           ...prev,
           {
-            id: `jrv-mpesa-${Date.now()}`,
+            id: nextJarvisUid('jrv-mpesa'),
             role: 'assistant',
             text: smsReply,
             timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
@@ -2974,7 +2990,7 @@ export const JarvisAssistant: React.FC = () => {
 
         const replyText = String(data.reply || 'Acknowledged.');
         const assistantMsg: JarvisMessage = {
-          id: `jrv-${Date.now()}`,
+          id: nextJarvisUid('jrv'),
           role: 'assistant',
           text: replyText,
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
@@ -3004,7 +3020,7 @@ export const JarvisAssistant: React.FC = () => {
           return [
             ...prev,
             {
-              id: `err-${Date.now()}`,
+              id: nextJarvisUid('err'),
               role: 'assistant',
               text: errMsg,
               timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
@@ -3441,7 +3457,7 @@ export const JarvisAssistant: React.FC = () => {
     setMessages((prev) => [
       ...prev,
       {
-        id: `jrv-report-${Date.now()}`,
+        id: nextJarvisUid('jrv-report'),
         role: 'assistant',
         text: reportText,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
@@ -3484,7 +3500,7 @@ export const JarvisAssistant: React.FC = () => {
         : buildFullAppBriefing();
     setMessages([
       {
-        id: `jarvis-reset-${Date.now()}`,
+        id: nextJarvisUid('jarvis-reset'),
         role: 'assistant',
         text: reportText,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),

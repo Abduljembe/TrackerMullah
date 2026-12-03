@@ -95,6 +95,12 @@ export function setAutoOpenOnSignalEnabled(enabled: boolean): void {
   }
 }
 
+let paperUidCounter = 0;
+function nextPaperUid(prefix: string): string {
+  paperUidCounter += 1;
+  return `${prefix}-${Date.now()}-${paperUidCounter}`;
+}
+
 export function emitMullahProactiveSpeech(text: string): void {
   if (typeof window === 'undefined' || !text.trim()) return;
   window.dispatchEvent(new CustomEvent(MULLAH_PROACTIVE_ALERT_EVENT, { detail: { text } }));
@@ -547,7 +553,7 @@ export function closePaperPositionsByQuery(
     closedTickers.push(pos.ticker);
 
     closedList.unshift({
-      id: `closed-${pos.ticket}-${Date.now()}`,
+      id: nextPaperUid(`closed-${pos.ticket}`),
       ticker: `${pos.ticker} (#${pos.ticket})`,
       direction: pos.direction,
       lots: pos.lots,
@@ -654,7 +660,7 @@ export function evaluateOpenPaperPositionsAgainstQuotes(quotes: Record<string, L
 
       balance = Math.round((balance + realizedPnl) * 100) / 100;
       closedList.unshift({
-        id: `auto-${tpHit ? 'tp' : 'sl'}-${pos.ticket}-${Date.now()}`,
+        id: nextPaperUid(`auto-${tpHit ? 'tp' : 'sl'}-${pos.ticket}`),
         ticker: `${pos.ticker} (#${pos.ticket} ${tpHit ? 'AUTO TP' : 'AUTO SL'})`,
         direction: pos.direction,
         lots: pos.lots,
@@ -719,7 +725,7 @@ export function evaluateOpenPaperPositionsAgainstQuotes(quotes: Record<string, L
 
       balance = Math.round((balance + partialPnl) * 100) / 100;
       closedList.unshift({
-        id: `auto-tp1-${pos.ticket}-${Date.now()}`,
+        id: nextPaperUid(`auto-tp1-${pos.ticket}`),
         ticker: `${pos.ticker} (#${pos.ticket} 50% TP1)`,
         direction: pos.direction,
         lots: closeLots,

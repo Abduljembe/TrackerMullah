@@ -40,6 +40,12 @@ import {
   CloseReason,
 } from '../../utils/paperTradeManager.ts';
 
+let paperDeskUidCounter = 0;
+function nextPaperDeskUid(prefix: string): string {
+  paperDeskUidCounter += 1;
+  return `${prefix}-${Date.now()}-${paperDeskUidCounter}`;
+}
+
 export type TradeMindset = 'DISCIPLINED' | 'FOMO' | 'REVENGE' | 'TIRED';
 export type SetupGrade = 'A+' | 'B' | 'C';
 
@@ -457,7 +463,7 @@ export const PaperTradingDesk: React.FC<PaperTradingDeskProps> = ({
     confetti({ particleCount: 30, spread: 50, origin: { y: 0.8 } });
 
     const partialClosed: ClosedTrade = {
-      id: `closed-partial-${Date.now()}`,
+      id: nextPaperDeskUid('closed-partial'),
       ticker: `${pos.ticker} (#${pos.ticket} 70% TP1)`,
       direction: pos.direction,
       lots: closeLots,
@@ -509,7 +515,7 @@ export const PaperTradingDesk: React.FC<PaperTradingDeskProps> = ({
     }
 
     const closed: ClosedTrade = {
-      id: `closed-${Date.now()}`,
+      id: nextPaperDeskUid('closed'),
       ticker: `${pos.ticker} (#${pos.ticket})`,
       direction: pos.direction,
       lots: pos.lots,

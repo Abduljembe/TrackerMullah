@@ -1943,7 +1943,7 @@ export const StockRadarView: React.FC = () => {
   const [isChartAnalyzerOpen, setIsChartAnalyzerOpen] = useState(false);
   const [forexSubCategory, setForexSubCategory] = useState<'ALL' | 'MAJORS' | 'EUROCROSS' | 'POUNDCROSS' | 'YENCROSS' | 'REGIONAL'>('ALL');
   const [forexViewMode, setForexViewMode] = useState<'grid' | 'table'>('grid');
-  const [forexSentimentFilter, setForexSentimentFilter] = useState<'ALL' | 'BULLISH' | 'BEARISH'>('ALL');
+  const [forexSentimentFilter, setForexSentimentFilter] = useState<'ALL' | 'BULLISH' | 'BEARISH' | 'NEUTRAL'>('ALL');
 
   // Live timeframe-aligned signal evaluator for any asset (replaces static hardcoded defaultSignal)
   const getLiveAssetSignal = useCallback(
@@ -1962,6 +1962,7 @@ export const StockRadarView: React.FC = () => {
       return {
         action: computed.action,
         direction: computed.direction,
+        isTradeable: computed.isTradeable && computed.action !== 'NEUTRAL',
         score: computed.confidenceScore,
         setup: computed.setupLabel,
         computed,
@@ -1980,12 +1981,14 @@ export const StockRadarView: React.FC = () => {
   const forexSentimentCounts = useMemo(() => {
     let bullish = 0;
     let bearish = 0;
+    let neutral = 0;
     for (const pair of allForexPairs) {
       const sig = getLiveAssetSignal(pair);
-      if (sig.direction === 'BUY') bullish++;
+      if (!sig.isTradeable) neutral++;
+      else if (sig.direction === 'BUY') bullish++;
       else bearish++;
     }
-    return { bullish, bearish };
+    return { bullish, bearish, neutral };
   }, [allForexPairs, getLiveAssetSignal]);
 
   const filteredForexPairs = useMemo(() => {
@@ -2010,10 +2013,12 @@ export const StockRadarView: React.FC = () => {
 
       // Live TradingView-aligned sentiment filter
       const liveSig = getLiveAssetSignal(pair);
-      const isBull = liveSig.direction === 'BUY';
-      const isBear = liveSig.direction === 'SELL';
+      const isNeutral = !liveSig.isTradeable;
+      const isBull = liveSig.isTradeable && liveSig.direction === 'BUY';
+      const isBear = liveSig.isTradeable && liveSig.direction === 'SELL';
       if (forexSentimentFilter === 'BULLISH' && !isBull) return false;
       if (forexSentimentFilter === 'BEARISH' && !isBear) return false;
+      if (forexSentimentFilter === 'NEUTRAL' && !isNeutral) return false;
 
       // Search query
       if (searchQuery.trim()) {
@@ -2765,11 +2770,16 @@ Summary: ${sig.summary}`;
       spotPrice: p,
       timeframe: tfProfile.label,
       quote: currentTv,
-      candles: chartViewMode === 'radar' && hasRealHistoryCandles ? activeCandles : undefined,
+      candles: hasRealHistoryCandles ? activeCandles : undefined,
       market: selectedStock.market,
       macroContext,
       newsHazard: radarNewsGuard,
     });
+
+    const effRsi = typeof rsiVal === 'number' ? rsiVal : computed.computedIndicators?.rsi;
+    const effMacd = typeof macdVal === 'number' ? macdVal : computed.computedIndicators?.macd;
+    const effMacdSig = typeof macdSig === 'number' ? macdSig : computed.computedIndicators?.macdSignal;
+    const effAdx = typeof adxVal === 'number' ? adxVal : computed.computedIndicators?.adx;
 
     const matchedAiReport =
       aiReport?.signal &&
@@ -2781,7 +2791,7 @@ Summary: ${sig.summary}`;
     const aiIsBuy = aiAct === 'STRONG BUY' || aiAct === 'BUY';
     const aiIsSell = aiAct === 'STRONG SELL' || aiAct === 'SELL';
     const liveIsBuy = computed.direction === 'BUY';
-    const aiAligned = Boolean(matchedAiReport && ((liveIsBuy && aiIsBuy) || (!liveIsBuy && aiIsSell)));
+    const aiAligned = Boolean(computed.isTradeable && matchedAiReport && ((liveIsBuy && aiIsBuy) || (!liveIsBuy && aiIsSell)));
 
     const isBuy = computed.direction === 'BUY';
     const action = computed.action;
@@ -2879,9 +2889,9 @@ Summary: ${sig.summary}`;
       newsBlocked: computed.newsBlocked,
       candleTrigger: computed.candleTrigger,
       confirmationScore: !computed.isTradeable
-        ? (computed.waitReason || `Filtered (${computed.htfSummary})`)
-        : typeof adxVal === 'number'
-        ? `${computed.confluenceCount}/5 Verified (${tf}): ADX ${adxVal.toFixed(1)} · ${computed.htfSummary} · ${computed.sessionName}`
+        ? (computed.waitReason || `No Signal (${computed.htfSummary})`)
+        : typeof effAdx === 'number'
+        ? `${computed.confluenceCount}/5 Verified (${tf}): ADX ${effAdx.toFixed(1)} · ${computed.htfSummary} · ${computed.sessionName}`
         : `${computed.confluenceCount}/5 Verified (${tf}): ${computed.htfSummary} · ${computed.sessionName}`,
       entryZone: `${formatPrice(fvgMin)} - ${formatPrice(fvgMax)}`,
       takeProfit1: `${formatPrice(tp1Val)} (+${tp1PipsText})`,
@@ -2893,17 +2903,19 @@ Summary: ${sig.summary}`;
         ? matchedAiReport.summary
         : `${tf} (${tfProfile.category}) [${computed.signalGrade}]: ${computed.htfSummary}. ${computed.macroNote}. ${computed.entryNote}. ${computed.breakEvenNote}.`,
       indicators: {
-        rsi: typeof rsiVal === 'number'
-          ? `${rsiVal.toFixed(1)} (${rsiVal > 60 ? 'Bullish Expansion' : rsiVal < 40 ? 'Oversold Discount' : 'Neutral Equilibrium'})`
-          : (isBuy ? '63.5 (Bullish Expansion)' : '37.8 (Bearish Momentum)'),
-        macd: typeof macdVal === 'number' && typeof macdSig === 'number'
-          ? (macdVal >= macdSig
-              ? `Bullish Momentum (MACD: ${macdVal.toFixed(dec === 5 ? 4 : 2)} > Signal)`
-              : `Bearish Divergence (MACD: ${macdVal.toFixed(dec === 5 ? 4 : 2)} < Signal)`)
-          : (isBuy ? 'Bullish Crossover above signal line' : 'Bearish Divergence under signal line'),
+        rsi: typeof effRsi === 'number'
+          ? `${effRsi.toFixed(1)} (${effRsi > 60 ? 'Bullish Expansion' : effRsi < 40 ? 'Oversold Discount' : 'Neutral Equilibrium'})`
+          : 'Neutral (Awaiting OHLCV)',
+        macd: typeof effMacd === 'number' && typeof effMacdSig === 'number'
+          ? (effMacd >= effMacdSig
+              ? `Bullish Momentum (MACD: ${effMacd.toFixed(dec === 5 ? 4 : 2)} > Signal)`
+              : `Bearish Divergence (MACD: ${effMacd.toFixed(dec === 5 ? 4 : 2)} < Signal)`)
+          : 'Neutral (Awaiting OHLCV)',
         movingAverages: typeof recAll === 'number'
-          ? `TradingView MA Bias: ${recAll >= 0 ? '+' : ''}${recAll.toFixed(2)} (${isBuy ? 'Aligned with Uptrend' : 'Aligned with Downtrend'})`
-          : `Trading ${isBuy ? 'above' : 'below'} 20 & 50 EMA on ${tf}`,
+          ? `TradingView MA Bias: ${recAll >= 0 ? '+' : ''}${recAll.toFixed(2)} (${computed.isTradeable ? (isBuy ? 'Aligned Uptrend' : 'Aligned Downtrend') : 'Mixed / Range'})`
+          : computed.computedIndicators?.ema20 && computed.computedIndicators?.ema50
+          ? `EMA20 ${computed.computedIndicators.ema20 >= computed.computedIndicators.ema50 ? '>' : '<'} EMA50 (${tf})`
+          : `EMA Structure Neutral (${tf})`,
         pivotPoint: typeof currentTv?.pivotMiddle === 'number'
           ? `${formatPrice(currentTv.pivotMiddle)} (R1: ${formatPrice(currentTv.pivotR1 || p)} / S1: ${formatPrice(currentTv.pivotS1 || p)})`
           : formatPrice(pivotVal),
@@ -2913,7 +2925,7 @@ Summary: ${sig.summary}`;
         orderBlock: `${formatPrice(obMin)} - ${formatPrice(obMax)} (${isBuy ? 'Bullish Demand' : 'Bearish Supply'})`,
         fairValueGap: `${formatPrice(fvgMin)} - ${formatPrice(fvgMax)} (${computed.executionMode === 'PULLBACK_LIMIT' ? 'Pullback Limit Zone' : isBuy ? 'Bullish FVG' : 'Bearish FVG'})`,
         liquidityTarget: `${isBuy ? 'Buy-Side Liquidity (BSL) resting above' : 'Sell-Side Liquidity (SSL) resting below'} ${formatPrice(liqTargetVal)} · ${computed.tp1Note}`,
-        marketStructure: `${computed.htfSummary} · ${isBuy ? `BOS Bullish (${tf})` : `CHoCH Bearish (${tf})`}`,
+        marketStructure: `${computed.htfSummary} · ${!computed.isTradeable ? `Range / No Clear BOS (${tf})` : isBuy ? `BOS Bullish (${tf})` : `CHoCH Bearish (${tf})`}`,
       },
       tradeManagement: {
         breakEvenRule: computed.breakEvenNote,
@@ -2922,7 +2934,7 @@ Summary: ${sig.summary}`;
       },
       multiAspectAnalysis: aiAligned ? matchedAiReport?.multiAspectAnalysis : undefined,
     };
-  }, [aiReport, selectedStock, currentDisplayPrice, currentTvQuote, timeframe, chartViewMode, activeCandles, hasRealHistoryCandles, macroContext, radarNewsGuard]);
+  }, [aiReport, selectedStock, currentDisplayPrice, currentTvQuote, timeframe, activeCandles, hasRealHistoryCandles, macroContext, radarNewsGuard]);
 
   // Automatically open a deduplicated Paper Trade ONLY when signal is tradeable (passes HTF + Anti-Chop filter)
   useEffect(() => {
@@ -3253,7 +3265,8 @@ Summary: ${sig.summary}`;
             const isStockLive = getAssetMarketSession(stock.ticker, stock.market, currentTime).isOpen;
 
             const liveSig = getLiveAssetSignal(stock);
-            const isSignalBullish = liveSig.direction === 'BUY';
+            const isSignalNeutral = !liveSig.isTradeable;
+            const isSignalBullish = liveSig.isTradeable && liveSig.direction === 'BUY';
 
             return (
               <button
@@ -3297,12 +3310,14 @@ Summary: ${sig.summary}`;
                     {/* Signal Pill */}
                     <span
                       className={`text-[8px] font-mono font-bold px-1.5 py-0.2 rounded ${
-                        isSignalBullish
+                        isSignalNeutral
+                          ? 'bg-amber-500/15 text-amber-300 border border-amber-500/35'
+                          : isSignalBullish
                           ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
                           : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
                       }`}
                     >
-                      {liveSig.action} {liveSig.score}%
+                      {isSignalNeutral ? 'NO SIGNAL' : `${liveSig.action} ${liveSig.score}%`}
                     </span>
                   </div>
                   <div className="text-[10px] text-slate-400 truncate max-w-[125px]">{stock.name}</div>
@@ -3419,6 +3434,17 @@ Summary: ${sig.summary}`;
                   >
                     🔴 Bearish ({forexSentimentCounts.bearish})
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setForexSentimentFilter('NEUTRAL')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${
+                      forexSentimentFilter === 'NEUTRAL'
+                        ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    ⏸ No Signal ({forexSentimentCounts.neutral})
+                  </button>
                 </div>
 
                 {/* Grid / Table View Toggle */}
@@ -3489,7 +3515,8 @@ Summary: ${sig.summary}`;
                   const pairPrice = liveSig.spot;
                   const pairChangePct = tvQ ? tvQ.changePercent : pair.changePercent;
                   const isUp = pairChangePct >= 0;
-                  const isBullish = liveSig.direction === 'BUY';
+                  const isNeutralSig = !liveSig.isTradeable;
+                  const isBullish = liveSig.isTradeable && liveSig.direction === 'BUY';
 
                   return (
                     <div
@@ -3517,12 +3544,14 @@ Summary: ${sig.summary}`;
 
                           <span
                             className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold shrink-0 ${
-                              isBullish
+                              isNeutralSig
+                                ? 'bg-amber-500/15 text-amber-300 border border-amber-500/35'
+                                : isBullish
                                 ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
                                 : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
                             }`}
                           >
-                            {liveSig.action} {liveSig.score}%
+                            {isNeutralSig ? 'NO SIGNAL' : `${liveSig.action} ${liveSig.score}%`}
                           </span>
                         </div>
 
@@ -3543,7 +3572,10 @@ Summary: ${sig.summary}`;
 
                         {/* Setup Preview */}
                         <div className="p-2 rounded-lg bg-[#0c1424] border border-[#17253d] text-[10px] text-slate-300">
-                          <span className="text-purple-400 font-semibold">Setup:</span> {liveSig.setup}
+                          <span className={isNeutralSig ? 'text-amber-300 font-semibold' : 'text-purple-400 font-semibold'}>
+                            {isNeutralSig ? 'Status:' : 'Setup:'}
+                          </span>{' '}
+                          {liveSig.setup}
                         </div>
                       </div>
 
@@ -3569,7 +3601,9 @@ Summary: ${sig.summary}`;
 
                         <button
                           type="button"
+                          disabled={isNeutralSig}
                           onClick={() => {
+                            if (isNeutralSig) return;
                             setSelectedStock(pair);
                             handleExecuteSignalToPaper({
                               direction: isBullish ? 'LONG' : 'SHORT',
@@ -3578,8 +3612,8 @@ Summary: ${sig.summary}`;
                               tp: liveSig.computed.tp1.toFixed(liveSig.computed.decimals),
                             });
                           }}
-                          className="py-1.5 px-2.5 rounded-lg text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 transition-colors cursor-pointer"
-                          title="Send to Paper Trading Desk"
+                          className="py-1.5 px-2.5 rounded-lg text-[11px] font-medium bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-slate-300 hover:text-white border border-slate-700 transition-colors cursor-pointer"
+                          title={isNeutralSig ? 'No Active Signal — Stand By' : 'Send to Paper Trading Desk'}
                         >
                           <Target className="w-3 h-3" />
                         </button>
@@ -3614,7 +3648,8 @@ Summary: ${sig.summary}`;
                       const pairPrice = liveSig.spot;
                       const pairChangePct = tvQ ? tvQ.changePercent : pair.changePercent;
                       const isUp = pairChangePct >= 0;
-                      const isBull = liveSig.direction === 'BUY';
+                      const isNeutralSig = !liveSig.isTradeable;
+                      const isBull = liveSig.isTradeable && liveSig.direction === 'BUY';
 
                       return (
                         <tr
@@ -3648,12 +3683,14 @@ Summary: ${sig.summary}`;
                           <td className="py-2.5 px-3 text-center">
                             <span
                               className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                                isBull
+                                isNeutralSig
+                                  ? 'bg-amber-500/15 text-amber-300 border border-amber-500/35'
+                                  : isBull
                                   ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
                                   : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
                               }`}
                             >
-                              {liveSig.action} {liveSig.score}%
+                              {isNeutralSig ? 'NO SIGNAL' : `${liveSig.action} ${liveSig.score}%`}
                             </span>
                           </td>
                           <td className="py-2.5 px-3 text-slate-300 text-[11px] truncate max-w-[200px]">
@@ -4327,7 +4364,7 @@ Summary: ${sig.summary}`;
               <TelegramSignalDispatcher
                 activeSignal={{
                   symbol: selectedStock.ticker,
-                  action: (activeSignal.action === 'NEUTRAL' ? 'BUY' : activeSignal.action) as any,
+                  action: (activeSignal.action as any) || 'NEUTRAL',
                   timeframe: activeSignal.timeframe,
                   price: currentDisplayPrice,
                   entryZone: activeSignal.entryZone,
@@ -4336,8 +4373,8 @@ Summary: ${sig.summary}`;
                   tp2: activeSignal.takeProfit2,
                   rr: activeSignal.riskReward,
                   score: activeSignal.confidenceScore,
-                  grade: 'A+ PRIME SCALP',
-                  confluences: '5/5 Institutional Guards Engaged (MTF Trend + Dynamic ATR Stops + ADX Chop Guard + TV Consensus + News Guard)',
+                  grade: activeSignal.isTradeable ? `Grade ${activeSignal.signalGrade}` : 'NO SIGNAL · STAND BY',
+                  confluences: activeSignal.confirmationScore,
                 }}
               />
             )}
@@ -4510,7 +4547,7 @@ Summary: ${sig.summary}`;
                 setTimeframe(tf as Timeframe);
               }}
               signal={{
-                action: (activeSignal.action as any) || 'BUY',
+                action: (activeSignal.action as any) || 'NEUTRAL',
                 setupType: activeSignal.setupType,
                 timeframe: activeSignal.timeframe,
                 timeframeCategory: activeSignal.timeframeCategory,
@@ -4526,6 +4563,19 @@ Summary: ${sig.summary}`;
                 smc: activeSignal.smc,
                 tradeManagement: activeSignal.tradeManagement,
                 multiAspectAnalysis: activeSignal.multiAspectAnalysis,
+                isTradeable: activeSignal.isTradeable,
+                waitReason: activeSignal.waitReason,
+                signalGrade: activeSignal.signalGrade,
+                executionMode: activeSignal.executionMode,
+                entryNote: activeSignal.entryNote,
+                breakEvenTrigger: activeSignal.breakEvenTrigger,
+                htfSummary: activeSignal.htfSummary,
+                sessionName: activeSignal.sessionName,
+                sessionQuality: activeSignal.sessionQuality,
+                macroAligned: activeSignal.macroAligned,
+                macroNote: activeSignal.macroNote,
+                newsBlocked: activeSignal.newsBlocked,
+                candleTrigger: activeSignal.candleTrigger,
               }}
               onExecutePaperTrade={handleExecuteSignalToPaper}
               onOpenPriceAlert={(_target) => {

@@ -500,6 +500,147 @@ function evaluateMacroCorrelation(
   };
 }
 
+export interface CandleTechnicalSummary {
+  ema20: number;
+  ema50: number;
+  ema200?: number;
+  rsi: number;
+  macd: number;
+  macdSignal: number;
+  adx: number;
+  atr: number;
+  bbUpper: number;
+  bbLower: number;
+  swingHigh: number;
+  swingLow: number;
+  bosDirection?: SignalDirection;
+}
+
+function calcEmaSeries(values: number[], period: number): number[] {
+  if (values.length === 0) return [];
+  const k = 2 / (period + 1);
+  const out: number[] = [values[0]];
+  for (let i = 1; i < values.length; i++) {
+    out.push(values[i] * k + out[i - 1] * (1 - k));
+  }
+  return out;
+}
+
+/**
+ * Computes institutional technical indicators directly from real OHLCV candles
+ * so signals never depend solely on delayed summary quotes.
+ */
+export function computeCandleTechnicalSummary(candles?: SignalCandleInput[]): CandleTechnicalSummary | null {
+  if (!Array.isArray(candles) || candles.length < 26) return null;
+  const closes = candles.map((c) => c.close);
+  const n = closes.length;
+
+  const ema20Arr = calcEmaSeries(closes, 20);
+  const ema50Arr = calcEmaSeries(closes, 50);
+  const ema200Arr = n >= 120 ? calcEmaSeries(closes, 200) : undefined;
+  const ema12Arr = calcEmaSeries(closes, 12);
+  const ema26Arr = calcEmaSeries(closes, 26);
+  const macdLine = ema12Arr.map((v, i) => v - ema26Arr[i]);
+  const macdSigArr = calcEmaSeries(macdLine, 9);
+
+  // Wilder RSI(14)
+  let avgGain = 0;
+  let avgLoss = 0;
+  for (let i = 1; i <= 14; i++) {
+    const d = closes[i] - closes[i - 1];
+    if (d >= 0) avgGain += d;
+    else avgLoss += Math.abs(d);
+  }
+  avgGain /= 14;
+  avgLoss /= 14;
+  for (let i = 15; i < n; i++) {
+    const d = closes[i] - closes[i - 1];
+    avgGain = (avgGain * 13 + (d > 0 ? d : 0)) / 14;
+    avgLoss = (avgLoss * 13 + (d < 0 ? Math.abs(d) : 0)) / 14;
+  }
+  const rsi = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+
+  // Wilder ATR(14) & ADX(14)
+  let trSmooth = 0;
+  let plusDmSmooth = 0;
+  let minusDmSmooth = 0;
+  const dxValues: number[] = [];
+  for (let i = 1; i < n; i++) {
+    const cur = candles[i];
+    const prev = candles[i - 1];
+    const tr = Math.max(
+      cur.high - cur.low,
+      Math.abs(cur.high - prev.close),
+      Math.abs(cur.low - prev.close)
+    );
+    const upMove = cur.high - prev.high;
+    const downMove = prev.low - cur.low;
+    const plusDm = upMove > downMove && upMove > 0 ? upMove : 0;
+    const minusDm = downMove > upMove && downMove > 0 ? downMove : 0;
+
+    if (i <= 14) {
+      trSmooth += tr;
+      plusDmSmooth += plusDm;
+      minusDmSmooth += minusDm;
+      if (i === 14 && trSmooth > 0) {
+        const pDi = (plusDmSmooth / trSmooth) * 100;
+        const mDi = (minusDmSmooth / trSmooth) * 100;
+        const sumDi = pDi + mDi;
+        dxValues.push(sumDi > 0 ? (Math.abs(pDi - mDi) / sumDi) * 100 : 0);
+      }
+    } else {
+      trSmooth = trSmooth - trSmooth / 14 + tr;
+      plusDmSmooth = plusDmSmooth - plusDmSmooth / 14 + plusDm;
+      minusDmSmooth = minusDmSmooth - minusDmSmooth / 14 + minusDm;
+      if (trSmooth > 0) {
+        const pDi = (plusDmSmooth / trSmooth) * 100;
+        const mDi = (minusDmSmooth / trSmooth) * 100;
+        const sumDi = pDi + mDi;
+        dxValues.push(sumDi > 0 ? (Math.abs(pDi - mDi) / sumDi) * 100 : 0);
+      }
+    }
+  }
+  const atr = trSmooth > 0 ? trSmooth / 14 : Math.max(closes[n - 1] * 0.001, 0.0001);
+  let adx = 20;
+  if (dxValues.length > 0) {
+    const seedLen = Math.min(14, dxValues.length);
+    adx = dxValues.slice(0, seedLen).reduce((a, b) => a + b, 0) / seedLen;
+    for (let i = seedLen; i < dxValues.length; i++) {
+      adx = (adx * 13 + dxValues[i]) / 14;
+    }
+  }
+
+  // Bollinger Bands (20, 2)
+  const bbSlice = closes.slice(-20);
+  const bbMean = bbSlice.reduce((a, b) => a + b, 0) / bbSlice.length;
+  const bbVar = bbSlice.reduce((acc, v) => acc + (v - bbMean) ** 2, 0) / bbSlice.length;
+  const bbStd = Math.sqrt(bbVar);
+
+  // Recent 20-bar Swing Structure & Break of Structure (BOS)
+  const structWindow = candles.slice(-22, -2);
+  const swingHigh = structWindow.length > 0 ? Math.max(...structWindow.map((c) => c.high)) : candles[n - 1].high;
+  const swingLow = structWindow.length > 0 ? Math.min(...structWindow.map((c) => c.low)) : candles[n - 1].low;
+  const lastClose = closes[n - 1];
+  const bosDirection: SignalDirection | undefined =
+    lastClose > swingHigh ? 'BUY' : lastClose < swingLow ? 'SELL' : undefined;
+
+  return {
+    ema20: ema20Arr[n - 1],
+    ema50: ema50Arr[n - 1],
+    ema200: ema200Arr ? ema200Arr[n - 1] : undefined,
+    rsi: Number(rsi.toFixed(1)),
+    macd: macdLine[n - 1],
+    macdSignal: macdSigArr[n - 1],
+    adx: Number(adx.toFixed(1)),
+    atr,
+    bbUpper: bbMean + 2 * bbStd,
+    bbLower: bbMean - 2 * bbStd,
+    swingHigh,
+    swingLow,
+    bosDirection,
+  };
+}
+
 function evaluateSingleTimeframeScore(
   quote: Partial<LiveTvQuote> | undefined,
   spotPrice: number,
@@ -512,11 +653,29 @@ function evaluateSingleTimeframeScore(
   avgOsc: number;
   avgPriceAction: number;
   eff: ReturnType<typeof resolveQuoteForTimeframe>;
+  candleStats: CandleTechnicalSummary | null;
   confluenceCount: number;
   candleTrigger?: string;
 } {
   const tf = getTimeframeProfile(timeframe);
-  const eff = resolveQuoteForTimeframe(quote, timeframe);
+  const baseEff = resolveQuoteForTimeframe(quote, timeframe);
+  const candleStats = computeCandleTechnicalSummary(candles);
+
+  // Hydrate missing per-timeframe fields with real OHLCV-computed indicators
+  const eff = candleStats
+    ? {
+        ...baseEff,
+        ema20: typeof baseEff.ema20 === 'number' && baseEff.ema20 > 0 ? baseEff.ema20 : candleStats.ema20,
+        ema50: typeof baseEff.ema50 === 'number' && baseEff.ema50 > 0 ? baseEff.ema50 : candleStats.ema50,
+        rsi: typeof baseEff.rsi === 'number' ? baseEff.rsi : candleStats.rsi,
+        macd: typeof baseEff.macd === 'number' ? baseEff.macd : candleStats.macd,
+        macdSignal: typeof baseEff.macdSignal === 'number' ? baseEff.macdSignal : candleStats.macdSignal,
+        adx: typeof baseEff.adx === 'number' && baseEff.adx > 0 ? baseEff.adx : candleStats.adx,
+        atr: typeof baseEff.atr === 'number' && baseEff.atr > 0 ? baseEff.atr : candleStats.atr,
+        bbUpper: typeof baseEff.bbUpper === 'number' && baseEff.bbUpper > 0 ? baseEff.bbUpper : candleStats.bbUpper,
+        bbLower: typeof baseEff.bbLower === 'number' && baseEff.bbLower > 0 ? baseEff.bbLower : candleStats.bbLower,
+      }
+    : baseEff;
 
   // 1. Trend & Moving Average score (-1 to +1)
   let trendSignal = 0;
@@ -533,8 +692,9 @@ function evaluateSingleTimeframeScore(
     trendSignal += spotPrice >= eff.ema20 ? 0.5 : -0.5;
     trendCount += 1;
   }
-  if (typeof quote?.ema200 === 'number' && quote.ema200 > 0 && (tf.category === 'Swing' || tf.category === 'Position' || tf.category === 'Intraday')) {
-    trendSignal += spotPrice >= quote.ema200 ? 0.35 : -0.35;
+  const ema200Val = typeof quote?.ema200 === 'number' && quote.ema200 > 0 ? quote.ema200 : candleStats?.ema200;
+  if (typeof ema200Val === 'number' && ema200Val > 0 && (tf.category === 'Swing' || tf.category === 'Position' || tf.category === 'Intraday')) {
+    trendSignal += spotPrice >= ema200Val ? 0.35 : -0.35;
     trendCount += 0.5;
   }
   const avgTrend = trendCount > 0 ? trendSignal / trendCount : 0;
@@ -638,6 +798,14 @@ function evaluateSingleTimeframeScore(
       }
     }
 
+    if (candleStats?.bosDirection === 'BUY') {
+      slopeScore += 0.25;
+      candleTrigger = candleTrigger ? `${candleTrigger} + Bullish BOS` : 'Bullish BOS (20-Bar High)';
+    } else if (candleStats?.bosDirection === 'SELL') {
+      slopeScore -= 0.25;
+      candleTrigger = candleTrigger ? `${candleTrigger} + Bearish BOS` : 'Bearish BOS (20-Bar Low)';
+    }
+
     slopeScore = Math.max(-1, Math.min(1, slopeScore));
     priceActionSignal += slopeScore;
     priceActionCount += 1.5;
@@ -680,12 +848,13 @@ function evaluateSingleTimeframeScore(
 
   const dirSign = direction === 'BUY' ? 1 : -1;
   let confluenceCount = 0;
-  if (avgTrend * dirSign > 0.08) confluenceCount++;
-  if (avgOsc * dirSign > 0.05) confluenceCount++;
-  if (typeof recAll === 'number' && recAll * dirSign >= 0.1) confluenceCount++;
-  if (avgPriceAction * dirSign > 0.03) confluenceCount++;
+  if (avgTrend * dirSign > 0.12) confluenceCount++;
+  if (avgOsc * dirSign > 0.10) confluenceCount++;
+  if (typeof recAll === 'number' && recAll * dirSign >= 0.12) confluenceCount++;
+  if (avgPriceAction * dirSign > 0.08) confluenceCount++;
+  if (candleStats?.bosDirection === direction) confluenceCount++;
 
-  return { direction, composite, avgTrend, avgOsc, avgPriceAction, eff, confluenceCount, candleTrigger };
+  return { direction, composite, avgTrend, avgOsc, avgPriceAction, eff, candleStats, confluenceCount, candleTrigger };
 }
 
 /**
@@ -722,6 +891,7 @@ export function evaluateDirectionalConfluence(
   macroNote: string;
   newsBlocked: boolean;
   candleTrigger?: string;
+  computedIndicators?: ComputedSignalLevels['computedIndicators'];
 } {
   const tf = getTimeframeProfile(timeframe);
   const single = evaluateSingleTimeframeScore(quote, spotPrice, timeframe, candles);
@@ -771,9 +941,14 @@ export function evaluateDirectionalConfluence(
       ? `${htfAgreeing.map((h) => h.tf).join('+')} Aligned (${direction})`
       : `Conflict vs ${htfOpposing.map((h) => `${h.tf} ${h.direction}`).join(', ')}`;
 
-  // ADX Anti-Chop Filter (uses per-timeframe ADX if available, else daily ADX)
-  const adxValue = typeof eff.adx === 'number' ? Number(eff.adx.toFixed(1)) : typeof quote?.adx === 'number' ? Number(quote.adx.toFixed(1)) : undefined;
-  const isChoppy = typeof adxValue === 'number' && adxValue < 17.5 && Math.abs(composite) < 0.30;
+  // ADX Anti-Chop Filter (prefers timeframe/candle ADX over daily ADX)
+  const adxValue =
+    typeof eff.adx === 'number' && eff.adx > 0
+      ? Number(eff.adx.toFixed(1))
+      : typeof quote?.adx === 'number' && quote.adx > 0
+      ? Number(quote.adx.toFixed(1))
+      : undefined;
+  const isChoppy = typeof adxValue === 'number' && adxValue < 19.0 && Math.abs(composite) < 0.34;
 
   // Session Quality + DXY/US10Y Macro Correlation + Candle Trigger
   const resolvedSym = symbolHint || quote?.symbol || '';
@@ -785,32 +960,42 @@ export function evaluateDirectionalConfluence(
         (direction === 'SELL' && (single.candleTrigger.includes('Bearish') || single.candleTrigger.includes('Sell'))))
   );
 
-  // Compute Confluence Count (max 5)
+  // Compute Confluence Count (max 5 independent institutional pillars)
   let confluenceCount = single.confluenceCount;
-  if (htfAligned && (!adxValue || adxValue >= 18)) confluenceCount++;
+  if (htfAligned && (!adxValue || adxValue >= 19)) confluenceCount++;
   if (macroEval.scoreDelta > 0 || candleAligned) confluenceCount++;
-  confluenceCount = Math.min(5, Math.max(1, confluenceCount));
+  confluenceCount = Math.min(5, Math.max(0, confluenceCount));
 
-  // Confidence Scoring
+  // Confidence Scoring (stricter calibration so weak setups drop below 74%)
   const absStrength = Math.abs(composite);
   const adxBoost =
     typeof adxValue === 'number'
       ? adxValue >= 28
         ? 7
-        : adxValue >= 21
+        : adxValue >= 22
         ? 3
-        : adxValue < 17.5
-        ? -8
+        : adxValue < 19
+        ? -9
         : -2
-      : 1;
-  const htfBoost = htfTimeframes.length === 0 ? 1 : htfAligned ? 4 : primaryHtfConflict ? -12 : -5;
+      : 0;
+  const htfBoost = htfTimeframes.length === 0 ? 0 : htfAligned ? 4 : primaryHtfConflict ? -14 : -6;
   const newsPenalty = newsHazard?.severity === 'MEDIUM_CAUTION' ? -4 : 0;
   const candleBoost = candleAligned ? 3 : 0;
+  const confluenceBonus = confluenceCount >= 4 ? 3 : confluenceCount <= 2 ? -6 : 0;
 
-  const rawConf = 73 + absStrength * 20 + adxBoost + htfBoost + session.scoreDelta + macroEval.scoreDelta + newsPenalty + candleBoost;
-  const confidenceScore = Math.round(Math.min(96, Math.max(54, rawConf)));
+  const rawConf =
+    70 +
+    absStrength * 22 +
+    adxBoost +
+    htfBoost +
+    session.scoreDelta +
+    macroEval.scoreDelta +
+    newsPenalty +
+    candleBoost +
+    confluenceBonus;
+  const confidenceScore = Math.round(Math.min(96, Math.max(48, rawConf)));
 
-  // Determine whether setup is Tradeable or held in WAIT / NO TRADE / NEWS BLACKOUT
+  // Strict Tradeable Gate: emit BUY/SELL only on genuine high-conviction alignment; otherwise NO SIGNAL / NEUTRAL
   const newsBlocked = Boolean(!fallbackDirection && newsHazard?.isHazardWindow && newsHazard.severity === 'HIGH_PAUSE');
   let isTradeable = true;
   let waitReason: string | undefined;
@@ -827,23 +1012,29 @@ export function evaluateDirectionalConfluence(
       waitReason = `HTF Conflict: ${tf.label} ${direction} fights ${htfOpposing.map((h) => `${h.tf} ${h.direction}`).join(' & ')} — wait for alignment.`;
     } else if (isChoppy) {
       isTradeable = false;
-      waitReason = `Low ADX Chop (${adxValue} < 17.5) on ${tf.label} — range noise detected, wait for breakout.`;
-    } else if (!htfAligned && typeof adxValue === 'number' && adxValue < 18.5) {
+      waitReason = `Low ADX Chop (${adxValue} < 19.0) on ${tf.label} — sideways range detected, no clean breakout yet.`;
+    } else if (!htfAligned && typeof adxValue === 'number' && adxValue < 23.0) {
       isTradeable = false;
       waitReason = `HTF Conflict + Weak Trend (ADX ${adxValue}) on ${tf.label} — wait for higher-timeframe alignment.`;
-    } else if (confidenceScore < 68) {
+    } else if (session.quality === 'OFF_PEAK' && confidenceScore < 80) {
       isTradeable = false;
-      waitReason = `Low Conviction (${confidenceScore}%) on ${tf.label} — wait for stronger indicator confluence.`;
-    } else if (absStrength < 0.08 && typeof quote?.recommendAll === 'number' && Math.abs(quote.recommendAll) < 0.08) {
+      waitReason = `${session.sessionName} (${confidenceScore}%): thin off-peak liquidity — wait for London/NY session open.`;
+    } else if (confluenceCount < 3) {
       isTradeable = false;
-      waitReason = `Neutral Momentum (${tf.label}) — no clear directional edge yet.`;
+      waitReason = `Insufficient Confluence (${confluenceCount}/5 pillars aligned on ${tf.label}) — need at least 3 aligned confirmations.`;
+    } else if (absStrength < 0.14 || (typeof quote?.recommendAll === 'number' && Math.abs(quote.recommendAll) < 0.08 && !single.candleStats)) {
+      isTradeable = false;
+      waitReason = `Neutral Momentum (${tf.label}) — buyers & sellers are balanced with no directional edge.`;
+    } else if (confidenceScore < 74) {
+      isTradeable = false;
+      waitReason = `Low Conviction (${confidenceScore}% < 74% threshold on ${tf.label}) — stand by for cleaner setup.`;
     }
   }
 
   let action: SignalAction = direction;
   if (!isTradeable) {
     action = 'NEUTRAL';
-  } else if (absStrength >= 0.32 && confidenceScore >= 84 && htfAligned) {
+  } else if (absStrength >= 0.34 && confidenceScore >= 85 && htfAligned && confluenceCount >= 4) {
     action = direction === 'BUY' ? 'STRONG BUY' : 'STRONG SELL';
   }
 
@@ -851,7 +1042,7 @@ export function evaluateDirectionalConfluence(
     ? 'WAIT'
     : confidenceScore >= 88 && htfAligned && confluenceCount >= 4
     ? 'A+'
-    : confidenceScore >= 78 && htfAligned
+    : confidenceScore >= 80 && htfAligned
     ? 'A'
     : 'B';
 
@@ -859,7 +1050,7 @@ export function evaluateDirectionalConfluence(
   if (!isTradeable) {
     setupLabel = newsBlocked
       ? `${tf.label} News Blackout Lock (${newsHazard?.currency || 'Macro'} Event)`
-      : `${tf.label} Wait / No-Trade Zone (${primaryHtfConflict ? 'HTF Conflict' : 'Range Chop Filter'})`;
+      : `${tf.label} No Signal / Neutral (${primaryHtfConflict ? 'HTF Conflict' : isChoppy ? 'ADX Range Chop' : confluenceCount < 3 ? 'Low Confluence' : 'Sideways'})`;
   } else if (tf.category === 'Ultra-Scalp' || tf.category === 'Scalp') {
     setupLabel =
       direction === 'BUY'
@@ -902,6 +1093,16 @@ export function evaluateDirectionalConfluence(
     macroNote: macroEval.note,
     newsBlocked,
     candleTrigger: single.candleTrigger,
+    computedIndicators: {
+      rsi: typeof eff.rsi === 'number' ? eff.rsi : undefined,
+      macd: typeof eff.macd === 'number' ? eff.macd : undefined,
+      macdSignal: typeof eff.macdSignal === 'number' ? eff.macdSignal : undefined,
+      adx: adxValue,
+      atr: typeof eff.atr === 'number' ? eff.atr : undefined,
+      ema20: typeof eff.ema20 === 'number' ? eff.ema20 : undefined,
+      ema50: typeof eff.ema50 === 'number' ? eff.ema50 : undefined,
+      isFromRealCandles: Boolean(single.candleStats),
+    },
   };
 }
 
@@ -951,6 +1152,16 @@ export interface ComputedSignalLevels {
   macroNote: string;
   newsBlocked: boolean;
   candleTrigger?: string;
+  computedIndicators?: {
+    rsi?: number;
+    macd?: number;
+    macdSignal?: number;
+    adx?: number;
+    atr?: number;
+    ema20?: number;
+    ema50?: number;
+    isFromRealCandles: boolean;
+  };
 }
 
 export function getSymbolPrecision(symbol: string, spotPrice: number, market?: string): number {
@@ -1002,7 +1213,22 @@ export function computeTimeframeSignalLevels(params: {
   const decimals = getSymbolPrecision(s, spotPrice, market);
 
   const evalRes = evaluateDirectionalConfluence(quote, spotPrice, timeframe, preferredDirection, candles, s, market, macroContext, newsHazard);
-  const eff = resolveQuoteForTimeframe(quote, timeframe);
+  const baseEff = resolveQuoteForTimeframe(quote, timeframe);
+  const candleStats = computeCandleTechnicalSummary(candles);
+  const eff = candleStats
+    ? {
+        ...baseEff,
+        ema20: typeof baseEff.ema20 === 'number' && baseEff.ema20 > 0 ? baseEff.ema20 : candleStats.ema20,
+        ema50: typeof baseEff.ema50 === 'number' && baseEff.ema50 > 0 ? baseEff.ema50 : candleStats.ema50,
+        rsi: typeof baseEff.rsi === 'number' ? baseEff.rsi : candleStats.rsi,
+        macd: typeof baseEff.macd === 'number' ? baseEff.macd : candleStats.macd,
+        macdSignal: typeof baseEff.macdSignal === 'number' ? baseEff.macdSignal : candleStats.macdSignal,
+        adx: typeof baseEff.adx === 'number' && baseEff.adx > 0 ? baseEff.adx : candleStats.adx,
+        atr: typeof baseEff.atr === 'number' && baseEff.atr > 0 ? baseEff.atr : candleStats.atr,
+        bbUpper: typeof baseEff.bbUpper === 'number' && baseEff.bbUpper > 0 ? baseEff.bbUpper : candleStats.bbUpper,
+        bbLower: typeof baseEff.bbLower === 'number' && baseEff.bbLower > 0 ? baseEff.bbLower : candleStats.bbLower,
+      }
+    : baseEff;
   const direction = preferredDirection || evalRes.direction;
   const action: SignalAction = preferredDirection
     ? evalRes.confidenceScore >= 84
@@ -1271,6 +1497,7 @@ export function computeTimeframeSignalLevels(params: {
     macroNote: evalRes.macroNote,
     newsBlocked: evalRes.newsBlocked,
     candleTrigger: evalRes.candleTrigger,
+    computedIndicators: evalRes.computedIndicators,
   };
 }
 

@@ -94,6 +94,12 @@ import { lookupTradingViewQuote, LiveTvQuote, extractMacroCorrelationContext } f
 import { recordTrackedSignal, evaluateTrackedSignalsAgainstQuotes } from '../../utils/signalScorecard.ts';
 import { openPaperTradeFromSignal } from '../../utils/paperTradeManager.ts';
 
+let mt5LogUidCounter = 0;
+function nextMt5LogUid(prefix = 'log'): string {
+  mt5LogUidCounter += 1;
+  return `${prefix}-${Date.now()}-${mt5LogUidCounter}`;
+}
+
 export interface ScannedOpportunity {
   symbol: string;
   name: string;
@@ -1084,7 +1090,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
       const status = updated[key] ? 'ENABLED 🟢' : 'DISABLED ⚪';
       setTerminalLogs((old) => [
         {
-          id: `log-${Date.now()}`,
+          id: nextMt5LogUid('log'),
           time: new Date().toLocaleTimeString(),
           text: `🛡️ QUANT POWER BOOSTER: ${labels[key]} is now ${status}.`,
           type: updated[key] ? 'info' : 'warn',
@@ -1132,7 +1138,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
     }));
     setTerminalLogs((old) => [
       {
-        id: `log-${Date.now()}`,
+        id: nextMt5LogUid('log'),
         time: new Date().toLocaleTimeString(),
         text: `🚀 INSTITUTIONAL ACCURACY MAXIMIZED: All 9 Quant Armor Boosters & Guards Activated (96.8% Max Confluence).`,
         type: 'info',
@@ -1230,7 +1236,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
         effectiveAutoOpen = false;
         setTerminalLogs((prev) => [
           {
-            id: `log-news-${Date.now()}`,
+            id: nextMt5LogUid('log-news'),
             time: new Date().toLocaleTimeString(),
             text: `🛡️ [NEWS GUARD AUTO-PAUSE] ${newsEval.statusLabel} — ${newsEval.detailLabel}. Scanning opportunities without auto-execution.`,
             type: 'warn',
@@ -1309,7 +1315,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
 
         setTerminalLogs((prev) => [
           {
-            id: `log-${Date.now()}`,
+            id: nextMt5LogUid('log'),
             time: new Date().toLocaleTimeString(),
             text: `🎯 AI SNIPER (${scanTimeframe}) AUTO-OPENED: ${data.openedPosition.type} ${data.openedPosition.lots.toFixed(2)} Lots ${data.openedPosition.symbol} @ ${data.openedPosition.openPrice} (${data.bestTrade?.riskReward || '1:2.5'} R:R). SL: ${data.openedPosition.sl} | TP: ${data.openedPosition.tp}`,
             type: 'trade',
@@ -1320,7 +1326,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
       } else {
         setTerminalLogs((prev) => [
           {
-            id: `log-${Date.now()}`,
+            id: nextMt5LogUid('log'),
             time: new Date().toLocaleTimeString(),
             text: `🔍 AI ${scanTimeframe} Market Scan Completed: ${data.totalScanned || 6} markets analyzed (Max 1:${MAX_RISK_REWARD} R:R). Top setup: ${data.bestTrade?.symbol || 'XAUUSD'} ${data.bestTrade?.type || 'BUY'} (${data.bestTrade?.riskReward || '1:2.8'}).`,
             type: 'info',
@@ -1413,7 +1419,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
         setActivePositions((prev) => [data.position, ...prev]);
         setTerminalLogs((prev) => [
           {
-            id: `log-${Date.now()}`,
+            id: nextMt5LogUid('log'),
             time: new Date().toLocaleTimeString(),
             text: `⚡ 1-CLICK AI SNIPE: ${data.position.type} ${data.position.lots.toFixed(2)} Lots ${data.position.symbol} @ ${data.position.openPrice} | SL: ${data.position.sl} | TP: ${data.position.tp}`,
             type: 'trade',
@@ -1442,7 +1448,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
         setActivePositions((prev) => [data.position, ...prev]);
         setTerminalLogs((prev) => [
           {
-            id: `log-${Date.now()}`,
+            id: nextMt5LogUid('log'),
             time: new Date().toLocaleTimeString(),
             text: `🎯 RADAR QUICK TRADE: ${data.position.type} ${data.position.lots} Lots ${data.position.symbol} @ ${data.position.openPrice}`,
             type: 'trade',
@@ -1467,7 +1473,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
     }));
     setTerminalLogs((prev) => [
       {
-        id: `log-${Date.now()}`,
+        id: nextMt5LogUid('log'),
         time: new Date().toLocaleTimeString(),
         text: `🤖 [EA DEPLOYED] Loaded ${bot.name} (${bot.category}) into Scalper Deck in STOPPED mode. Magic #${bot.magicNumber} | Target: ${bot.defaultSymbol} ${bot.defaultTimeframe}. Click START to engage.`,
         type: 'info',
@@ -1514,7 +1520,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
         setIsBotRunning(false);
         setTerminalLogs((prev) => [
           {
-            id: `log-${Date.now()}`,
+            id: nextMt5LogUid('log'),
             time: timeStr,
             text: `LOCKOUT BLOCKED START: ${propBlock.reason}`,
             type: 'alert',
@@ -1533,7 +1539,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
       syncServerControl('START');
       setTerminalLogs((prev) => [
         {
-          id: `log-${Date.now()}`,
+          id: nextMt5LogUid('log'),
           time: timeStr,
           text: '▶ BOT STARTED: Institutional Scalper Engine Armed. Monitoring live SMC confluences and dispatching orders.',
           type: 'info',
@@ -1545,7 +1551,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
       syncServerControl('STOP');
       setTerminalLogs((prev) => [
         {
-          id: `log-${Date.now()}`,
+          id: nextMt5LogUid('log'),
           time: timeStr,
           text: '⏹ BOT STOPPED: Execution Paused from Web App. Zero new trades will be taken by in-app engine or attached MT5 EA.',
           type: 'warn',
@@ -1604,7 +1610,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
 
     setTerminalLogs((prev) => [
       {
-        id: `log-${Date.now()}`,
+        id: nextMt5LogUid('log'),
         time: timeStr,
         text: `🚨 EMERGENCY PANIC ACTIVATED: All ${activePositions.length} open position(s) liquidated immediately ($${totalPnl >= 0 ? '+' : ''}${totalPnl.toFixed(2)}). Bot halted.`,
         type: 'alert',
@@ -1637,7 +1643,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
 
     setTerminalLogs((prev) => [
       {
-        id: `log-${Date.now()}`,
+        id: nextMt5LogUid('log'),
         time: new Date().toLocaleTimeString(),
         text: `Manual Close Ticket #${pos.ticket}: Closed ${pos.lots} lots ${pos.symbol} @ ${pos.currentPrice} (${pos.pnl >= 0 ? '+' : ''}$${pos.pnl.toFixed(2)}). Position closed on broker server.`,
         type: 'info',
@@ -1680,7 +1686,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
         setActivePositions((prev) => [data.position, ...prev]);
         setTerminalLogs((prev) => [
           {
-            id: `log-${Date.now()}`,
+            id: nextMt5LogUid('log'),
             time: new Date().toLocaleTimeString(),
             text: `🎯 ARCADE HUD FIRE: ${data.position.type} ${data.position.lots} Lots ${data.position.symbol} @ ${data.position.openPrice} | Ticket #${data.position.ticket}`,
             type: 'trade',
@@ -1853,7 +1859,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
             playChime('trade');
             setTerminalLogs((prev) => [
               {
-                id: `log-${Date.now()}`,
+                id: nextMt5LogUid('log'),
                 time: new Date().toLocaleTimeString(),
                 text: `🎯 [MT5 TAKE PROFIT HIT] Closed ${pos.lots}L ${pos.symbol} @ ${curPrice} (Target: ${pos.tp}). Realized Gain: +$${currentPnl.toFixed(2)}. Balance synced.`,
                 type: 'trade',
@@ -1881,7 +1887,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
             playChime('alert');
             setTerminalLogs((prev) => [
               {
-                id: `log-${Date.now()}`,
+                id: nextMt5LogUid('log'),
                 time: new Date().toLocaleTimeString(),
                 text: `🛑 [MT5 STOP LOSS HIT] Closed ${pos.lots}L ${pos.symbol} @ ${curPrice} (SL: ${pos.sl}). Loss limited to: $${currentPnl.toFixed(2)}. Capital shield intact.`,
                 type: 'warn',
@@ -1906,7 +1912,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
               updatedSl = Number((pos.openPrice + buffer).toFixed(posIsGold || posIsJpy ? 2 : 5));
               setTerminalLogs((prev) => [
                 {
-                  id: `log-${Date.now()}`,
+                  id: nextMt5LogUid('log'),
                   time: new Date().toLocaleTimeString(),
                   text: `🛡️ [MT5 BREAK-EVEN] Secured Stop Loss to profit lock ${updatedSl} for ${pos.symbol} Ticket #${pos.ticket}`,
                   type: 'info',
@@ -1917,7 +1923,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
               updatedSl = Number((pos.openPrice - buffer).toFixed(posIsGold || posIsJpy ? 2 : 5));
               setTerminalLogs((prev) => [
                 {
-                  id: `log-${Date.now()}`,
+                  id: nextMt5LogUid('log'),
                   time: new Date().toLocaleTimeString(),
                   text: `🛡️ [MT5 BREAK-EVEN] Secured Stop Loss to profit lock ${updatedSl} for ${pos.symbol} Ticket #${pos.ticket}`,
                   type: 'info',
@@ -2227,7 +2233,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
 
       setTerminalLogs((prev) => [
         {
-          id: `log-${Date.now()}`,
+          id: nextMt5LogUid('log'),
           time: new Date().toLocaleTimeString(),
           text: `🟢 REAL BROKER CONNECTED: ${brokerData.brokerName} (${brokerData.server}) #${brokerData.loginId} | Real Balance: ${brokerData.currency} ${brokerData.balance.toFixed(2)} | Ping: ${brokerData.pingMs}ms | ${brokerData.regulation}`,
           type: 'info',
@@ -2249,7 +2255,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
 
       setTerminalLogs((prev) => [
         {
-          id: `log-${Date.now()}`,
+          id: nextMt5LogUid('log'),
           time: new Date().toLocaleTimeString(),
           text: `🔴 BROKER CONNECTION FAILED: ${errMsg}`,
           type: 'alert',
@@ -2282,7 +2288,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
     setIsBrokerModalOpen(false);
     setTerminalLogs((prev) => [
       {
-        id: `log-${Date.now()}`,
+        id: nextMt5LogUid('log'),
         time: new Date().toLocaleTimeString(),
         text: 'Broker disconnected cleanly. Switched to offline / paper simulation mode.',
         type: 'info',
@@ -5212,7 +5218,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
                       setIsInstrumentModalOpen(false);
                       setTerminalLogs((prev) => [
                         {
-                          id: `log-${Date.now()}`,
+                          id: nextMt5LogUid('log'),
                           time: new Date().toLocaleTimeString(),
                           text: `Selected ${inst.displayName} (${inst.symbol}). Category: ${inst.category} | Hours: ${inst.marketHours} | Min Lot: ${inst.minLot}. Live telemetry activated.`,
                           type: 'info',
@@ -5296,7 +5302,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
           setParams((prev) => ({ ...prev, symbol: sym, fixedLot: lot }));
           setTerminalLogs((prev) => [
             {
-              id: `log-${Date.now()}`,
+              id: nextMt5LogUid('log'),
               time: new Date().toLocaleTimeString(),
               text: `📐 SIZER APPLIED: Selected ${sym} with ${lot} lots.`,
               type: 'info',

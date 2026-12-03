@@ -11,6 +11,12 @@ import {
 } from 'lucide-react';
 import { Candle, Timeframe, generateCandles } from '../../utils/stockCandles.ts';
 
+let repUidCounter = 0;
+function nextRepUid(): string {
+  repUidCounter += 1;
+  return `rep-${Date.now()}-${repUidCounter}`;
+}
+
 interface ChartReplayTrainerDeskProps {
   currentTicker: string;
   currentPrice: number;
@@ -123,7 +129,7 @@ export const ChartReplayTrainerDesk: React.FC<ChartReplayTrainerDeskProps> = ({
       if (bar.low <= trade.sl) {
         const pnl = (trade.sl - trade.entry) * contractMult * trade.lots;
         return {
-          id: `rep-${Date.now()}`,
+          id: nextRepUid(),
           side: 'LONG',
           entry: trade.entry,
           exit: trade.sl,
@@ -134,7 +140,7 @@ export const ChartReplayTrainerDesk: React.FC<ChartReplayTrainerDeskProps> = ({
       if (bar.high >= trade.tp) {
         const pnl = (trade.tp - trade.entry) * contractMult * trade.lots;
         return {
-          id: `rep-${Date.now()}`,
+          id: nextRepUid(),
           side: 'LONG',
           entry: trade.entry,
           exit: trade.tp,
@@ -146,7 +152,7 @@ export const ChartReplayTrainerDesk: React.FC<ChartReplayTrainerDeskProps> = ({
       if (bar.high >= trade.sl) {
         const pnl = (trade.entry - trade.sl) * contractMult * trade.lots;
         return {
-          id: `rep-${Date.now()}`,
+          id: nextRepUid(),
           side: 'SHORT',
           entry: trade.entry,
           exit: trade.sl,
@@ -157,7 +163,7 @@ export const ChartReplayTrainerDesk: React.FC<ChartReplayTrainerDeskProps> = ({
       if (bar.low <= trade.tp) {
         const pnl = (trade.entry - trade.tp) * contractMult * trade.lots;
         return {
-          id: `rep-${Date.now()}`,
+          id: nextRepUid(),
           side: 'SHORT',
           entry: trade.entry,
           exit: trade.tp,
@@ -233,7 +239,7 @@ export const ChartReplayTrainerDesk: React.FC<ChartReplayTrainerDeskProps> = ({
     setReplayBalance((b) => Number((b + pnl).toFixed(2)));
     setHistory((h) => [
       {
-        id: `rep-${Date.now()}`,
+        id: nextRepUid(),
         side: activeTrade.side,
         entry: activeTrade.entry,
         exit: latestBar.close,
