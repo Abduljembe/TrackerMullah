@@ -749,8 +749,22 @@ function evaluateSingleTimeframeScore(
   let priceActionSignal = 0;
   let priceActionCount = 0;
 
-  if (typeof eff.changePercent === 'number' && Math.abs(eff.changePercent) > 0.005) {
-    const scaled = Math.max(-0.9, Math.min(0.9, eff.changePercent / 0.65));
+  // Timeframe-proportional changePercent scaling so 1m/5m/15m moves aren't crushed by a 1D 0.65% divisor
+  const tfChpDivisor =
+    tf.normalized === '1s' || tf.normalized === 'M1'
+      ? 0.06
+      : tf.normalized === 'M3' || tf.normalized === 'M5'
+      ? 0.10
+      : tf.normalized === 'M15'
+      ? 0.16
+      : tf.category === 'Intraday'
+      ? 0.25
+      : tf.normalized === 'H4'
+      ? 0.42
+      : 0.65;
+
+  if (typeof eff.changePercent === 'number' && Math.abs(eff.changePercent) > 0.004) {
+    const scaled = Math.max(-0.9, Math.min(0.9, eff.changePercent / tfChpDivisor));
     priceActionSignal += scaled;
     priceActionCount++;
   }
@@ -758,20 +772,37 @@ function evaluateSingleTimeframeScore(
     typeof quote?.open === 'number' &&
     quote.open > 0 &&
     spotPrice > 0 &&
-    (tf.category === 'Swing' || tf.category === 'Position')
+    (tf.category === 'Swing' || tf.category === 'Position' || tf.category === 'Intraday')
   ) {
     const openDeltaPct = ((spotPrice - quote.open) / quote.open) * 100;
     const chpAgrees =
       typeof quote.changePercent !== 'number' ||
       quote.changePercent === 0 ||
       openDeltaPct * quote.changePercent >= 0;
-    if (chpAgrees && Math.abs(openDeltaPct) > 0.02) {
-      priceActionSignal += Math.max(-0.8, Math.min(0.8, openDeltaPct / 0.5));
+    if (chpAgrees && Math.abs(openDeltaPct) > 0.015) {
+      priceActionSignal += Math.max(-0.8, Math.min(0.8, openDeltaPct / (tf.category === 'Intraday' ? 0.28 : 0.5)));
       priceActionCount++;
     }
   }
+  // When watchlist scanner runs without OHLCV array, use spot-vs-EMA20/50 alignment as clean price-structure proxy
+  if ((!Array.isArray(candles) || candles.length < 4) && typeof eff.ema20 === 'number' && eff.ema20 > 0 && spotPrice > 0) {
+    const emaAnchor = typeof eff.ema50 === 'number' && eff.ema50 > 0 ? eff.ema50 : eff.ema20;
+    const pctAbove20 = ((spotPrice - eff.ema20) / eff.ema20) * 100;
+    const emaAlignedBull = spotPrice > eff.ema20 && eff.ema20 >= emaAnchor;
+    const emaAlignedBear = spotPrice < eff.ema20 && eff.ema20 <= emaAnchor;
+    if (emaAlignedBull) {
+      priceActionSignal += Math.min(0.75, 0.32 + Math.abs(pctAbove20) * 2.5);
+      priceActionCount += 0.8;
+    } else if (emaAlignedBear) {
+      priceActionSignal -= Math.min(0.75, 0.32 + Math.abs(pctAbove20) * 2.5);
+      priceActionCount += 0.8;
+    }
+  }
+
   let candleTrigger: string | undefined;
   if (Array.isArray(candles) && candles.length >= 4) {
+    // Use closed bars for candlestick reversal patterns so live intra-bar ticks don't flicker Engulfing/Pinbar
+    const closedSlice = candles.slice(-7, -1);
     const recent = candles.slice(-6);
     const firstOpen = recent[0].open;
     const lastClose = recent[recent.length - 1].close;
@@ -781,9 +812,10 @@ function evaluateSingleTimeframeScore(
     const candleBalance = (greenCount - redCount) / recent.length;
     let slopeScore = Math.max(-1, Math.min(1, candleReturnPct * 1.4)) * 0.6 + candleBalance * 0.4;
 
-    // Candlestick Pattern & Order-Flow Delta Confirmation (last 2 closed/active bars)
-    const lastBar = recent[recent.length - 1];
-    const prevBar = recent[recent.length - 2];
+    // Candlestick Pattern & Order-Flow Delta Confirmation on most recent CLOSED bars (falls back to recent if <2)
+    const patBars = closedSlice.length >= 2 ? closedSlice : recent;
+    const lastBar = patBars[patBars.length - 1];
+    const prevBar = patBars[patBars.length - 2];
     const body = Math.abs(lastBar.close - lastBar.open);
     const prevBody = Math.abs(prevBar.close - prevBar.open);
     const upperWick = lastBar.high - Math.max(lastBar.open, lastBar.close);
@@ -869,10 +901,10 @@ function evaluateSingleTimeframeScore(
 
   const dirSign = direction === 'BUY' ? 1 : -1;
   let confluenceCount = 0;
-  if (avgTrend * dirSign > 0.12) confluenceCount++;
-  if (avgOsc * dirSign > 0.10) confluenceCount++;
-  if (typeof recAll === 'number' && recAll * dirSign >= 0.12) confluenceCount++;
-  if (avgPriceAction * dirSign > 0.08) confluenceCount++;
+  if (avgTrend * dirSign > 0.10) confluenceCount++;
+  if (avgOsc * dirSign > 0.08) confluenceCount++;
+  if (typeof recAll === 'number' && recAll * dirSign >= 0.10) confluenceCount++;
+  if (avgPriceAction * dirSign > 0.06) confluenceCount++;
   if (candleStats?.bosDirection === direction) confluenceCount++;
 
   return { direction, composite, avgTrend, avgOsc, avgPriceAction, eff, candleStats, confluenceCount, candleTrigger };
@@ -1005,14 +1037,14 @@ export function evaluateDirectionalConfluence(
     }
   }
 
-  const htfOpposing = htfTimeframes.filter((h) => h.direction !== direction && Math.abs(h.score) >= 0.14);
+  const htfOpposing = htfTimeframes.filter((h) => h.direction !== direction && Math.abs(h.score) >= 0.16);
   const htfAgreeing = htfTimeframes.filter((h) => h.direction === direction);
   const htfAligned = htfTimeframes.length === 0 ? true : htfOpposing.length === 0;
   const primaryHtfConflict =
     !fallbackDirection &&
     htfTimeframes.length > 0 &&
     (htfOpposing.length === htfTimeframes.length ||
-      (htfTimeframes[0] && htfTimeframes[0].direction !== direction && Math.abs(htfTimeframes[0].score) >= 0.24));
+      (htfTimeframes[0] && htfTimeframes[0].direction !== direction && Math.abs(htfTimeframes[0].score) >= 0.27));
 
   const htfVerifiedTag = htfRealOhlcvCount > 0 ? ' OHLCV' : '';
   const htfSummary =
@@ -1029,7 +1061,10 @@ export function evaluateDirectionalConfluence(
       : typeof quote?.adx === 'number' && quote.adx > 0
       ? Number(quote.adx.toFixed(1))
       : undefined;
-  const isChoppy = typeof adxValue === 'number' && adxValue < 19.0 && Math.abs(composite) < 0.34;
+  const isChoppy =
+    typeof adxValue === 'number' &&
+    ((adxValue < 16.5 && Math.abs(composite) < 0.28) ||
+      (adxValue < 18.5 && single.confluenceCount <= 2 && Math.abs(composite) < 0.24));
 
   // Session Quality + DXY/US10Y Macro Correlation + Candle Trigger
   const resolvedSym = symbolHint || quote?.symbol || '';
@@ -1043,30 +1078,32 @@ export function evaluateDirectionalConfluence(
 
   // Compute Confluence Count (max 5 independent institutional pillars)
   let confluenceCount = single.confluenceCount;
-  if (htfAligned && (!adxValue || adxValue >= 19)) confluenceCount++;
+  if (htfAligned && (!adxValue || adxValue >= 17)) confluenceCount++;
   if (macroEval.scoreDelta > 0 || candleAligned) confluenceCount++;
   confluenceCount = Math.min(5, Math.max(0, confluenceCount));
 
-  // Confidence Scoring (stricter calibration so weak setups drop below 74%)
+  // Confidence Scoring (calibrated so clean aligned trends reach 74-96% and truly flat/conflicted setups fall <70%)
   const absStrength = Math.abs(composite);
   const adxBoost =
     typeof adxValue === 'number'
       ? adxValue >= 28
         ? 7
-        : adxValue >= 22
-        ? 3
+        : adxValue >= 21
+        ? 4
+        : adxValue < 16.5
+        ? -8
         : adxValue < 19
-        ? -9
-        : -2
+        ? -3
+        : 0
       : 0;
-  const htfBoost = htfTimeframes.length === 0 ? 0 : htfAligned ? (htfRealOhlcvCount > 0 ? 5 : 4) : primaryHtfConflict ? -14 : -6;
+  const htfBoost = htfTimeframes.length === 0 ? 0 : htfAligned ? (htfRealOhlcvCount > 0 ? 6 : 4) : primaryHtfConflict ? -14 : -5;
   const newsPenalty = newsHazard?.severity === 'MEDIUM_CAUTION' ? -4 : 0;
   const candleBoost = candleAligned ? 3 : 0;
-  const confluenceBonus = confluenceCount >= 4 ? 3 : confluenceCount <= 2 ? -6 : 0;
+  const confluenceBonus = confluenceCount >= 4 ? 4 : confluenceCount === 3 ? 1 : confluenceCount <= 1 ? -8 : -4;
   const scorecardDelta = scorecardEdge?.scoreDelta || 0;
 
   const rawConf =
-    70 +
+    71 +
     absStrength * 22 +
     adxBoost +
     htfBoost +
@@ -1078,8 +1115,10 @@ export function evaluateDirectionalConfluence(
     scorecardDelta;
   const confidenceScore = Math.round(Math.min(96, Math.max(48, rawConf)));
 
-  // Strict Tradeable Gate: emit BUY/SELL only on genuine high-conviction alignment; otherwise NO SIGNAL / NEUTRAL
+  // Balanced Tradeable Gate: block genuinely conflicted/dead setups while passing clean active-timeframe trends
   const newsBlocked = Boolean(!fallbackDirection && newsHazard?.isHazardWindow && newsHazard.severity === 'HIGH_PAUSE');
+  const activeRecAll = typeof eff.recommendAll === 'number' ? eff.recommendAll : undefined;
+  const strongTwoPillarMomentum = confluenceCount === 2 && absStrength >= 0.24 && htfAligned && confidenceScore >= 75;
   let isTradeable = true;
   let waitReason: string | undefined;
 
@@ -1095,22 +1134,22 @@ export function evaluateDirectionalConfluence(
       waitReason = `HTF Conflict: ${tf.label} ${direction} fights ${htfOpposing.map((h) => `${h.tf} ${h.direction}`).join(' & ')} — wait for alignment.`;
     } else if (isChoppy) {
       isTradeable = false;
-      waitReason = `Low ADX Chop (${adxValue} < 19.0) on ${tf.label} — sideways range detected, no clean breakout yet.`;
-    } else if (!htfAligned && typeof adxValue === 'number' && adxValue < 23.0) {
+      waitReason = `Low ADX Chop (${adxValue} < 18.5) on ${tf.label} — sideways range detected, no clean breakout yet.`;
+    } else if (!htfAligned && typeof adxValue === 'number' && adxValue < 18.5 && absStrength < 0.24) {
       isTradeable = false;
       waitReason = `HTF Conflict + Weak Trend (ADX ${adxValue}) on ${tf.label} — wait for higher-timeframe alignment.`;
-    } else if (session.quality === 'OFF_PEAK' && confidenceScore < 80) {
+    } else if (session.quality === 'OFF_PEAK' && confidenceScore < 72) {
       isTradeable = false;
       waitReason = `${session.sessionName} (${confidenceScore}%): thin off-peak liquidity — wait for London/NY session open.`;
-    } else if (confluenceCount < 3) {
+    } else if (confluenceCount < 3 && !strongTwoPillarMomentum) {
       isTradeable = false;
       waitReason = `Insufficient Confluence (${confluenceCount}/5 pillars aligned on ${tf.label}) — need at least 3 aligned confirmations.`;
-    } else if (absStrength < 0.14 || (typeof quote?.recommendAll === 'number' && Math.abs(quote.recommendAll) < 0.08 && !single.candleStats)) {
+    } else if (absStrength < 0.11 || (absStrength < 0.15 && confluenceCount < 3 && typeof activeRecAll === 'number' && Math.abs(activeRecAll) < 0.08 && !single.candleStats)) {
       isTradeable = false;
       waitReason = `Neutral Momentum (${tf.label}) — buyers & sellers are balanced with no directional edge.`;
-    } else if (confidenceScore < 74) {
+    } else if (confidenceScore < 71) {
       isTradeable = false;
-      waitReason = `Low Conviction (${confidenceScore}% < 74% threshold on ${tf.label}) — stand by for cleaner setup.`;
+      waitReason = `Low Conviction (${confidenceScore}% < 71% threshold on ${tf.label}) — stand by for cleaner setup.`;
     }
   }
 
@@ -1276,9 +1315,45 @@ export function getSymbolPrecision(symbol: string, spotPrice: number, market?: s
   return spotPrice < 10 ? 5 : 2;
 }
 
+interface SignalStabilityRecord {
+  direction: SignalDirection;
+  action: SignalAction;
+  signalGrade: SignalGrade;
+  confidenceScore: number;
+  setupLabel: string;
+  compositeScore: number;
+  entryPrice?: number;
+  slDistance?: number;
+  tp1Distance?: number;
+  tp2Distance?: number;
+  lockedAt: number;
+  lastConfirmedAt: number;
+  weakStreak: number;
+  flipStreak: number;
+  flipDirection?: SignalDirection;
+}
+
+const signalStabilityStore = new Map<string, SignalStabilityRecord>();
+
+export function clearSignalStabilityCache(stabilityKey?: string): void {
+  if (stabilityKey) {
+    signalStabilityStore.delete(stabilityKey);
+  } else {
+    signalStabilityStore.clear();
+  }
+}
+
+function getMinSignalHoldMs(tf: TimeframeProfile): number {
+  if (tf.normalized === '1s' || tf.normalized === 'M1' || tf.normalized === 'M3') return 45_000;
+  if (tf.normalized === 'M5') return 75_000;
+  if (tf.normalized === 'M15' || tf.normalized === 'M30' || tf.normalized === '45m') return 120_000;
+  return 180_000;
+}
+
 /**
  * Computes institutional SL, Pullback/Market Entry, Auto-Breakeven Trigger,
  * High-Probability TP1, and Pivot/BB/OB/Liquidity-Snapped TP2 strictly capped <= 1:5.0 R:R.
+ * Includes built-in Schmitt-trigger hysteresis so confirmed signals never flicker into NO SIGNAL on minor tick noise.
  */
 export function computeTimeframeSignalLevels(params: {
   symbol: string;
@@ -1299,6 +1374,9 @@ export function computeTimeframeSignalLevels(params: {
   bid?: number;
   ask?: number;
   pipSpreadStr?: string;
+  stabilityKey?: string;
+  disableStability?: boolean;
+  nowMs?: number;
 }): ComputedSignalLevels {
   const {
     symbol,
@@ -1319,12 +1397,18 @@ export function computeTimeframeSignalLevels(params: {
     bid,
     ask,
     pipSpreadStr,
+    stabilityKey,
+    disableStability,
+    nowMs = Date.now(),
   } = params;
   const s = symbol.toUpperCase();
   const tf = getTimeframeProfile(timeframe);
   const decimals = getSymbolPrecision(s, spotPrice, market);
+  const effectiveStabilityKey = disableStability || preferredDirection
+    ? undefined
+    : stabilityKey || `${s}:${tf.normalized}:${Array.isArray(candles) && candles.length >= 26 ? 'ohlcv' : 'scan'}`;
 
-  const evalRes = evaluateDirectionalConfluence(
+  const rawEvalRes = evaluateDirectionalConfluence(
     quote,
     spotPrice,
     timeframe,
@@ -1337,6 +1421,140 @@ export function computeTimeframeSignalLevels(params: {
     htfCandles,
     scorecardEdge
   );
+
+  // Schmitt-Trigger Signal Hysteresis Lock: hold valid active signals smoothly across minor tick fluctuations
+  let evalRes = rawEvalRes;
+  let activeLockRecord: SignalStabilityRecord | undefined;
+  if (effectiveStabilityKey) {
+    const prevLock = signalStabilityStore.get(effectiveStabilityKey);
+    const minHoldMs = getMinSignalHoldMs(tf);
+
+    if (rawEvalRes.newsBlocked) {
+      signalStabilityStore.delete(effectiveStabilityKey);
+    } else if (!prevLock) {
+      if (rawEvalRes.isTradeable && rawEvalRes.confidenceScore >= 71) {
+        const created: SignalStabilityRecord = {
+          direction: rawEvalRes.direction,
+          action: rawEvalRes.action,
+          signalGrade: rawEvalRes.signalGrade,
+          confidenceScore: rawEvalRes.confidenceScore,
+          setupLabel: rawEvalRes.setupLabel,
+          compositeScore: rawEvalRes.compositeScore,
+          lockedAt: nowMs,
+          lastConfirmedAt: nowMs,
+          weakStreak: 0,
+          flipStreak: 0,
+        };
+        signalStabilityStore.set(effectiveStabilityKey, created);
+        activeLockRecord = created;
+      }
+    } else if (rawEvalRes.isTradeable && rawEvalRes.direction === prevLock.direction) {
+      const smoothedConf = Math.round(prevLock.confidenceScore * 0.45 + rawEvalRes.confidenceScore * 0.55);
+      const updated: SignalStabilityRecord = {
+        ...prevLock,
+        action: rawEvalRes.action,
+        signalGrade: rawEvalRes.signalGrade,
+        confidenceScore: smoothedConf,
+        setupLabel: rawEvalRes.setupLabel,
+        compositeScore: rawEvalRes.compositeScore,
+        lastConfirmedAt: nowMs,
+        weakStreak: 0,
+        flipStreak: 0,
+        flipDirection: undefined,
+      };
+      signalStabilityStore.set(effectiveStabilityKey, updated);
+      activeLockRecord = updated;
+      evalRes = { ...rawEvalRes, confidenceScore: smoothedConf };
+    } else if (rawEvalRes.direction !== prevLock.direction) {
+      // Only flip direction on sustained opposing institutional confluence, never on 1-tick noise
+      const isStrongOpposite =
+        rawEvalRes.isTradeable &&
+        rawEvalRes.confidenceScore >= 75 &&
+        Math.abs(rawEvalRes.compositeScore) >= 0.22;
+      const nextFlipStreak =
+        isStrongOpposite && prevLock.flipDirection === rawEvalRes.direction
+          ? prevLock.flipStreak + 1
+          : isStrongOpposite
+          ? 1
+          : 0;
+      const holdElapsed = nowMs - prevLock.lastConfirmedAt;
+      if (isStrongOpposite && nextFlipStreak >= 2 && holdElapsed >= Math.min(12_000, minHoldMs * 0.25)) {
+        const flipped: SignalStabilityRecord = {
+          direction: rawEvalRes.direction,
+          action: rawEvalRes.action,
+          signalGrade: rawEvalRes.signalGrade,
+          confidenceScore: rawEvalRes.confidenceScore,
+          setupLabel: rawEvalRes.setupLabel,
+          compositeScore: rawEvalRes.compositeScore,
+          lockedAt: nowMs,
+          lastConfirmedAt: nowMs,
+          weakStreak: 0,
+          flipStreak: 0,
+        };
+        signalStabilityStore.set(effectiveStabilityKey, flipped);
+        activeLockRecord = flipped;
+      } else {
+        const nextWeak = prevLock.weakStreak + (rawEvalRes.isTradeable ? 1 : 1);
+        const heldConf = Math.max(71, Math.min(prevLock.confidenceScore, prevLock.confidenceScore - 1));
+        const held: SignalStabilityRecord = {
+          ...prevLock,
+          confidenceScore: heldConf,
+          weakStreak: nextWeak,
+          flipStreak: nextFlipStreak,
+          flipDirection: isStrongOpposite ? rawEvalRes.direction : prevLock.flipDirection,
+        };
+        signalStabilityStore.set(effectiveStabilityKey, held);
+        activeLockRecord = held;
+        evalRes = {
+          ...rawEvalRes,
+          direction: prevLock.direction,
+          action: prevLock.action,
+          signalGrade: prevLock.signalGrade,
+          setupLabel: prevLock.setupLabel,
+          isTradeable: true,
+          waitReason: undefined,
+          confidenceScore: heldConf,
+        };
+      }
+    } else {
+      // Same direction but temporarily dipped below strict entry gate -> hold stably unless sustained breakdown
+      const nextWeak = prevLock.weakStreak + 1;
+      const holdElapsed = nowMs - prevLock.lastConfirmedAt;
+      const severeBreakdown =
+        (nextWeak >= 4 &&
+          holdElapsed >= minHoldMs &&
+          (rawEvalRes.confidenceScore < 62 ||
+            Math.abs(rawEvalRes.compositeScore) < 0.06 ||
+            (rawEvalRes.htfTimeframes.length > 0 && !rawEvalRes.htfAligned && rawEvalRes.confluenceCount <= 1))) ||
+        (nextWeak >= 8 && rawEvalRes.confidenceScore < 65);
+
+      if (severeBreakdown) {
+        signalStabilityStore.delete(effectiveStabilityKey);
+      } else {
+        const heldConf = Math.max(
+          71,
+          Math.min(prevLock.confidenceScore, Math.round(prevLock.confidenceScore * 0.72 + rawEvalRes.confidenceScore * 0.28))
+        );
+        const held: SignalStabilityRecord = {
+          ...prevLock,
+          confidenceScore: heldConf,
+          weakStreak: nextWeak,
+        };
+        signalStabilityStore.set(effectiveStabilityKey, held);
+        activeLockRecord = held;
+        evalRes = {
+          ...rawEvalRes,
+          direction: prevLock.direction,
+          action: prevLock.action,
+          signalGrade: prevLock.signalGrade,
+          setupLabel: prevLock.setupLabel,
+          isTradeable: true,
+          waitReason: undefined,
+          confidenceScore: heldConf,
+        };
+      }
+    }
+  }
   const baseEff = resolveQuoteForTimeframe(quote, timeframe);
   const candleStats = computeCandleTechnicalSummary(candles);
   const eff = candleStats
@@ -1622,9 +1840,12 @@ export function computeTimeframeSignalLevels(params: {
   let finalSetupLabel = evalRes.setupLabel;
   let spreadGuardNote: string | undefined;
 
+  const isAlreadyLocked = Boolean(activeLockRecord && activeLockRecord.entryPrice !== undefined);
+  const spreadBlockLimit = isAlreadyLocked ? maxAllowedSpreadPct + 10 : maxAllowedSpreadPct;
+
   if (effectiveSpread > 0) {
     const pctRounded = Math.round(spreadToTp1Pct);
-    if (!preferredDirection && finalIsTradeable && spreadToTp1Pct > maxAllowedSpreadPct) {
+    if (!preferredDirection && finalIsTradeable && spreadToTp1Pct > spreadBlockLimit) {
       finalIsTradeable = false;
       finalAction = 'NEUTRAL';
       finalGrade = 'WAIT';
@@ -1632,25 +1853,54 @@ export function computeTimeframeSignalLevels(params: {
       finalWaitReason = `Spread-to-Target Guard: spread (${effectiveSpread.toFixed(decimals)}) consumes ${pctRounded}% of ${tf.label} TP1 (> ${maxAllowedSpreadPct}% cap) — wait for tighter spread or switch to 1H+.`;
       finalSetupLabel = `${tf.label} No Signal (Wide Spread ${pctRounded}% of TP1)`;
       spreadGuardNote = `Spread Blocked (${pctRounded}% of TP1)`;
+      if (effectiveStabilityKey) {
+        signalStabilityStore.delete(effectiveStabilityKey);
+      }
     } else {
       spreadGuardNote = `Spread ${pctRounded}% of TP1 (OK)`;
     }
   }
 
-  const entryRounded = Number(effectiveEntry.toFixed(decimals));
-  const sl = Number((direction === 'BUY' ? entryRounded - slDistance : entryRounded + slDistance).toFixed(decimals));
-  const tp1 = Number((direction === 'BUY' ? entryRounded + tp1Distance : entryRounded - tp1Distance).toFixed(decimals));
-  const tp2 = Number((direction === 'BUY' ? entryRounded + tp2Distance : entryRounded - tp2Distance).toFixed(decimals));
+  // Anchor entry & SL/TP distances while signal remains locked and price stays within 0.45 SL of initial entry
+  let stabilizedSlDist = slDistance;
+  let stabilizedTp1Dist = tp1Distance;
+  let stabilizedTp2Dist = tp2Distance;
+  let entryRounded = Number(effectiveEntry.toFixed(decimals));
+
+  if (finalIsTradeable && activeLockRecord && effectiveStabilityKey) {
+    if (
+      typeof activeLockRecord.entryPrice === 'number' &&
+      typeof activeLockRecord.slDistance === 'number' &&
+      typeof activeLockRecord.tp1Distance === 'number' &&
+      typeof activeLockRecord.tp2Distance === 'number' &&
+      Math.abs(spotPrice - activeLockRecord.entryPrice) <= activeLockRecord.slDistance * 0.45
+    ) {
+      entryRounded = activeLockRecord.entryPrice;
+      stabilizedSlDist = activeLockRecord.slDistance;
+      stabilizedTp1Dist = activeLockRecord.tp1Distance;
+      stabilizedTp2Dist = activeLockRecord.tp2Distance;
+    } else {
+      activeLockRecord.entryPrice = entryRounded;
+      activeLockRecord.slDistance = stabilizedSlDist;
+      activeLockRecord.tp1Distance = stabilizedTp1Dist;
+      activeLockRecord.tp2Distance = stabilizedTp2Dist;
+      signalStabilityStore.set(effectiveStabilityKey, activeLockRecord);
+    }
+  }
+
+  const sl = Number((direction === 'BUY' ? entryRounded - stabilizedSlDist : entryRounded + stabilizedSlDist).toFixed(decimals));
+  const tp1 = Number((direction === 'BUY' ? entryRounded + stabilizedTp1Dist : entryRounded - stabilizedTp1Dist).toFixed(decimals));
+  const tp2 = Number((direction === 'BUY' ? entryRounded + stabilizedTp2Dist : entryRounded - stabilizedTp2Dist).toFixed(decimals));
 
   // Auto-Breakeven Trigger at +85% of SL distance (or TP1)
-  const beDistance = Number((slDistance * 0.9).toFixed(decimals));
+  const beDistance = Number((stabilizedSlDist * 0.9).toFixed(decimals));
   const breakEvenTrigger = Number((direction === 'BUY' ? entryRounded + beDistance : entryRounded - beDistance).toFixed(decimals));
   const breakEvenNote = `Shift SL to ${entryRounded.toFixed(decimals)} (Entry) once price hits ${breakEvenTrigger.toFixed(decimals)} / TP1`;
 
-  const actualRR = slDistance > 0 ? clampRiskRewardRatio(tp2Distance / slDistance, 1.1) : clampedTp2RR;
-  const actualTp1RR = slDistance > 0 ? clampRiskRewardRatio(tp1Distance / slDistance, 1.0) : clampedTp1RR;
+  const actualRR = stabilizedSlDist > 0 ? clampRiskRewardRatio(stabilizedTp2Dist / stabilizedSlDist, 1.1) : clampedTp2RR;
+  const actualTp1RR = stabilizedSlDist > 0 ? clampRiskRewardRatio(stabilizedTp1Dist / stabilizedSlDist, 1.0) : clampedTp1RR;
 
-  const entrySpan = Number((slDistance * 0.18).toFixed(decimals));
+  const entrySpan = Number((stabilizedSlDist * 0.18).toFixed(decimals));
   const entryLow = (entryRounded - entrySpan * 0.45).toFixed(decimals);
   const entryHigh = (entryRounded + entrySpan * 0.55).toFixed(decimals);
 
@@ -1682,17 +1932,17 @@ export function computeTimeframeSignalLevels(params: {
     tp1Note,
     tp2Note,
     slNote,
-    slDistance,
-    tp1Distance,
-    tp2Distance,
+    slDistance: stabilizedSlDist,
+    tp1Distance: stabilizedTp1Dist,
+    tp2Distance: stabilizedTp2Dist,
     tp1RiskReward: actualTp1RR,
     riskRewardRatio: actualRR,
     riskReward: formatRiskReward(actualRR),
     decimals,
     unitLabel,
-    slUnitValue: unitLabel === 'pips' ? Math.round(slDistance * pipFactor) : Number((slDistance * pipFactor).toFixed(decimals === 5 ? 4 : 2)),
-    tp1UnitValue: unitLabel === 'pips' ? Math.round(tp1Distance * pipFactor) : Number((tp1Distance * pipFactor).toFixed(decimals === 5 ? 4 : 2)),
-    tp2UnitValue: unitLabel === 'pips' ? Math.round(tp2Distance * pipFactor) : Number((tp2Distance * pipFactor).toFixed(decimals === 5 ? 4 : 2)),
+    slUnitValue: unitLabel === 'pips' ? Math.round(stabilizedSlDist * pipFactor) : Number((stabilizedSlDist * pipFactor).toFixed(decimals === 5 ? 4 : 2)),
+    tp1UnitValue: unitLabel === 'pips' ? Math.round(stabilizedTp1Dist * pipFactor) : Number((stabilizedTp1Dist * pipFactor).toFixed(decimals === 5 ? 4 : 2)),
+    tp2UnitValue: unitLabel === 'pips' ? Math.round(stabilizedTp2Dist * pipFactor) : Number((stabilizedTp2Dist * pipFactor).toFixed(decimals === 5 ? 4 : 2)),
     sessionName: evalRes.session.sessionName,
     sessionQuality: evalRes.session.quality,
     sessionNote: evalRes.session.note,

@@ -1978,6 +1978,7 @@ export const StockRadarView: React.FC = () => {
         macroContext,
         scorecardEdge: edge || undefined,
         pipSpreadStr: asset.pipSpread,
+        stabilityKey: `${asset.ticker.replace('/', '')}:${timeframe || '15m'}:strip`,
       });
       return {
         action: computed.action,
@@ -2950,6 +2951,7 @@ Summary: ${sig.summary}`;
       liquidityPools: orderFlowZones?.liquidityPools,
       scorecardEdge: scorecardEdge || undefined,
       pipSpreadStr: selectedStock.pipSpread,
+      stabilityKey: `${selectedStock.ticker.replace('/', '')}:${tfProfile.label}:active`,
     });
 
     const effRsi = typeof rsiVal === 'number' ? rsiVal : computed.computedIndicators?.rsi;

@@ -880,11 +880,16 @@ export async function fetchLiveTradingViewQuotes(forceRefresh = false): Promise<
   startTradingViewWebSocketStream();
   const now = Date.now();
   const hasCachedLiveGold = Boolean(tvQuotesCache['OANDA:XAUUSD'] && !tvQuotesCache['OANDA:XAUUSD'].isFallback);
-  const wsFresh = tvWsConnected && now - tvWsLastTickAt < 15000 && hasCachedLiveGold;
+  const hasScannerTechnicals = Boolean(
+    tvQuotesCache['OANDA:XAUUSD']?.timeframeSignals &&
+      tvQuotesCache['FX:EURUSD']?.timeframeSignals &&
+      typeof tvQuotesCache['FX:EURUSD']?.recommendAll === 'number'
+  );
+  const wsFresh = tvWsConnected && now - tvWsLastTickAt < 15000 && hasCachedLiveGold && hasScannerTechnicals;
 
-  // When TradingView WebSocket is actively streaming into tvQuotesCache, return cache immediately (0ms delay!)
+  // When TradingView WebSocket + Scanner indicators are both hydrated, return cache immediately (0ms delay!)
   // and refresh REST technical indicator columns non-blockingly in background every 5s.
-  if (!forceRefresh && hasCachedLiveGold) {
+  if (!forceRefresh && hasCachedLiveGold && hasScannerTechnicals) {
     if (wsFresh) {
       if (now - lastTvQuotesFetch >= 5000 && !tvScannerBgPromise) {
         tvScannerBgPromise = fetchLiveTradingViewQuotes(true)
@@ -897,6 +902,12 @@ export async function fetchLiveTradingViewQuotes(forceRefresh = false): Promise<
       return tvQuotesCache;
     }
     if (now - lastTvQuotesFetch < 800) {
+      return tvQuotesCache;
+    }
+  }
+  if (!forceRefresh && tvScannerBgPromise) {
+    await tvScannerBgPromise;
+    if (tvQuotesCache['OANDA:XAUUSD']?.timeframeSignals) {
       return tvQuotesCache;
     }
   }
@@ -1382,14 +1393,25 @@ export async function fetchLiveTradingViewQuotes(forceRefresh = false): Promise<
     injectDerivQuotes(updated, timeIso);
 
     if (Object.keys(updated).length > 0) {
-      // Preserve any real-time WS ticks that arrived while async scanner HTTP calls were in flight
+      // Preserve real-time WS price/bid/ask ticks while retaining fresh Scanner technical indicators
       for (const [symKey, tickAt] of Object.entries(tvWsLastTickBySymbol)) {
         const latestWs = tvQuotesCache[symKey];
         if (latestWs && !latestWs.isFallback && tickAt > now) {
           const prevUpdated = updated[symKey];
           const mergedLatest: TradingViewQuote = {
-            ...(prevUpdated || {}),
             ...latestWs,
+            ...(prevUpdated || {}),
+            symbol: prevUpdated?.symbol || latestWs.symbol,
+            price: latestWs.price > 0 ? latestWs.price : (prevUpdated?.price || 0),
+            bid: latestWs.bid ?? prevUpdated?.bid,
+            ask: latestWs.ask ?? prevUpdated?.ask,
+            changePercent: latestWs.changePercent !== 0 ? latestWs.changePercent : (prevUpdated?.changePercent ?? 0),
+            changeValue: latestWs.changeValue !== 0 ? latestWs.changeValue : (prevUpdated?.changeValue ?? 0),
+            high: Math.max(latestWs.high || 0, prevUpdated?.high || 0) || latestWs.price,
+            low: (latestWs.low && prevUpdated?.low ? Math.min(latestWs.low, prevUpdated.low) : latestWs.low || prevUpdated?.low) || latestWs.price,
+            open: latestWs.open || prevUpdated?.open || latestWs.price,
+            time: latestWs.time || prevUpdated?.time || timeIso,
+            isFallback: false,
             timeframeSignals: prevUpdated?.timeframeSignals || latestWs.timeframeSignals,
           };
           applyTvQuoteAliases(updated, symKey, mergedLatest);

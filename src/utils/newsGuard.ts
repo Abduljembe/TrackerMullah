@@ -59,17 +59,18 @@ export async function fetchSharedCalendarEvents(force = false): Promise<Calendar
 
 export function getRelevantCurrenciesForSymbol(symbol: string): string[] {
   const clean = symbol.replace('/', '').toUpperCase();
-  if (clean.includes('XAU') || clean.includes('XAG') || clean.includes('WTI') || clean.includes('US500') || clean.includes('NAS100') || clean.includes('US30') || clean.includes('BTC') || clean.includes('ETH') || clean.includes('SOL')) {
+  if (clean.includes('XAU') || clean.includes('XAG') || clean.includes('XPT') || clean.includes('XPD') || clean.includes('WTI') || clean.includes('BRENT') || clean.includes('COPPER') || clean.includes('US500') || clean.includes('NAS100') || clean.includes('US30') || clean.includes('BTC') || clean.includes('ETH') || clean.includes('SOL') || clean.includes('XRP') || clean.includes('LTC') || clean.includes('BNB')) {
     return ['USD'];
   }
-  if (clean.includes('GER40') || clean.includes('DAX')) return ['EUR', 'USD'];
-  if (clean.includes('UK100')) return ['GBP', 'USD'];
-  if (clean.includes('JPN225')) return ['JPY', 'USD'];
-  if (clean.includes('KES')) return ['KES', 'USD'];
-  if (clean.length >= 6 && !clean.startsWith('R_') && !clean.startsWith('1HZ') && !clean.startsWith('BOOM') && !clean.startsWith('CRASH')) {
-    return Array.from(new Set([clean.slice(0, 3), clean.slice(3, 6), 'USD']));
+  if (clean.includes('GER40') || clean.includes('DAX') || clean.includes('FRA40') || clean.includes('EUSTX')) return ['EUR'];
+  if (clean.includes('UK100')) return ['GBP'];
+  if (clean.includes('JPN225')) return ['JPY'];
+  if (clean.includes('HK50') || clean.includes('AUS200')) return ['AUD', 'USD'];
+  if (clean.includes('KES')) return ['KES'];
+  if (clean.length >= 6 && !clean.startsWith('R_') && !clean.startsWith('1HZ') && !clean.startsWith('BOOM') && !clean.startsWith('CRASH') && !clean.startsWith('JD') && !clean.startsWith('RB')) {
+    return Array.from(new Set([clean.slice(0, 3), clean.slice(3, 6)]));
   }
-  // Equities & Synthetics watch USD liquidity conditions
+  // US Equities & Synthetics watch USD liquidity conditions
   return ['USD'];
 }
 
