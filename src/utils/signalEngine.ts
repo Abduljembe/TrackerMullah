@@ -45,6 +45,227 @@ export interface MacroCorrelationContext {
   dxyRecAll?: number;
   us10yChangePercent?: number;
   us10yRecAll?: number;
+  currencyStrengths?: Record<string, number>;
+}
+
+export interface PairStrategyProfile {
+  archetype:
+    | 'GOLD_MACRO'
+    | 'PRECIOUS_METAL'
+    | 'JPY_CARRY_CROSS'
+    | 'MAJOR_USD_SESSION'
+    | 'COMMODITY_FX'
+    | 'CROSS_EXOTIC_SWING'
+    | 'US_INDEX_MOMENTUM'
+    | 'CRYPTO_BETA'
+    | 'SYNTHETIC_SPIKE'
+    | 'EQUITY_SWING';
+  preferredTimeframes: string[];
+  minTrendAdx: number;
+  oscillatorBiasAdj: number;
+  strategyLabel: string;
+}
+
+export function getPairStrategyProfile(symbol: string, market?: string): PairStrategyProfile {
+  const s = symbol.toUpperCase().replace(/[^A-Z0-9_]/g, '');
+
+  if (s.includes('XAU') || s.includes('GOLD')) {
+    return {
+      archetype: 'GOLD_MACRO',
+      preferredTimeframes: ['15m', '1H', '5m', '4H'],
+      minTrendAdx: 19,
+      oscillatorBiasAdj: 0.05,
+      strategyLabel: 'Gold Macro Liquidity & DXY/Yield Inverse',
+    };
+  }
+  if (s.includes('XAG') || s.includes('XPT') || s.includes('XPD') || market === 'METALS') {
+    return {
+      archetype: 'PRECIOUS_METAL',
+      preferredTimeframes: ['1H', '4H', '15m', '1D'],
+      minTrendAdx: 19,
+      oscillatorBiasAdj: 0,
+      strategyLabel: 'Metals Structural Swing & Commodity Flow',
+    };
+  }
+  if (s.includes('BOOM') || s.includes('CRASH') || s.includes('R_') || s.includes('1HZ') || s === 'STP' || market === 'SYNTHETICS') {
+    return {
+      archetype: 'SYNTHETIC_SPIKE',
+      preferredTimeframes: s.includes('BOOM') || s.includes('CRASH') ? ['1m', '5m', '15m'] : ['5m', '15m', '1H'],
+      minTrendAdx: 18,
+      oscillatorBiasAdj: 0.12,
+      strategyLabel: s.includes('BOOM') || s.includes('CRASH') ? 'Synthetic Spike Order-Block Timing' : '24/7 Volatility Mean-Trend Engine',
+    };
+  }
+  if (s.includes('BTC') || s.includes('ETH') || s.includes('SOL') || s.includes('XRP') || s.includes('BNB') || market === 'CRYPTO') {
+    return {
+      archetype: 'CRYPTO_BETA',
+      preferredTimeframes: ['15m', '1H', '4H', '1D'],
+      minTrendAdx: 20,
+      oscillatorBiasAdj: 0.04,
+      strategyLabel: '24/7 Spot Volume & Momentum Expansion',
+    };
+  }
+  if (s.includes('NAS') || s.includes('US30') || s.includes('US500') || s.includes('GER') || s.includes('UK100') || s.includes('JPN') || market === 'INDICES') {
+    return {
+      archetype: 'US_INDEX_MOMENTUM',
+      preferredTimeframes: ['15m', '5m', '1H', '4H'],
+      minTrendAdx: 19,
+      oscillatorBiasAdj: -0.05,
+      strategyLabel: 'Index Cash-Open VWAP & Momentum Drive',
+    };
+  }
+  if (market === 'NSE' || market === 'US') {
+    return {
+      archetype: 'EQUITY_SWING',
+      preferredTimeframes: ['1D', '4H', '1H', '1W'],
+      minTrendAdx: 18,
+      oscillatorBiasAdj: -0.1,
+      strategyLabel: market === 'NSE' ? 'NSE Institutional Accumulation' : 'US Equity Institutional Trend',
+    };
+  }
+  if (s.includes('KES') || s.includes('ZAR') || s.includes('MXN') || s.includes('TRY') || s.includes('UGX') || s.includes('TZS')) {
+    return {
+      archetype: 'CROSS_EXOTIC_SWING',
+      preferredTimeframes: ['4H', '1D', '1H'],
+      minTrendAdx: 20,
+      oscillatorBiasAdj: -0.1,
+      strategyLabel: 'Carry Differential & Swing Trend Follow',
+    };
+  }
+  if (s.includes('JPY')) {
+    return {
+      archetype: 'JPY_CARRY_CROSS',
+      preferredTimeframes: ['1H', '15m', '4H', '5m'],
+      minTrendAdx: 20,
+      oscillatorBiasAdj: 0,
+      strategyLabel: 'JPY Carry & Yield-Spread Impulse',
+    };
+  }
+  if (s.includes('AUD') || s.includes('NZD') || s.includes('CAD')) {
+    return {
+      archetype: 'COMMODITY_FX',
+      preferredTimeframes: ['1H', '4H', '15m'],
+      minTrendAdx: 18.5,
+      oscillatorBiasAdj: -0.04,
+      strategyLabel: 'Commodity-Beta & Risk-Appetite Divergence',
+    };
+  }
+  return {
+    archetype: 'MAJOR_USD_SESSION',
+    preferredTimeframes: ['15m', '1H', '4H', '5m'],
+    minTrendAdx: 18,
+    oscillatorBiasAdj: 0,
+    strategyLabel: 'London/NY Killzone Structure & Liquidity',
+  };
+}
+
+const STRENGTH_BENCHMARK_FX_PAIRS = [
+  'EURUSD',
+  'GBPUSD',
+  'USDJPY',
+  'AUDUSD',
+  'USDCAD',
+  'USDCHF',
+  'NZDUSD',
+  'EURGBP',
+  'EURJPY',
+  'GBPJPY',
+  'AUDJPY',
+  'CADJPY',
+  'USDKES',
+  'EURKES',
+  'GBPKES',
+] as const;
+
+/**
+ * Computes live relative currency strength (-3.0 to +3.0) across major & regional currencies
+ * directly from live TradingView cross-pair performance & technical ratings.
+ */
+export function computeCurrencyStrengthFromQuotes(
+  quotes: Record<string, Partial<LiveTvQuote>>,
+  timeframe?: string
+): Record<string, number> {
+  const accum: Record<string, number> = {};
+  const counts: Record<string, number> = {};
+  if (!quotes || typeof quotes !== 'object') return {};
+
+  for (const pair of STRENGTH_BENCHMARK_FX_PAIRS) {
+    const q =
+      quotes[pair] ||
+      quotes[`FX:${pair}`] ||
+      quotes[`OANDA:${pair}`] ||
+      quotes[`FX_IDC:${pair}`] ||
+      quotes[`${pair.slice(0, 3)}/${pair.slice(3)}`];
+    if (!q || typeof q.price !== 'number' || q.price <= 0) continue;
+
+    const tfSlice = timeframe ? resolveQuoteForTimeframe(q, timeframe) : q;
+    const chp = typeof tfSlice.changePercent === 'number' ? tfSlice.changePercent : (q.changePercent ?? 0);
+    const rec = typeof tfSlice.recommendAll === 'number' ? tfSlice.recommendAll : (q.recommendAll ?? 0);
+    const rsi = typeof tfSlice.rsi === 'number' ? tfSlice.rsi : q.rsi;
+    const rsiBias = typeof rsi === 'number' ? (rsi - 50) / 25 : 0;
+
+    // Combined directional impulse of BASE vs QUOTE on this pair
+    const pairImpulse = Math.max(-2.5, Math.min(2.5, chp * 1.35 + rec * 1.15 + rsiBias * 0.5));
+    const base = pair.slice(0, 3);
+    const quoteCcy = pair.slice(3, 6);
+
+    accum[base] = (accum[base] || 0) + pairImpulse;
+    counts[base] = (counts[base] || 0) + 1;
+    accum[quoteCcy] = (accum[quoteCcy] || 0) - pairImpulse;
+    counts[quoteCcy] = (counts[quoteCcy] || 0) + 1;
+  }
+
+  const normalized: Record<string, number> = {};
+  for (const [ccy, total] of Object.entries(accum)) {
+    const cnt = counts[ccy] || 1;
+    normalized[ccy] = Number(Math.max(-3.0, Math.min(3.0, total / cnt)).toFixed(2));
+  }
+  return normalized;
+}
+
+function evaluateCurrencyPairStrength(
+  symbol: string,
+  direction: SignalDirection,
+  strengths?: Record<string, number>
+): { spread: number; aligned: boolean; scoreDelta: number; note?: string } {
+  const clean = symbol.toUpperCase().replace(/[^A-Z]/g, '');
+  if (!strengths || clean.length !== 6 || clean.startsWith('XAU') || clean.startsWith('XAG') || clean.startsWith('XPT') || clean.startsWith('XPD')) {
+    return { spread: 0, aligned: true, scoreDelta: 0 };
+  }
+  const base = clean.slice(0, 3);
+  const quote = clean.slice(3, 6);
+  const baseStr = strengths[base];
+  const quoteStr = strengths[quote];
+  if (typeof baseStr !== 'number' || typeof quoteStr !== 'number') {
+    return { spread: 0, aligned: true, scoreDelta: 0 };
+  }
+
+  const diff = Number((baseStr - quoteStr).toFixed(2)); // >0 favors BUY, <0 favors SELL
+  const absDiff = Math.abs(diff);
+  const fmt = (v: number) => `${v >= 0 ? '+' : ''}${v.toFixed(1)}`;
+  if (absDiff < 0.22) {
+    return {
+      spread: diff,
+      aligned: true,
+      scoreDelta: -2,
+      note: `Balanced FX Strength: ${base}(${fmt(baseStr)}) vs ${quote}(${fmt(quoteStr)})`,
+    };
+  }
+  const matchesDirection = (direction === 'BUY' && diff > 0) || (direction === 'SELL' && diff < 0);
+  if (matchesDirection) {
+    return {
+      spread: diff,
+      aligned: true,
+      scoreDelta: absDiff >= 0.85 ? 5 : 3,
+      note: `${base}(${fmt(baseStr)}) vs ${quote}(${fmt(quoteStr)}) Strength Edge`,
+    };
+  }
+  return {
+    spread: diff,
+    aligned: false,
+    scoreDelta: absDiff >= 0.85 ? -6 : -3,
+    note: `Strength Conflict: ${base}(${fmt(baseStr)}) vs ${quote}(${fmt(quoteStr)})`,
+  };
 }
 
 export interface NewsHazardInput {
@@ -667,7 +888,8 @@ function evaluateSingleTimeframeScore(
   quote: Partial<LiveTvQuote> | undefined,
   spotPrice: number,
   timeframe: string,
-  candles?: SignalCandleInput[]
+  candles?: SignalCandleInput[],
+  pairProfile?: PairStrategyProfile
 ): {
   direction: SignalDirection;
   composite: number;
@@ -871,8 +1093,10 @@ function evaluateSingleTimeframeScore(
 
   let composite = 0;
   if (hasAnySignal) {
+    const oscW = Math.max(0.15, Math.min(0.8, tf.oscillatorWeight + (pairProfile?.oscillatorBiasAdj || 0)));
+    const trendW = 1 - oscW;
     const tvComponent = typeof recAll === 'number' ? recAll : 0;
-    const weightedIndicators = avgOsc * tf.oscillatorWeight + avgTrend * tf.trendWeight;
+    const weightedIndicators = avgOsc * oscW + avgTrend * trendW;
     if (priceActionCount > 0 && (trendCount > 0 || oscCount > 0 || typeof recAll === 'number')) {
       composite = weightedIndicators * 0.48 + tvComponent * 0.27 + avgPriceAction * 0.25;
     } else if (priceActionCount > 0) {
@@ -997,13 +1221,17 @@ export function evaluateDirectionalConfluence(
   session: SessionTimingInfo;
   macroAligned: boolean;
   macroNote: string;
+  currencyEdgeNote?: string;
+  pairProfileLabel: string;
   newsBlocked: boolean;
   candleTrigger?: string;
   scorecardNote?: string;
   computedIndicators?: ComputedSignalLevels['computedIndicators'];
 } {
   const tf = getTimeframeProfile(timeframe);
-  const single = evaluateSingleTimeframeScore(quote, spotPrice, timeframe, candles);
+  const resolvedSym = symbolHint || quote?.symbol || '';
+  const pairProfile = getPairStrategyProfile(resolvedSym, marketHint);
+  const single = evaluateSingleTimeframeScore(quote, spotPrice, timeframe, candles, pairProfile);
   const eff = single.eff;
 
   const tieBreakerBias: SignalDirection =
@@ -1037,7 +1265,7 @@ export function evaluateDirectionalConfluence(
       const htfBars = lookupHtfCandles(htfCandles, htf);
       if (htfBars || hasMtfData) {
         if (htfBars) htfRealOhlcvCount++;
-        const hRes = evaluateSingleTimeframeScore(quote, spotPrice, htf, htfBars);
+        const hRes = evaluateSingleTimeframeScore(quote, spotPrice, htf, htfBars, pairProfile);
         htfTimeframes.push({
           tf: htf,
           direction: hRes.direction,
@@ -1064,22 +1292,23 @@ export function evaluateDirectionalConfluence(
       ? `${htfAgreeing.map((h) => h.tf).join('+')}${htfVerifiedTag} Aligned (${direction})`
       : `Conflict vs ${htfOpposing.map((h) => `${h.tf} ${h.direction}`).join(', ')}`;
 
-  // ADX Anti-Chop Filter (prefers timeframe/candle ADX over daily ADX)
+  // ADX Anti-Chop Filter (pair-profile tuned threshold)
   const adxValue =
     typeof eff.adx === 'number' && eff.adx > 0
       ? Number(eff.adx.toFixed(1))
       : typeof quote?.adx === 'number' && quote.adx > 0
       ? Number(quote.adx.toFixed(1))
       : undefined;
+  const minAdx = pairProfile.minTrendAdx;
   const isChoppy =
     typeof adxValue === 'number' &&
-    ((adxValue < 16.5 && Math.abs(composite) < 0.28) ||
-      (adxValue < 18.5 && single.confluenceCount <= 2 && Math.abs(composite) < 0.24));
+    ((adxValue < minAdx - 2 && Math.abs(composite) < 0.28) ||
+      (adxValue < minAdx && single.confluenceCount <= 2 && Math.abs(composite) < 0.24));
 
-  // Session Quality + DXY/US10Y Macro Correlation + Candle Trigger
-  const resolvedSym = symbolHint || quote?.symbol || '';
+  // Session Quality + DXY/US10Y Macro Correlation + Currency Strength Divergence + Candle Trigger
   const session = evaluateTradingSession(resolvedSym, marketHint);
   const macroEval = evaluateMacroCorrelation(resolvedSym, direction, macroContext);
+  const strengthEval = evaluateCurrencyPairStrength(resolvedSym, direction, macroContext?.currencyStrengths);
   const candleAligned = Boolean(
     single.candleTrigger &&
       ((direction === 'BUY' && (single.candleTrigger.includes('Bullish') || single.candleTrigger.includes('Buy'))) ||
@@ -1088,8 +1317,8 @@ export function evaluateDirectionalConfluence(
 
   // Compute Confluence Count (max 5 independent institutional pillars)
   let confluenceCount = single.confluenceCount;
-  if (htfAligned && (!adxValue || adxValue >= 17)) confluenceCount++;
-  if (macroEval.scoreDelta > 0 || candleAligned) confluenceCount++;
+  if (htfAligned && (!adxValue || adxValue >= minAdx - 1)) confluenceCount++;
+  if (macroEval.scoreDelta > 0 || strengthEval.scoreDelta >= 3 || candleAligned) confluenceCount++;
   confluenceCount = Math.min(5, Math.max(0, confluenceCount));
 
   // Confidence Scoring (calibrated so clean aligned trends reach 74-96% and truly flat/conflicted setups fall <70%)
@@ -1100,9 +1329,9 @@ export function evaluateDirectionalConfluence(
         ? 7
         : adxValue >= 21
         ? 4
-        : adxValue < 16.5
+        : adxValue < minAdx - 2
         ? -8
-        : adxValue < 19
+        : adxValue < minAdx
         ? -3
         : 0
       : 0;
@@ -1119,6 +1348,7 @@ export function evaluateDirectionalConfluence(
     htfBoost +
     session.scoreDelta +
     macroEval.scoreDelta +
+    strengthEval.scoreDelta +
     newsPenalty +
     candleBoost +
     confluenceBonus +
@@ -1144,10 +1374,13 @@ export function evaluateDirectionalConfluence(
       waitReason = `Counter-HTF Pullback: ${tf.label} ${direction} opposes ${htfOpposing.map((h) => `${h.tf} ${h.direction}`).join(' & ')} — treat as scalp or wait for HTF flip.`;
     } else if (isChoppy) {
       isTradeable = false;
-      waitReason = `Low-ADX Range (${adxValue} < 18.5) on ${tf.label} — early ${direction} bias; reduce lot size or confirm on 1H.`;
-    } else if (!htfAligned && typeof adxValue === 'number' && adxValue < 18.5 && absStrength < 0.24) {
+      waitReason = `Low-ADX Range (${adxValue} < ${minAdx}) on ${tf.label} — early ${direction} bias; check Best-TF or confirm on 1H.`;
+    } else if (!htfAligned && typeof adxValue === 'number' && adxValue < minAdx && absStrength < 0.24) {
       isTradeable = false;
       waitReason = `Mixed HTF + Soft Trend (ADX ${adxValue}) on ${tf.label} — Grade C early ${direction} bias.`;
+    } else if (!strengthEval.aligned && Math.abs(strengthEval.spread) >= 0.9 && absStrength < 0.30) {
+      isTradeable = false;
+      waitReason = `${strengthEval.note} on ${tf.label} — Grade C early ${direction} bias; wait for currency flow alignment.`;
     } else if (session.quality === 'OFF_PEAK' && confidenceScore < 72) {
       isTradeable = false;
       waitReason = `${session.sessionName} (${confidenceScore}%): thinner off-peak liquidity — use conservative size until London/NY.`;
@@ -1156,7 +1389,7 @@ export function evaluateDirectionalConfluence(
       waitReason = `Building Confluence (${confluenceCount}/5 pillars aligned on ${tf.label}) — early ${direction} bias, wait pullback for stronger fill.`;
     } else if (absStrength < 0.11 || (absStrength < 0.15 && confluenceCount < 3 && typeof activeRecAll === 'number' && Math.abs(activeRecAll) < 0.08 && !single.candleStats)) {
       isTradeable = false;
-      waitReason = `Mild Momentum (${tf.label}) — early ${direction} lean; tighten TP expectations or switch to 1H+.`;
+      waitReason = `Mild Momentum (${tf.label}) — early ${direction} lean; tighten TP expectations or switch to Best-TF.`;
     } else if (confidenceScore < 71) {
       isTradeable = false;
       waitReason = `Moderate Conviction (${confidenceScore}%) on ${tf.label} — Grade C early ${direction} bias.`;
@@ -1177,31 +1410,58 @@ export function evaluateDirectionalConfluence(
     : 'B';
   const signalTier: SignalTier = isTradeable ? 'CONFIRMED' : 'EARLY_BIAS';
 
+  // Pair-Specific Dynamic Setup Label based on the actual drivers firing on THIS instrument
+  const rsiNum = typeof eff.rsi === 'number' ? eff.rsi : undefined;
+  const rsiDriver =
+    typeof rsiNum === 'number'
+      ? rsiNum >= 68
+        ? `Overbought RSI ${rsiNum.toFixed(0)} Momentum`
+        : rsiNum <= 32
+        ? `Oversold RSI ${rsiNum.toFixed(0)} Reversal`
+        : `RSI ${rsiNum.toFixed(0)}`
+      : undefined;
+  const adxDriver =
+    typeof adxValue === 'number' && adxValue >= 24 ? `ADX ${adxValue.toFixed(0)} Trend` : undefined;
+  const emaDriver =
+    typeof eff.ema20 === 'number' && typeof eff.ema50 === 'number'
+      ? eff.ema20 >= eff.ema50
+        ? 'EMA20>50 Stack'
+        : 'EMA20<50 Cross'
+      : undefined;
+
   let setupLabel = '';
   if (!isTradeable) {
     setupLabel = newsBlocked
       ? `${tf.label} ${direction} Bias · News Caution (${newsHazard?.currency || 'Macro'})`
-      : `${tf.label} Early ${direction} Bias (${primaryHtfConflict ? 'Counter-HTF' : isChoppy ? 'Range / Low ADX' : confluenceCount < 3 ? 'Developing' : 'Consolidation'})`;
-  } else if (tf.category === 'Ultra-Scalp' || tf.category === 'Scalp') {
-    setupLabel =
-      direction === 'BUY'
-        ? `${tf.label} HTF-Aligned Liquidity Sweep & Bullish FVG`
-        : `${tf.label} HTF-Aligned BSL Sweep & Bearish Displacement`;
-  } else if (tf.category === 'Intraday') {
-    setupLabel =
-      direction === 'BUY'
-        ? `${tf.label} Session Order Block & 20 EMA Continuation`
-        : `${tf.label} Supply Rejection & Intraday Breakdown`;
-  } else if (tf.category === 'Swing') {
-    setupLabel =
-      direction === 'BUY'
-        ? `${tf.label} Structural Bullish BOS & Demand Continuation`
-        : `${tf.label} Swing High CHoCH & Supply Distribution`;
+      : `${tf.label} Early ${direction} Bias (${primaryHtfConflict ? 'Counter-HTF' : isChoppy ? `Range ADX ${adxValue ?? ''}`.trim() : strengthEval.note ? 'Split Currency Flow' : 'Developing'})`;
   } else {
-    setupLabel =
-      direction === 'BUY'
-        ? `${tf.label} Macro Accumulation & Primary Trend Expansion`
-        : `${tf.label} Macro Distribution & Primary Downtrend`;
+    const keyDrivers = [
+      single.candleTrigger,
+      strengthEval.scoreDelta >= 3 ? strengthEval.note?.replace(' Strength Edge', '') : undefined,
+      macroEval.scoreDelta > 0 && pairProfile.archetype === 'GOLD_MACRO' ? 'DXY/US10Y Tailwind' : undefined,
+      adxDriver,
+      emaDriver,
+      rsiDriver,
+    ].filter((v): v is string => Boolean(v));
+    const driverSuffix = keyDrivers.slice(0, 2).join(' + ');
+
+    if (pairProfile.archetype === 'GOLD_MACRO') {
+      setupLabel = `${tf.label} Gold ${direction === 'BUY' ? 'Demand Sweep' : 'Supply Rejection'}${driverSuffix ? ` · ${driverSuffix}` : ''}`;
+    } else if (pairProfile.archetype === 'JPY_CARRY_CROSS') {
+      setupLabel = `${tf.label} JPY Carry ${direction === 'BUY' ? 'Expansion' : 'Unwind'}${driverSuffix ? ` · ${driverSuffix}` : ''}`;
+    } else if (pairProfile.archetype === 'COMMODITY_FX') {
+      setupLabel = `${tf.label} Commodity FX ${direction === 'BUY' ? 'Breakout' : 'Breakdown'}${driverSuffix ? ` · ${driverSuffix}` : ''}`;
+    } else if (pairProfile.archetype === 'US_INDEX_MOMENTUM') {
+      setupLabel = `${tf.label} Index ${direction === 'BUY' ? 'Opening Drive' : 'Distribution Drop'}${driverSuffix ? ` · ${driverSuffix}` : ''}`;
+    } else if (pairProfile.archetype === 'CROSS_EXOTIC_SWING') {
+      setupLabel = `${tf.label} Carry Swing ${direction === 'BUY' ? 'Accumulation' : 'Reversal'}${driverSuffix ? ` · ${driverSuffix}` : ''}`;
+    } else if (pairProfile.archetype === 'CRYPTO_BETA') {
+      setupLabel = `${tf.label} Spot Crypto ${direction === 'BUY' ? 'Surge' : 'Liquidation'}${driverSuffix ? ` · ${driverSuffix}` : ''}`;
+    } else if (pairProfile.archetype === 'SYNTHETIC_SPIKE') {
+      setupLabel = `${tf.label} Synthetic ${direction === 'BUY' ? 'Spike Demand' : 'Drop Supply'}${driverSuffix ? ` · ${driverSuffix}` : ''}`;
+    } else {
+      setupLabel = `${tf.label} ${direction === 'BUY' ? 'Bullish Structure' : 'Bearish Structure'}${driverSuffix ? ` · ${driverSuffix}` : ''}`;
+    }
   }
 
   return {
@@ -1222,7 +1482,9 @@ export function evaluateDirectionalConfluence(
     signalTier,
     session,
     macroAligned: macroEval.aligned,
-    macroNote: macroEval.note,
+    macroNote: strengthEval.note ? `${macroEval.note} · ${strengthEval.note}` : macroEval.note,
+    currencyEdgeNote: strengthEval.note,
+    pairProfileLabel: pairProfile.strategyLabel,
     newsBlocked,
     candleTrigger: single.candleTrigger,
     scorecardNote: scorecardEdge?.note,
@@ -1284,6 +1546,8 @@ export interface ComputedSignalLevels {
   sessionNote: string;
   macroAligned: boolean;
   macroNote: string;
+  currencyEdgeNote?: string;
+  pairProfileLabel: string;
   newsBlocked: boolean;
   candleTrigger?: string;
   scorecardNote?: string;
@@ -1989,11 +2253,114 @@ export function computeTimeframeSignalLevels(params: {
     sessionNote: evalRes.session.note,
     macroAligned: evalRes.macroAligned,
     macroNote: evalRes.macroNote,
+    currencyEdgeNote: evalRes.currencyEdgeNote,
+    pairProfileLabel: evalRes.pairProfileLabel,
     newsBlocked: evalRes.newsBlocked,
     candleTrigger: evalRes.candleTrigger,
     scorecardNote: evalRes.scorecardNote,
     spreadGuardNote,
     computedIndicators: evalRes.computedIndicators,
+  };
+}
+
+export interface BestPairSignalResult {
+  bestTimeframe: string;
+  bestSignal: ComputedSignalLevels;
+  pairProfile: PairStrategyProfile;
+  rankScore: number;
+  summaryReason: string;
+  timeframeComparison: Array<{
+    timeframe: string;
+    action: SignalAction;
+    grade: SignalGrade;
+    confidenceScore: number;
+    isTradeable: boolean;
+    rankScore: number;
+  }>;
+}
+
+/**
+ * Scans across candidate timeframes for a single instrument and selects the timeframe
+ * where ADX trend quality, HTF alignment, currency strength divergence, and spread efficiency
+ * produce the highest-probability signal tailored specifically to THAT pair.
+ */
+export function findBestPairSignal(params: {
+  symbol: string;
+  spotPrice: number;
+  quote?: Partial<LiveTvQuote>;
+  market?: 'FOREX' | 'METALS' | 'INDICES' | 'NSE' | 'US' | 'CRYPTO' | 'SYNTHETICS';
+  macroContext?: MacroCorrelationContext;
+  newsHazard?: NewsHazardInput;
+  htfCandles?: Record<string, SignalCandleInput[]>;
+  pipSpreadStr?: string;
+  candidateTimeframes?: string[];
+  nowMs?: number;
+}): BestPairSignalResult {
+  const {
+    symbol,
+    spotPrice,
+    quote,
+    market,
+    macroContext,
+    newsHazard,
+    htfCandles,
+    pipSpreadStr,
+    candidateTimeframes,
+    nowMs,
+  } = params;
+
+  const pairProfile = getPairStrategyProfile(symbol, market);
+  const framesToTest = candidateTimeframes && candidateTimeframes.length > 0
+    ? candidateTimeframes
+    : pairProfile.preferredTimeframes;
+
+  const evaluations = framesToTest.map((tf, idx) => {
+    const tfCandles = lookupHtfCandles(htfCandles, tf);
+    const sig = computeTimeframeSignalLevels({
+      symbol,
+      spotPrice,
+      timeframe: tf,
+      quote,
+      candles: tfCandles,
+      market,
+      macroContext,
+      newsHazard,
+      htfCandles,
+      pipSpreadStr,
+      disableStability: true,
+      nowMs,
+    });
+    const adx = sig.computedIndicators?.adx ?? 20;
+    const rankScore =
+      sig.confidenceScore +
+      (sig.isTradeable ? 18 : 0) +
+      (sig.signalGrade === 'A+' ? 8 : sig.signalGrade === 'A' ? 5 : sig.signalGrade === 'B' ? 2 : 0) +
+      sig.confluenceCount * 3 +
+      (adx >= pairProfile.minTrendAdx + 4 ? 4 : adx < pairProfile.minTrendAdx ? -4 : 0) +
+      (framesToTest.length - idx); // Tie-break gently toward the pair's primary sweet-spot TF
+
+    return { tf, sig, rankScore };
+  });
+
+  evaluations.sort((a, b) => b.rankScore - a.rankScore);
+  const winner = evaluations[0];
+
+  return {
+    bestTimeframe: winner.sig.timeframeLabel,
+    bestSignal: winner.sig,
+    pairProfile,
+    rankScore: winner.rankScore,
+    summaryReason: winner.sig.isTradeable
+      ? `${winner.sig.timeframeLabel} yields highest ${symbol.toUpperCase()} edge (${winner.sig.signalGrade} · ${winner.sig.confidenceScore}% · ${winner.sig.htfSummary})`
+      : `${winner.sig.timeframeLabel} is cleanest available lean for ${symbol.toUpperCase()} (${winner.sig.confidenceScore}% · ${winner.sig.waitReason || 'Developing'})`,
+    timeframeComparison: evaluations.map((e) => ({
+      timeframe: e.sig.timeframeLabel,
+      action: e.sig.action,
+      grade: e.sig.signalGrade,
+      confidenceScore: e.sig.confidenceScore,
+      isTradeable: e.sig.isTradeable,
+      rankScore: e.rankScore,
+    })),
   };
 }
 

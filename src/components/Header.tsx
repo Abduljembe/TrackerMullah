@@ -58,6 +58,8 @@ export const Header: React.FC<HeaderProps> = ({
     dataNotice,
     dismissDataNotice,
     isCloudSyncing,
+    experienceMode,
+    setExperienceMode,
   } = useFinance();
 
   const { user, setIsAuthModalOpen, setAuthMode, logout } = useAuth();
@@ -240,6 +242,36 @@ export const Header: React.FC<HeaderProps> = ({
 
       {/* Top Right: Actions & Tools */}
       <div className="flex items-center flex-wrap gap-1.5 lg:gap-2 justify-end text-xs min-w-0">
+        {/* Experience Mode Switcher: Focused vs Pro Quant */}
+        <div
+          className="flex items-center bg-[#0d1524] border border-[#1a273e] rounded-lg p-0.5 text-slate-300"
+          role="group"
+          aria-label="Interface Complexity Mode"
+        >
+          {(
+            [
+              { id: 'focused', label: 'Focused', title: 'Clean beginner view: essential charts, signals & personal finance' },
+              { id: 'pro', label: 'Pro Quant', title: 'Full institutional suite: 27 trading tools, bots, MT5 & order flow' },
+            ] as const
+          ).map((mode) => (
+            <button
+              key={mode.id}
+              type="button"
+              onClick={() => setExperienceMode(mode.id)}
+              title={mode.title}
+              className={`px-2 py-1 rounded-md text-[11px] font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                experienceMode === mode.id
+                  ? mode.id === 'focused'
+                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                    : 'bg-teal-500/20 text-[#0df2c9] border border-teal-500/40'
+                  : 'text-slate-400 hover:text-white border border-transparent'
+              }`}
+            >
+              {mode.label}
+            </button>
+          ))}
+        </div>
+
         {/* Currency Switcher & Real-time Rates */}
         <div className="flex items-center gap-1.5">
           <div className="flex items-center bg-[#0d1524] border border-[#1a273e] rounded-lg p-0.5 text-slate-300">

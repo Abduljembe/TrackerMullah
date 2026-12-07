@@ -1,3 +1,5 @@
+import { apiFetch } from './apiClient.ts';
+
 export const BROWSER_PUSH_KEY = 'mullah_browser_push';
 
 export function isBrowserPushEnabled(): boolean {
@@ -80,7 +82,7 @@ export async function relayExternalAlert(params: {
   }
 
   try {
-    const resp = await fetch('/api/alerts/dispatch', {
+    const resp = await apiFetch('/api/alerts/dispatch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -105,7 +107,7 @@ export async function relayExternalAlert(params: {
 export async function syncDaemonAlertChannels(): Promise<void> {
   const saved = getSavedAlertChannels();
   try {
-    await fetch('/api/ea/daemon-sync', {
+    await apiFetch('/api/ea/daemon-sync', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -188,7 +190,7 @@ export async function subscribeBackgroundWebPush(): Promise<{ ok: boolean; reaso
       });
     }
 
-    const subResp = await fetch('/api/push/subscribe', {
+    const subResp = await apiFetch('/api/push/subscribe', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ subscription: subscription.toJSON() }),
@@ -210,7 +212,7 @@ export async function unsubscribeBackgroundWebPush(): Promise<void> {
       if (sub) {
         const endpoint = sub.endpoint;
         await sub.unsubscribe();
-        await fetch('/api/push/unsubscribe', {
+        await apiFetch('/api/push/unsubscribe', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ endpoint }),
@@ -224,7 +226,7 @@ export async function unsubscribeBackgroundWebPush(): Promise<void> {
 
 export async function sendTestBackgroundPush(): Promise<{ ok: boolean; sent: number }> {
   try {
-    const resp = await fetch('/api/push/test', { method: 'POST' });
+    const resp = await apiFetch('/api/push/test', { method: 'POST' });
     if (!resp.ok) return { ok: false, sent: 0 };
     const data = await resp.json();
     return { ok: Boolean(data.success), sent: Number(data.sent || 0) };

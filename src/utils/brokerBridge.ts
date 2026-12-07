@@ -1,5 +1,6 @@
 import { emitPaperPositionsUpdated } from './portfolioGuard.ts';
 import { scheduleTradingCloudPush } from './tradingCloudSync.ts';
+import { apiFetch } from './apiClient.ts';
 
 export const BROKER_MIRROR_KEY = 'njia_broker_mirror_enabled';
 export const BROKER_BRIDGE_EVENT = 'njia-broker-bridge-changed';
@@ -60,7 +61,7 @@ export function setBrokerMirrorEnabled(enabled: boolean): void {
 
 export async function fetchBrokerStatus(): Promise<BrokerStatusResponse | null> {
   try {
-    const resp = await fetch('/api/broker/status');
+    const resp = await apiFetch('/api/broker/status');
     if (!resp.ok) return null;
     return (await resp.json()) as BrokerStatusResponse;
   } catch {
@@ -76,7 +77,7 @@ export async function executeBrokerOrder(params: {
   tp?: number;
 }): Promise<{ success: boolean; bridge?: string; ticket?: string; fillPrice?: number; message?: string; error?: string }> {
   try {
-    const resp = await fetch('/api/broker/execute', {
+    const resp = await apiFetch('/api/broker/execute', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
@@ -89,7 +90,7 @@ export async function executeBrokerOrder(params: {
 
 export async function closeBrokerTrade(tradeId: string): Promise<{ success: boolean; error?: string }> {
   try {
-    const resp = await fetch('/api/broker/close', {
+    const resp = await apiFetch('/api/broker/close', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ tradeId }),
@@ -105,7 +106,7 @@ export async function reconcileBrokerTradesIntoJournal(): Promise<{
   bridge: string;
 }> {
   try {
-    const resp = await fetch('/api/broker/closed-trades');
+    const resp = await apiFetch('/api/broker/closed-trades');
     if (!resp.ok) return { importedCount: 0, bridge: 'offline' };
     const data = await resp.json();
     const list: any[] = Array.isArray(data?.trades) ? data.trades : [];

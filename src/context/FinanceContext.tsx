@@ -32,6 +32,7 @@ import {
 } from '../utils/currency.ts';
 import { forceRefreshTradingViewQuotes } from '../utils/tradingViewSync.ts';
 import { hydrateTradingCloudState, resetTradingCloudSession } from '../utils/tradingCloudSync.ts';
+import { apiFetch } from '../utils/apiClient.ts';
 
 export interface CurrencyNotice {
   from: CurrencyCode;
@@ -45,9 +46,13 @@ export interface DataNotice {
   message: string;
 }
 
+export type ExperienceMode = 'focused' | 'pro';
+
 interface FinanceContextType {
   activeTab: TabType;
   setActiveTab: (tab: TabType) => void;
+  experienceMode: ExperienceMode;
+  setExperienceMode: (mode: ExperienceMode) => void;
   currency: CurrencyCode;
   currencySymbol: string;
   setCurrency: (c: CurrencyCode, convertData?: boolean) => void;
@@ -205,6 +210,13 @@ const INITIAL_EMPTY_STATE = {
 
 export const FinanceProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const [activeTab, setActiveTab] = useState<TabType>('dashboard');
+  const [experienceMode, setExperienceModeState] = useState<ExperienceMode>(() => {
+    try {
+      return localStorage.getItem('njia_experience_mode') === 'focused' ? 'focused' : 'pro';
+    } catch {
+      return 'pro';
+    }
+  });
   const [currency, setCurrencyState] = useState<CurrencyCode>('USD');
   const [exchangeRates, setExchangeRates] = useState<ExchangeRates>(getStoredExchangeRates());
   const [currencyNotice, setCurrencyNotice] = useState<CurrencyNotice | null>(null);
@@ -216,6 +228,28 @@ export const FinanceProvider: React.FC<{ children: ReactNode }> = ({ children })
   const [isBackupRestoreOpen, setIsBackupRestoreOpen] = useState(false);
   const [dataNotice, setDataNotice] = useState<DataNotice | null>(null);
   const [appRefreshKey, setAppRefreshKey] = useState<number>(0);
+
+  const setExperienceMode = (mode: ExperienceMode) => {
+    setExperienceModeState(mode);
+    try {
+      localStorage.setItem('njia_experience_mode', mode);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  useEffect(() => {
+    if (
+      experienceMode === 'focused' &&
+      (activeTab === 'gold-scalper' ||
+        activeTab === 'bot-studio' ||
+        activeTab === 'mt5-ea' ||
+        activeTab === 'forex-suite' ||
+        activeTab === 'orderflow')
+    ) {
+      setActiveTab('stocks');
+    }
+  }, [experienceMode, activeTab]);
 
   const dismissDataNotice = () => setDataNotice(null);
 
@@ -308,7 +342,7 @@ export const FinanceProvider: React.FC<{ children: ReactNode }> = ({ children })
     } catch {
       // ignore
     }
-    fetch('/api/ea/control', {
+    apiFetch('/api/ea/control', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: 'STOP' }),
@@ -1556,6 +1590,8 @@ export const FinanceProvider: React.FC<{ children: ReactNode }> = ({ children })
       value={{
         activeTab,
         setActiveTab,
+        experienceMode,
+        setExperienceMode,
         currency,
         currencySymbol,
         setCurrency,

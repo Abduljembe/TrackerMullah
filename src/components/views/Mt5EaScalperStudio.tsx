@@ -93,6 +93,7 @@ import { computeTimeframeSignalLevels, resolveQuoteForTimeframe, MAX_RISK_REWARD
 import { lookupTradingViewQuote, LiveTvQuote, extractMacroCorrelationContext } from '../../utils/tradingViewSync.ts';
 import { recordTrackedSignal, evaluateTrackedSignalsAgainstQuotes } from '../../utils/signalScorecard.ts';
 import { openPaperTradeFromSignal } from '../../utils/paperTradeManager.ts';
+import { apiFetch } from '../../utils/apiClient.ts';
 
 let mt5LogUidCounter = 0;
 function nextMt5LogUid(prefix = 'log'): string {
@@ -1247,7 +1248,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
     }
 
     try {
-      const res = await fetch('/api/ea/ai-scan-and-open', {
+      const res = await apiFetch('/api/ea/ai-scan-and-open', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1401,7 +1402,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
   const handleSnipeOpportunity = async (opp: ScannedOpportunity) => {
     setExecutingSymbol(opp.symbol);
     try {
-      const res = await fetch('/api/ea/open-trade', {
+      const res = await apiFetch('/api/ea/open-trade', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1438,7 +1439,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
   // Quick trade execution from Deriv Spike Radar
   const handleQuickTrade = async (sym: string, type: 'BUY' | 'SELL', lots: number) => {
     try {
-      const res = await fetch('/api/ea/open-trade', {
+      const res = await apiFetch('/api/ea/open-trade', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ symbol: sym, type, lots }),
@@ -1496,7 +1497,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
   // Sync Master State with Server
   const syncServerControl = async (action: 'START' | 'STOP' | 'CLOSE_ALL') => {
     try {
-      await fetch('/api/ea/control', {
+      await apiFetch('/api/ea/control', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1627,7 +1628,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
     if (!pos) return;
 
     try {
-      await fetch('/api/ea/close-trade', {
+      await apiFetch('/api/ea/close-trade', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ticket: pos.ticket, id: pos.id }),
@@ -1669,7 +1670,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
     tpDist?: number
   ) => {
     try {
-      const res = await fetch('/api/ea/open-trade', {
+      const res = await apiFetch('/api/ea/open-trade', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1867,7 +1868,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
               ...prev.slice(0, 40),
             ]);
             // Notify server
-            fetch('/api/ea/close-trade', {
+            apiFetch('/api/ea/close-trade', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ ticket: pos.ticket, id: pos.id }),
@@ -1895,7 +1896,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
               ...prev.slice(0, 40),
             ]);
             // Notify server
-            fetch('/api/ea/close-trade', {
+            apiFetch('/api/ea/close-trade', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ ticket: pos.ticket, id: pos.id }),
@@ -2191,7 +2192,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
         realCurrency,
       };
 
-      const resp = await fetch('/api/ea/broker/connect', {
+      const resp = await apiFetch('/api/ea/broker/connect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -2268,7 +2269,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
   // Disconnect active broker cleanly and switch to offline paper simulation
   const handleDisconnectBroker = async () => {
     try {
-      await fetch('/api/ea/broker/disconnect', { method: 'POST' });
+      await apiFetch('/api/ea/broker/disconnect', { method: 'POST' });
     } catch {}
     const disconnected: BrokerConfig = {
       brokerName: 'Not Connected',
@@ -2812,7 +2813,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
                 {circuitBreakerTripped && (
                   <button
                     onClick={async () => {
-                      await fetch('/api/ea/circuit-breaker', {
+                      await apiFetch('/api/ea/circuit-breaker', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ resetCircuitBreaker: true }),

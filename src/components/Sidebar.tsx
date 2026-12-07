@@ -73,6 +73,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
     setIsClearDataModalOpen,
     setIsCurrencyConverterOpen,
     setIsBackupRestoreOpen,
+    experienceMode,
+    setExperienceMode,
   } = useFinance();
   const { user, setIsAuthModalOpen, setAuthMode, logout } = useAuth();
 
@@ -151,10 +153,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
     },
   ];
 
+  const HEAVY_QUANT_TABS = new Set<TabType>([
+    'gold-scalper',
+    'bot-studio',
+    'mt5-ea',
+    'forex-suite',
+    'orderflow',
+  ]);
+
   const visibleNavGroups = navGroups
     .map((group) => ({
       ...group,
       items: group.items.filter((item) => {
+        if (experienceMode === 'focused' && HEAVY_QUANT_TABS.has(item.id)) return false;
         if (workspaceMode === 'all') return true;
         if (workspaceMode === 'finance') return !PRO_TRADING_TABS.has(item.id);
         return PRO_TRADING_TABS.has(item.id) || item.id === 'dashboard' || item.id === 'reports';
@@ -200,7 +211,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       {/* Workspace Mode Switcher */}
-      <div className="px-3 pt-3">
+      <div className="px-3 pt-3 space-y-1.5">
         <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#070d16] border border-[#142033] text-[10px] font-mono font-bold">
           {(
             [
@@ -223,6 +234,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </button>
           ))}
         </div>
+
+        <button
+          type="button"
+          onClick={() => setExperienceMode(experienceMode === 'focused' ? 'pro' : 'focused')}
+          className="w-full flex items-center justify-between px-2.5 py-1 rounded-lg bg-[#080f1b] hover:bg-[#0e1a2e] border border-[#162338] text-[10px] font-mono text-slate-400 hover:text-slate-200 transition-colors cursor-pointer"
+          title="Toggle between Focused Beginner layout and Pro Quant Studios"
+        >
+          <span>View Density</span>
+          <span className={experienceMode === 'focused' ? 'text-emerald-400 font-bold' : 'text-[#0df2c9] font-bold'}>
+            {experienceMode === 'focused' ? 'Focused' : 'Pro Quant'}
+          </span>
+        </button>
       </div>
 
       {/* Nav List */}

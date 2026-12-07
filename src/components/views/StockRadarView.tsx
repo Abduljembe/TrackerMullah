@@ -112,7 +112,15 @@ import {
   resolveTradingViewPrice,
   useTradingViewQuotes,
 } from '../../utils/tradingViewSync.ts';
-import { computeTimeframeSignalLevels, getTimeframeProfile, resolveQuoteForTimeframe, sanitizeRiskRewardString, MAX_RISK_REWARD } from '../../utils/signalEngine.ts';
+import {
+  computeCurrencyStrengthFromQuotes,
+  computeTimeframeSignalLevels,
+  findBestPairSignal,
+  getTimeframeProfile,
+  resolveQuoteForTimeframe,
+  sanitizeRiskRewardString,
+  MAX_RISK_REWARD,
+} from '../../utils/signalEngine.ts';
 import { SignalScorecardDesk } from '../common/SignalScorecardDesk.tsx';
 import { recordTrackedSignal, evaluateTrackedSignalsAgainstQuotes, computeSymbolScorecardEdge, SCORECARD_EVENT } from '../../utils/signalScorecard.ts';
 import { detectRealOrderBlocksAndPools } from '../../utils/orderFlowEngine.ts';
@@ -171,6 +179,12 @@ export interface TradingSignal {
   candleTrigger?: string;
   scorecardNote?: string;
   spreadGuardNote?: string;
+  bestTimeframe?: string;
+  bestTimeframeScore?: number;
+  bestTimeframeGrade?: string;
+  bestTimeframeReason?: string;
+  currencyEdgeNote?: string;
+  pairProfileLabel?: string;
 }
 
 export interface StockProfile {
@@ -1687,7 +1701,7 @@ interface AiAnalysisResult {
 }
 
 export const StockRadarView: React.FC = () => {
-  const { formatCurrency, currency, addInvestment, setActiveTab } = useFinance();
+  const { formatCurrency, currency, addInvestment, setActiveTab, experienceMode, setExperienceMode } = useFinance();
 
   const [selectedStock, setSelectedStock] = useState<StockProfile>(FEATURED_ASSETS[0]);
   const [filterMarket, setFilterMarket] = useState<'ALL' | 'FOREX' | 'METALS' | 'INDICES' | 'NSE' | 'US'>('ALL');
@@ -1732,6 +1746,13 @@ export const StockRadarView: React.FC = () => {
   const [htfCandlesMap, setHtfCandlesMap] = useState<Record<string, Candle[]>>({});
   const [scorecardVersion, setScorecardVersion] = useState<number>(0);
   const [actionableOnly, setActionableOnly] = useState<boolean>(false);
+  const [autoBestTfPerPair, setAutoBestTfPerPair] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('njia_auto_best_tf_per_pair') !== 'false';
+    } catch {
+      return true;
+    }
+  });
 
   useEffect(() => {
     const onScoreUpdate = () => setScorecardVersion((v) => v + 1);
@@ -1746,6 +1767,14 @@ export const StockRadarView: React.FC = () => {
   // Real-time TradingView WebSocket / SSE feed quotes (sub-second fallback if SSE pauses)
   const liveTvQuotes = useTradingViewQuotes(750);
   const macroContext = useMemo(() => extractMacroCorrelationContext(liveTvQuotes), [liveTvQuotes]);
+  const currencyStrengths = useMemo(
+    () => computeCurrencyStrengthFromQuotes(liveTvQuotes, timeframe),
+    [liveTvQuotes, timeframe]
+  );
+  const enrichedMacroContext = useMemo(
+    () => ({ ...(macroContext || {}), currencyStrengths }),
+    [macroContext, currencyStrengths]
+  );
   const radarNewsGuard = useNewsGuard(selectedStock.ticker, 30);
 
   const [activePineScripts, setActivePineScripts] = useState<ActivePineScript[]>(() => {
@@ -1811,6 +1840,15 @@ export const StockRadarView: React.FC = () => {
   }, [selectedStock.market, selectedStock.ticker, hasEnabledPineScript]);
   const [preferredChartStyle, setPreferredChartStyle] = useState<ChartStyleType | undefined>(undefined);
   const [bottomTab, setBottomTab] = useState<WorkbenchToolId>('paper');
+
+  useEffect(() => {
+    if (experienceMode === 'focused') {
+      if (!['paper', 'risk-calc', 'calendar', 'journal'].includes(bottomTab)) {
+        setBottomTab('paper');
+      }
+      setShowToolsHub(false);
+    }
+  }, [experienceMode, bottomTab]);
   const [showToolsHub, setShowToolsHub] = useState(false);
 
   const handleInjectPineScript = useCallback((script: ActivePineScript) => {
@@ -1962,24 +2000,40 @@ export const StockRadarView: React.FC = () => {
   const [forexViewMode, setForexViewMode] = useState<'grid' | 'table'>('grid');
   const [forexSentimentFilter, setForexSentimentFilter] = useState<'ALL' | 'BULLISH' | 'BEARISH' | 'CONFIRMED'>('ALL');
 
-  // Live timeframe-aligned signal evaluator for any asset (with Scorecard self-calibration + Spread guard)
+  // Live timeframe-aligned signal evaluator for any asset (with per-pair Best Timeframe, FX Strength, Scorecard & Spread guards)
   const getLiveAssetSignal = useCallback(
     (asset: StockProfile, candlesOverride?: Candle[]) => {
       const tvQ = lookupTradingViewQuote(liveTvQuotes, asset.ticker);
       const spot = tvQ && tvQ.price > 0 ? tvQ.price : asset.currentPrice;
-      const edge = computeSymbolScorecardEdge(asset.ticker, timeframe || '15m');
-      const computed = computeTimeframeSignalLevels({
-        symbol: asset.ticker.replace('/', ''),
+      const cleanSym = asset.ticker.replace('/', '');
+
+      const bestMatch = findBestPairSignal({
+        symbol: cleanSym,
         spotPrice: spot,
-        timeframe: timeframe || '15m',
         quote: tvQ,
-        candles: candlesOverride,
         market: asset.market,
-        macroContext,
-        scorecardEdge: edge || undefined,
+        macroContext: enrichedMacroContext,
         pipSpreadStr: asset.pipSpread,
-        stabilityKey: `${asset.ticker.replace('/', '')}:${timeframe || '15m'}:strip`,
       });
+
+      const targetTf = autoBestTfPerPair ? bestMatch.bestTimeframe : (timeframe || '15m');
+      const edge = computeSymbolScorecardEdge(asset.ticker, targetTf);
+      const computed =
+        autoBestTfPerPair && !candlesOverride && !edge
+          ? bestMatch.bestSignal
+          : computeTimeframeSignalLevels({
+              symbol: cleanSym,
+              spotPrice: spot,
+              timeframe: targetTf,
+              quote: tvQ,
+              candles: candlesOverride,
+              market: asset.market,
+              macroContext: enrichedMacroContext,
+              scorecardEdge: edge || undefined,
+              pipSpreadStr: asset.pipSpread,
+              stabilityKey: `${cleanSym}:${targetTf}:strip`,
+            });
+
       return {
         action: computed.action === 'NEUTRAL' ? computed.direction : computed.action,
         direction: computed.direction,
@@ -1989,12 +2043,18 @@ export const StockRadarView: React.FC = () => {
         adxValue: computed.computedIndicators?.adx ?? tvQ?.adx ?? 0,
         signalGrade: computed.signalGrade,
         setup: computed.setupLabel,
+        signalTimeframe: computed.timeframeLabel,
+        bestTimeframe: bestMatch.bestTimeframe,
+        bestScore: bestMatch.bestSignal.confidenceScore,
+        bestGrade: bestMatch.bestSignal.signalGrade,
+        pairProfileLabel: computed.pairProfileLabel,
+        currencyEdgeNote: computed.currencyEdgeNote,
         computed,
         spot,
         tvQ,
       };
     },
-    [liveTvQuotes, timeframe, macroContext, scorecardVersion]
+    [liveTvQuotes, timeframe, enrichedMacroContext, scorecardVersion, autoBestTfPerPair]
   );
 
   // Top 3 Live Setups Leaderboard ranked across all featured assets (prioritizing Grade A+/A/B confirmed setups)
@@ -2950,7 +3010,7 @@ Summary: ${sig.summary}`;
       quote: currentTv,
       candles: hasRealHistoryCandles ? activeCandles : undefined,
       market: selectedStock.market,
-      macroContext,
+      macroContext: enrichedMacroContext,
       newsHazard: radarNewsGuard,
       htfCandles: effectiveHtfCandles,
       orderBlocks: orderFlowZones?.orderBlocks,
@@ -2958,6 +3018,17 @@ Summary: ${sig.summary}`;
       scorecardEdge: scorecardEdge || undefined,
       pipSpreadStr: selectedStock.pipSpread,
       stabilityKey: `${selectedStock.ticker.replace('/', '')}:${tfProfile.label}:active`,
+    });
+
+    const bestPairMatch = findBestPairSignal({
+      symbol: selectedStock.ticker.replace('/', ''),
+      spotPrice: p,
+      quote: currentTv,
+      market: selectedStock.market,
+      macroContext: enrichedMacroContext,
+      newsHazard: radarNewsGuard,
+      htfCandles: effectiveHtfCandles,
+      pipSpreadStr: selectedStock.pipSpread,
     });
 
     const effRsi = typeof rsiVal === 'number' ? rsiVal : computed.computedIndicators?.rsi;
@@ -3074,6 +3145,12 @@ Summary: ${sig.summary}`;
       candleTrigger: computed.candleTrigger,
       scorecardNote: computed.scorecardNote,
       spreadGuardNote: computed.spreadGuardNote,
+      bestTimeframe: bestPairMatch.bestTimeframe,
+      bestTimeframeScore: bestPairMatch.bestSignal.confidenceScore,
+      bestTimeframeGrade: bestPairMatch.bestSignal.signalGrade,
+      bestTimeframeReason: bestPairMatch.summaryReason,
+      currencyEdgeNote: computed.currencyEdgeNote,
+      pairProfileLabel: computed.pairProfileLabel,
       confirmationScore: !computed.isTradeable
         ? `${computed.confluenceCount}/5 (${tf}) · Grade C Bias: ${computed.waitReason || computed.htfSummary}`
         : typeof effAdx === 'number'
@@ -3087,7 +3164,7 @@ Summary: ${sig.summary}`;
       confidenceScore,
       summary: aiAligned && matchedAiReport?.summary
         ? matchedAiReport.summary
-        : `${tf} (${tfProfile.category}) [${computed.signalGrade}]: ${computed.htfSummary}. ${computed.macroNote}. ${computed.entryNote}. ${computed.breakEvenNote}.`,
+        : `${tf} (${computed.pairProfileLabel || tfProfile.category}) [${computed.signalGrade}]: ${computed.htfSummary}.${computed.currencyEdgeNote ? ` ${computed.currencyEdgeNote}.` : ''} ${computed.macroNote}. ${computed.entryNote}. ${computed.breakEvenNote}.`,
       indicators: {
         rsi: typeof effRsi === 'number'
           ? `${effRsi.toFixed(1)} (${effRsi > 60 ? 'Bullish Expansion' : effRsi < 40 ? 'Oversold Discount' : 'Neutral Equilibrium'})`
@@ -3120,7 +3197,7 @@ Summary: ${sig.summary}`;
       },
       multiAspectAnalysis: aiAligned ? matchedAiReport?.multiAspectAnalysis : undefined,
     };
-  }, [aiReport, selectedStock, currentDisplayPrice, currentTvQuote, timeframe, activeCandles, hasRealHistoryCandles, effectiveHtfCandles, scorecardVersion, macroContext, radarNewsGuard]);
+  }, [aiReport, selectedStock, currentDisplayPrice, currentTvQuote, timeframe, activeCandles, hasRealHistoryCandles, effectiveHtfCandles, scorecardVersion, enrichedMacroContext, radarNewsGuard]);
 
   // Automatically open a deduplicated Paper Trade ONLY when signal is tradeable (passes HTF + Anti-Chop filter)
   useEffect(() => {
@@ -3254,55 +3331,73 @@ Summary: ${sig.summary}`;
         </div>
       )}
 
-      {/* Quick-Launch Dedicated Trading Tools: Bloomberg Live TV & Order Flow */}
-      <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-2xl bg-gradient-to-r from-[#0d1627] via-[#091120] to-[#0a1424] border border-[#182845] shadow-lg">
-        <div className="flex items-center gap-2">
-          <Sparkles className="w-4 h-4 text-cyan-400 animate-pulse" />
-          <span className="text-xs font-mono font-bold text-slate-300 uppercase tracking-wider">
-            Advanced Trading Tools:
-          </span>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            onClick={() => {
-              setBottomTab('livetv');
-              const el = document.getElementById('trading-workbench');
-              if (el) el.scrollIntoView({ behavior: 'smooth' });
-            }}
-            className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-gradient-to-r from-emerald-500/20 to-cyan-500/15 hover:from-emerald-500/30 hover:to-cyan-500/25 border border-emerald-500/40 text-emerald-300 hover:text-white text-xs font-bold transition-all shadow-sm cursor-pointer group"
-          >
-            <Globe2 className="w-3.5 h-3.5 text-emerald-400 group-hover:scale-110 transition-transform" />
-            <span>World Monitor & Bloomberg TV</span>
-            <span className="flex h-1.5 w-1.5 relative">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-              <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-500"></span>
+      {/* Quick-Launch Dedicated Trading Tools (Hidden in Focused Beginner Mode) */}
+      {experienceMode === 'focused' ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl bg-[#0b1322] border border-emerald-500/30 text-xs">
+          <div className="flex items-center gap-2 text-emerald-300 font-medium">
+            <Sparkles className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <span>
+              <strong>Focused Mode:</strong> Showing clean live chart, signal levels, and paper desk.
             </span>
-          </button>
-
+          </div>
           <button
-            onClick={() => {
-              setBottomTab('orderflow');
-              const el = document.getElementById('trading-workbench');
-              if (el) el.scrollIntoView({ behavior: 'smooth' });
-            }}
-            className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-300 hover:text-white text-xs font-bold transition-all shadow-sm cursor-pointer group"
+            type="button"
+            onClick={() => setExperienceMode('pro')}
+            className="px-3 py-1 rounded-lg bg-[#0d1d33] hover:bg-[#132947] border border-teal-500/35 text-[#0df2c9] font-mono text-[11px] font-bold transition-colors cursor-pointer"
           >
-            <Layers className="w-3.5 h-3.5 text-cyan-400 group-hover:scale-110 transition-transform" />
-            <span>Order Flow & Liquidity</span>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('mt5-ea')}
-            className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-gradient-to-r from-purple-500/20 via-teal-500/15 to-purple-500/20 hover:from-purple-500/30 hover:to-teal-500/25 border border-purple-500/40 text-purple-300 hover:text-white text-xs font-bold transition-all shadow-sm cursor-pointer group"
-          >
-            <Bot className="w-3.5 h-3.5 text-purple-400 group-hover:scale-110 transition-transform" />
-            <span>MT5 Scalper Bot EA & Code</span>
-            <span className="px-1.5 py-0.2 rounded text-[9px] font-mono bg-purple-500/30 text-purple-200 border border-purple-400/30 font-bold">
-              .MQ5
-            </span>
+            Switch to Pro Quant (27 Tools)
           </button>
         </div>
-      </div>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-2xl bg-gradient-to-r from-[#0d1627] via-[#091120] to-[#0a1424] border border-[#182845] shadow-lg">
+          <div className="flex items-center gap-2">
+            <Sparkles className="w-4 h-4 text-cyan-400 animate-pulse" />
+            <span className="text-xs font-mono font-bold text-slate-300 uppercase tracking-wider">
+              Advanced Trading Tools:
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={() => {
+                setBottomTab('livetv');
+                const el = document.getElementById('trading-workbench');
+                if (el) el.scrollIntoView({ behavior: 'smooth' });
+              }}
+              className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-gradient-to-r from-emerald-500/20 to-cyan-500/15 hover:from-emerald-500/30 hover:to-cyan-500/25 border border-emerald-500/40 text-emerald-300 hover:text-white text-xs font-bold transition-all shadow-sm cursor-pointer group"
+            >
+              <Globe2 className="w-3.5 h-3.5 text-emerald-400 group-hover:scale-110 transition-transform" />
+              <span>World Monitor & Bloomberg TV</span>
+              <span className="flex h-1.5 w-1.5 relative">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-500"></span>
+              </span>
+            </button>
+
+            <button
+              onClick={() => {
+                setBottomTab('orderflow');
+                const el = document.getElementById('trading-workbench');
+                if (el) el.scrollIntoView({ behavior: 'smooth' });
+              }}
+              className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-300 hover:text-white text-xs font-bold transition-all shadow-sm cursor-pointer group"
+            >
+              <Layers className="w-3.5 h-3.5 text-cyan-400 group-hover:scale-110 transition-transform" />
+              <span>Order Flow & Liquidity</span>
+            </button>
+
+            <button
+              onClick={() => setActiveTab('mt5-ea')}
+              className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-gradient-to-r from-purple-500/20 via-teal-500/15 to-purple-500/20 hover:from-purple-500/30 hover:to-teal-500/25 border border-purple-500/40 text-purple-300 hover:text-white text-xs font-bold transition-all shadow-sm cursor-pointer group"
+            >
+              <Bot className="w-3.5 h-3.5 text-purple-400 group-hover:scale-110 transition-transform" />
+              <span>MT5 Scalper Bot EA & Code</span>
+              <span className="px-1.5 py-0.2 rounded text-[9px] font-mono bg-purple-500/30 text-purple-200 border border-purple-400/30 font-bold">
+                .MQ5
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Search & Asset Market Filters */}
       <div className="space-y-3">
@@ -3444,7 +3539,7 @@ Summary: ${sig.summary}`;
           <div className="flex flex-wrap items-center gap-2 min-w-0">
             <span className="text-[10px] font-mono font-black uppercase tracking-wider text-[#0df2c9] flex items-center gap-1 shrink-0">
               <Flame className="w-3.5 h-3.5 text-[#0df2c9]" />
-              <span>Top Live Setups ({timeframe}):</span>
+              <span>Top Live Setups ({autoBestTfPerPair ? 'Best TF / Pair' : timeframe}):</span>
             </span>
             {topLiveSetups.length === 0 ? (
               <span className="text-[11px] font-mono text-slate-400">
@@ -3459,7 +3554,12 @@ Summary: ${sig.summary}`;
                     <button
                       key={asset.ticker}
                       type="button"
-                      onClick={() => setSelectedStock(asset)}
+                      onClick={() => {
+                        setSelectedStock(asset);
+                        if (autoBestTfPerPair && sig.signalTimeframe) {
+                          setTimeframe(sig.signalTimeframe as Timeframe);
+                        }
+                      }}
                       className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-mono font-bold border transition-all cursor-pointer ${
                         isCur
                           ? 'bg-teal-500/20 border-teal-400 text-white shadow-sm'
@@ -3470,6 +3570,7 @@ Summary: ${sig.summary}`;
                     >
                       <span className="text-slate-400">#{idx + 1}</span>
                       <span className="text-white">{asset.ticker}</span>
+                      <span className="text-[9px] px-1 py-0.2 rounded bg-slate-900/80 text-cyan-300 border border-cyan-500/30">{sig.signalTimeframe}</span>
                       <span>{sig.action}</span>
                       <span className="text-[#0df2c9]">{sig.score}%</span>
                       <span className={`text-[9px] ${sig.signalGrade === 'C' ? 'text-amber-300' : 'text-slate-400'}`}>{sig.signalGrade}</span>
@@ -3480,19 +3581,43 @@ Summary: ${sig.summary}`;
             )}
           </div>
 
-          <button
-            type="button"
-            onClick={() => setActionableOnly((v) => !v)}
-            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-[11px] font-mono font-bold border transition-colors cursor-pointer shrink-0 ${
-              actionableOnly
-                ? 'bg-teal-500/20 border-teal-400/60 text-[#0df2c9]'
-                : 'bg-[#0d182b] border-[#1d3152] text-slate-400 hover:text-white'
-            }`}
-            title="Show only Grade A+/A/B high-conviction setups and hide Grade C early-bias pairs"
-          >
-            <Filter className="w-3 h-3" />
-            <span>Confirmed A/B {actionableOnly ? `(${filteredStocks.length})` : ''}</span>
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setAutoBestTfPerPair((v) => {
+                  const next = !v;
+                  try {
+                    localStorage.setItem('njia_auto_best_tf_per_pair', String(next));
+                  } catch {}
+                  return next;
+                });
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-[11px] font-mono font-bold border transition-colors cursor-pointer shrink-0 ${
+                autoBestTfPerPair
+                  ? 'bg-amber-500/15 border-amber-400/60 text-amber-200'
+                  : 'bg-[#0d182b] border-[#1d3152] text-slate-400 hover:text-white'
+              }`}
+              title="Automatically select each pair's highest-conviction timeframe instead of forcing one timeframe on all pairs"
+            >
+              <Sparkles className="w-3 h-3" />
+              <span>Best-TF / Pair</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActionableOnly((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-[11px] font-mono font-bold border transition-colors cursor-pointer shrink-0 ${
+                actionableOnly
+                  ? 'bg-teal-500/20 border-teal-400/60 text-[#0df2c9]'
+                  : 'bg-[#0d182b] border-[#1d3152] text-slate-400 hover:text-white'
+              }`}
+              title="Show only Grade A+/A/B high-conviction setups and hide Grade C early-bias pairs"
+            >
+              <Filter className="w-3 h-3" />
+              <span>Confirmed A/B {actionableOnly ? `(${filteredStocks.length})` : ''}</span>
+            </button>
+          </div>
         </div>
 
         {/* Horizontal Ticker Chips with Live Signal Badges */}
@@ -3517,7 +3642,12 @@ Summary: ${sig.summary}`;
             return (
               <button
                 key={stock.ticker}
-                onClick={() => setSelectedStock(stock)}
+                onClick={() => {
+                  setSelectedStock(stock);
+                  if (autoBestTfPerPair && liveSig.signalTimeframe) {
+                    setTimeframe(liveSig.signalTimeframe as Timeframe);
+                  }
+                }}
                 className={`flex items-center gap-3 px-3.5 py-2 rounded-xl border text-xs transition-all shrink-0 cursor-pointer ${
                   isSelected
                     ? 'bg-[#102235] text-white border-teal-500/60 shadow-[0_0_15px_rgba(13,242,201,0.2)]'
@@ -3565,7 +3695,7 @@ Summary: ${sig.summary}`;
                           : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
                       }`}
                     >
-                      {liveSig.action} {liveSig.score}%{isCaution ? ' · C' : ''}
+                      {liveSig.action} {liveSig.score}% · {liveSig.signalTimeframe}{isCaution ? ' · C' : ''}
                     </span>
                   </div>
                   <div className="text-[10px] text-slate-400 truncate max-w-[125px]">{stock.name}</div>
@@ -3779,10 +3909,13 @@ Summary: ${sig.summary}`;
                         {/* Header Row */}
                         <div className="flex items-start justify-between gap-2">
                           <div>
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
                               <span className="font-bold text-sm text-white font-mono">{pair.ticker}</span>
                               <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-purple-950/60 text-purple-300 border border-purple-700/40">
                                 {pair.pipSpread || '0.8 pips'}
+                              </span>
+                              <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-200 border border-amber-500/35" title={`Optimal timeframe for ${pair.ticker}`}>
+                                Best {liveSig.bestTimeframe}
                               </span>
                             </div>
                             <div className="text-[11px] text-slate-400 truncate max-w-[170px]" title={pair.name}>
@@ -3821,11 +3954,18 @@ Summary: ${sig.summary}`;
                         </div>
 
                         {/* Setup Preview */}
-                        <div className="p-2 rounded-lg bg-[#0c1424] border border-[#17253d] text-[10px] text-slate-300">
-                          <span className={isCaution ? 'text-amber-300 font-semibold' : 'text-purple-400 font-semibold'}>
-                            {isCaution ? 'Bias (C):' : 'Setup:'}
-                          </span>{' '}
-                          {liveSig.setup}
+                        <div className="p-2 rounded-lg bg-[#0c1424] border border-[#17253d] text-[10px] text-slate-300 space-y-0.5">
+                          <div>
+                            <span className={isCaution ? 'text-amber-300 font-semibold' : 'text-purple-400 font-semibold'}>
+                              {isCaution ? `Bias (${liveSig.signalTimeframe}):` : `${liveSig.signalTimeframe} Setup:`}
+                            </span>{' '}
+                            {liveSig.setup}
+                          </div>
+                          {liveSig.currencyEdgeNote && (
+                            <div className="text-[9px] text-teal-300/90 font-mono truncate" title={liveSig.currencyEdgeNote}>
+                              {liveSig.currencyEdgeNote}
+                            </div>
+                          )}
                         </div>
                       </div>
 
@@ -3835,6 +3975,9 @@ Summary: ${sig.summary}`;
                           type="button"
                           onClick={() => {
                             setSelectedStock(pair);
+                            if (autoBestTfPerPair && liveSig.signalTimeframe) {
+                              setTimeframe(liveSig.signalTimeframe as Timeframe);
+                            }
                             fetchStockAnalysis(pair);
                             const el = document.getElementById('primary-trading-chart');
                             if (el) el.scrollIntoView({ behavior: 'smooth' });
@@ -3940,10 +4083,10 @@ Summary: ${sig.summary}`;
                                   : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
                               }`}
                             >
-                              {liveSig.action} {liveSig.score}%{isCaution ? ' · C' : ''}
+                              {liveSig.action} {liveSig.score}% · {liveSig.signalTimeframe}{isCaution ? ' · C' : ''}
                             </span>
                           </td>
-                          <td className="py-2.5 px-3 text-slate-300 text-[11px] truncate max-w-[200px]">
+                          <td className="py-2.5 px-3 text-slate-300 text-[11px] truncate max-w-[200px]" title={liveSig.currencyEdgeNote || liveSig.setup}>
                             {liveSig.setup}
                           </td>
                           <td className="py-2.5 px-3 text-center">
@@ -3951,6 +4094,9 @@ Summary: ${sig.summary}`;
                               type="button"
                               onClick={() => {
                                 setSelectedStock(pair);
+                                if (autoBestTfPerPair && liveSig.signalTimeframe) {
+                                  setTimeframe(liveSig.signalTimeframe as Timeframe);
+                                }
                                 fetchStockAnalysis(pair);
                                 const el = document.getElementById('primary-trading-chart');
                                 if (el) el.scrollIntoView({ behavior: 'smooth' });
@@ -4349,14 +4495,20 @@ Summary: ${sig.summary}`;
             {/* Compact Single-Row Workbench Bar */}
             <div className="flex flex-wrap items-center justify-between gap-2 p-1.5 rounded-2xl bg-[#0c1322] border border-[#18253b]">
               <div className="flex items-center gap-1 overflow-x-auto scrollbar-none min-w-0">
-                {(
-                  [
-                    { id: 'paper', label: 'Paper Terminal', icon: Zap },
-                    { id: 'pine-studio', label: 'Pine AI', icon: Code2 },
-                    { id: 'orderflow', label: 'Order Flow', icon: Layers },
-                    { id: 'barchart', label: 'Barchart', icon: BarChart3 },
-                    { id: 'journal', label: 'Journal', icon: Award },
-                  ] as Array<{ id: WorkbenchToolId; label: string; icon: React.ElementType }>
+                {(experienceMode === 'focused'
+                  ? ([
+                      { id: 'paper', label: 'Paper Terminal', icon: Zap },
+                      { id: 'risk-calc', label: 'Lot & Risk Calc', icon: ScaleIcon },
+                      { id: 'calendar', label: 'Economic Calendar', icon: Clock },
+                      { id: 'journal', label: 'Journal', icon: Award },
+                    ] as Array<{ id: WorkbenchToolId; label: string; icon: React.ElementType }>)
+                  : ([
+                      { id: 'paper', label: 'Paper Terminal', icon: Zap },
+                      { id: 'pine-studio', label: 'Pine AI', icon: Code2 },
+                      { id: 'orderflow', label: 'Order Flow', icon: Layers },
+                      { id: 'barchart', label: 'Barchart', icon: BarChart3 },
+                      { id: 'journal', label: 'Journal', icon: Award },
+                    ] as Array<{ id: WorkbenchToolId; label: string; icon: React.ElementType }>)
                 ).map((tab) => {
                   const Icon = tab.icon;
                   const isActive = bottomTab === tab.id;
@@ -4380,20 +4532,22 @@ Summary: ${sig.summary}`;
                   );
                 })}
 
-                {!['paper', 'pine-studio', 'orderflow', 'barchart', 'journal'].includes(bottomTab) && (() => {
-                  const activeMeta = TRADING_TOOL_META_MAP[bottomTab];
-                  const ActiveIcon = activeMeta?.icon || Layers;
-                  return (
-                    <button
-                      type="button"
-                      onClick={() => setShowToolsHub((v) => !v)}
-                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-[#0df2c9]/15 text-[#0df2c9] border border-[#0df2c9]/40 cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      <ActiveIcon className="w-3.5 h-3.5" />
-                      <span>{activeMeta?.shortLabel || bottomTab}</span>
-                    </button>
-                  );
-                })()}
+                {experienceMode === 'pro' &&
+                  !['paper', 'pine-studio', 'orderflow', 'barchart', 'journal'].includes(bottomTab) &&
+                  (() => {
+                    const activeMeta = TRADING_TOOL_META_MAP[bottomTab];
+                    const ActiveIcon = activeMeta?.icon || Layers;
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => setShowToolsHub((v) => !v)}
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-[#0df2c9]/15 text-[#0df2c9] border border-[#0df2c9]/40 cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <ActiveIcon className="w-3.5 h-3.5" />
+                        <span>{activeMeta?.shortLabel || bottomTab}</span>
+                      </button>
+                    );
+                  })()}
               </div>
 
               <div className="flex items-center gap-3 shrink-0 pr-1">
@@ -4401,24 +4555,35 @@ Summary: ${sig.summary}`;
                   {selectedStock.ticker} <span aria-hidden="true">·</span> {timeframe}
                 </span>
 
-                <button
-                  type="button"
-                  onClick={() => setShowToolsHub((v) => !v)}
-                  aria-expanded={showToolsHub}
-                  className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                    showToolsHub
-                      ? 'bg-[#0df2c9] text-slate-950 border-[#0df2c9]'
-                      : 'bg-[#08101e] hover:bg-[#112038] text-slate-200 border-[#213352]'
-                  }`}
-                >
-                  <LayoutGrid className="w-3.5 h-3.5" />
-                  <span>All Tools (27)</span>
-                  <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showToolsHub ? 'rotate-180' : ''}`} />
-                </button>
+                {experienceMode === 'focused' ? (
+                  <button
+                    type="button"
+                    onClick={() => setExperienceMode('pro')}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-[#08101e] hover:bg-[#112038] text-[#0df2c9] border border-teal-500/35 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <LayoutGrid className="w-3.5 h-3.5" />
+                    <span>Unlock Pro Tools (27)</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setShowToolsHub((v) => !v)}
+                    aria-expanded={showToolsHub}
+                    className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                      showToolsHub
+                        ? 'bg-[#0df2c9] text-slate-950 border-[#0df2c9]'
+                        : 'bg-[#08101e] hover:bg-[#112038] text-slate-200 border-[#213352]'
+                    }`}
+                  >
+                    <LayoutGrid className="w-3.5 h-3.5" />
+                    <span>All Tools (27)</span>
+                    <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showToolsHub ? 'rotate-180' : ''}`} />
+                  </button>
+                )}
               </div>
             </div>
 
-            {showToolsHub && (
+            {experienceMode === 'pro' && showToolsHub && (
               <TradingToolsLauncherPanel
                 activeTool={bottomTab}
                 activeAsset={selectedStock.ticker}
@@ -4816,6 +4981,7 @@ Summary: ${sig.summary}`;
               pipSpread={selectedStock.pipSpread}
               activeTimeframe={timeframe}
               htfCandles={effectiveHtfCandles}
+              focusedMode={experienceMode === 'focused'}
               onSelectTimeframe={(tf) => {
                 setTimeframe(tf as Timeframe);
               }}
@@ -4851,6 +5017,12 @@ Summary: ${sig.summary}`;
                 candleTrigger: activeSignal.candleTrigger,
                 scorecardNote: activeSignal.scorecardNote,
                 spreadGuardNote: activeSignal.spreadGuardNote,
+                bestTimeframe: activeSignal.bestTimeframe,
+                bestTimeframeScore: activeSignal.bestTimeframeScore,
+                bestTimeframeGrade: activeSignal.bestTimeframeGrade,
+                bestTimeframeReason: activeSignal.bestTimeframeReason,
+                currencyEdgeNote: activeSignal.currencyEdgeNote,
+                pairProfileLabel: activeSignal.pairProfileLabel,
               }}
               onExecutePaperTrade={handleExecuteSignalToPaper}
               onOpenPriceAlert={(_target) => {

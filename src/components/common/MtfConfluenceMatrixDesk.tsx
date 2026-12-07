@@ -365,12 +365,12 @@ export const MtfConfluenceMatrixDesk: React.FC<MtfConfluenceMatrixDeskProps> = (
 
   const filteredData = useMemo(() => {
     const tfs: Array<{ key: 'h4' | 'h1' | 'm30' | 'm15' | 'm5' | 'm1'; tvKey: string }> = [
-      { key: 'h4', tvKey: '4H' },
-      { key: 'h1', tvKey: '1H' },
-      { key: 'm30', tvKey: '30M' },
-      { key: 'm15', tvKey: '15M' },
-      { key: 'm5', tvKey: '5M' },
-      { key: 'm1', tvKey: '1M' },
+      { key: 'h4', tvKey: '240' },
+      { key: 'h1', tvKey: '60' },
+      { key: 'm30', tvKey: '30' },
+      { key: 'm15', tvKey: '15' },
+      { key: 'm5', tvKey: '5' },
+      { key: 'm1', tvKey: '1' },
     ];
 
     return ALL_MTF_DATA.map((row) => {
@@ -391,13 +391,15 @@ export const MtfConfluenceMatrixDesk: React.FC<MtfConfluenceMatrixDeskProps> = (
           (q.rsi !== undefined ? (q.rsi - 50) / 50 : undefined) ??
           (q.changePercent ?? 0) * 0.15;
 
+        const effEma20 = tfData?.ema20 ?? q.ema20;
+        const effEma50 = tfData?.ema50 ?? q.ema50;
         const isBull =
           score > 0.03
             ? true
             : score < -0.03
             ? false
-            : q.ema20 && q.ema50
-            ? q.ema20 >= q.ema50
+            : effEma20 && effEma50
+            ? effEma20 >= effEma50
             : row[tf.key] === 'BULLISH';
         biases[tf.key] = isBull ? 'BULLISH' : 'BEARISH';
         if (isBull) bullCount += 1;

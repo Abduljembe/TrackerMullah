@@ -44,7 +44,13 @@ import { ChartReplayTrainerDesk } from '../common/ChartReplayTrainerDesk.tsx';
 import { LiveBrokerBridgeCard } from '../common/LiveBrokerBridgeCard.tsx';
 import { MonteCarloPropSimulator } from '../common/MonteCarloPropSimulator.tsx';
 import { Candle, generateCandles } from '../../utils/stockCandles.ts';
-import { useTradingViewQuotes, lookupTradingViewQuote, resolveTradingViewPrice } from '../../utils/tradingViewSync.ts';
+import {
+  extractMacroCorrelationContext,
+  useTradingViewQuotes,
+  lookupTradingViewQuote,
+  resolveTradingViewPrice,
+} from '../../utils/tradingViewSync.ts';
+import { computeCurrencyStrengthFromQuotes, findBestPairSignal } from '../../utils/signalEngine.ts';
 
 type SuiteTab =
   | 'all'
@@ -278,7 +284,7 @@ export const ForexPowerSuiteView: React.FC = () => {
     })).filter((cat) => cat.tools.length > 0);
   }, [quantQuery]);
 
-  // Compute live price & signal metrics dynamically
+  // Compute live price, currency strength & pair-specific best signal dynamically
   const activeQuote = lookupTradingViewQuote(liveQuotes, selectedAsset);
   const isGold = selectedAsset.includes('XAU') || selectedAsset.includes('GOLD');
   const isJpy = selectedAsset.includes('JPY');
@@ -292,38 +298,53 @@ export const ForexPowerSuiteView: React.FC = () => {
     ? 159.86
     : 1.0963;
   const currentPrice = resolveTradingViewPrice(liveQuotes, selectedAsset, fallbackPrice);
-  const atr = activeQuote?.atr || (isGold ? 18.5 : isIndex ? 140 : isJpy ? 0.95 : 0.0065);
-  const isBullish = activeQuote?.rsi ? activeQuote.rsi > 48 : true;
-  const action = isBullish ? 'STRONG BUY' : 'STRONG SELL';
 
-  const sl = Number(
-    (isBullish ? currentPrice - atr * 1.5 : currentPrice + atr * 1.5).toFixed(isJpy ? 3 : isGold || isIndex ? 2 : 5)
-  );
-  const tp1 = Number(
-    (isBullish ? currentPrice + atr * 2.0 : currentPrice - atr * 2.0).toFixed(isJpy ? 3 : isGold || isIndex ? 2 : 5)
-  );
-  const tp2 = Number(
-    (isBullish ? currentPrice + atr * 3.5 : currentPrice - atr * 3.5).toFixed(isJpy ? 3 : isGold || isIndex ? 2 : 5)
-  );
+  const suiteDynamicSignal = useMemo(() => {
+    const macroBase = extractMacroCorrelationContext(liveQuotes);
+    const currencyStrengths = computeCurrencyStrengthFromQuotes(liveQuotes, '1H');
+    const cleanSym = selectedAsset.replace('/', '').toUpperCase();
+    const market = isGold
+      ? 'METALS'
+      : isIndex
+      ? 'INDICES'
+      : 'FOREX';
 
-  const zoneSpread = atr * 0.25;
-  const entryMin = (currentPrice - zoneSpread).toFixed(isJpy ? 2 : isGold || isIndex ? 2 : 4);
-  const entryMax = (currentPrice + zoneSpread).toFixed(isJpy ? 2 : isGold || isIndex ? 2 : 4);
+    const best = findBestPairSignal({
+      symbol: cleanSym,
+      spotPrice: currentPrice,
+      quote: activeQuote,
+      market,
+      macroContext: { ...(macroBase || {}), currencyStrengths },
+      htfCandles: suiteLiveCandles && suiteLiveCandles.length >= 26 ? { '15m': suiteLiveCandles } : undefined,
+    });
+    const sig = best.bestSignal;
+    const confluences = [
+      sig.pairProfileLabel,
+      sig.currencyEdgeNote,
+      sig.htfSummary,
+      sig.macroNote,
+      sig.setupLabel,
+    ]
+      .filter(Boolean)
+      .join(' · ');
 
-  const dynamicSignalPayload = {
-    symbol: selectedAsset,
-    action: action as any,
-    timeframe: 'M5' as const,
-    price: currentPrice,
-    entryZone: `${entryMin} - ${entryMax}`,
-    sl,
-    tp1,
-    tp2,
-    rr: '1:2.4',
-    score: activeQuote?.rsi ? Math.min(96, Math.max(72, Math.round(52 + Math.abs(activeQuote.rsi - 50) * 1.5))) : 88,
-    grade: 'A+ PRIME SCALP',
-    confluences: '5/5 Institutional Confluences: Live Scanner Feed + ADR Volatility Check + Camarilla Confluence + Smart Money Order Flow',
-  };
+    return {
+      symbol: selectedAsset,
+      action: sig.action,
+      timeframe: sig.timeframeLabel,
+      price: currentPrice,
+      entryZone: sig.entryZone,
+      sl: sig.sl,
+      tp1: sig.tp1,
+      tp2: sig.tp2,
+      rr: sig.riskReward,
+      score: sig.confidenceScore,
+      grade: sig.isTradeable ? `Grade ${sig.signalGrade} · ${sig.timeframeLabel}` : `Grade C Bias · ${sig.timeframeLabel}`,
+      confluences: confluences || sig.setupLabel,
+    };
+  }, [liveQuotes, selectedAsset, currentPrice, activeQuote, isGold, isIndex, suiteLiveCandles]);
+
+  const dynamicSignalPayload = suiteDynamicSignal;
 
   const handlePairSelect = (pair: string) => {
     setSelectedAsset(pair);

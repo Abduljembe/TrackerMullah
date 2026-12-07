@@ -39,6 +39,7 @@ import {
   AUTO_SIGNAL_PAPER_TOGGLE_EVENT,
   CloseReason,
 } from '../../utils/paperTradeManager.ts';
+import { apiFetch } from '../../utils/apiClient.ts';
 
 let paperDeskUidCounter = 0;
 function nextPaperDeskUid(prefix: string): string {
@@ -416,7 +417,7 @@ export const PaperTradingDesk: React.FC<PaperTradingDeskProps> = ({
     setTimeout(() => setExecutionSlip(null), 5000);
 
     // Synchronize asynchronously with server MT5 webhook bridge
-    fetch('/api/ea/open-trade', {
+    apiFetch('/api/ea/open-trade', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

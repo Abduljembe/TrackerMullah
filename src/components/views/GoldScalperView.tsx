@@ -52,6 +52,7 @@ import { useTradingViewQuotes, lookupTradingViewQuote } from '../../utils/tradin
 import { getMarketSession } from '../../utils/marketHours.ts';
 import { MAX_RISK_REWARD, getTimeframeProfile, resolveQuoteForTimeframe, evaluateDirectionalConfluence } from '../../utils/signalEngine.ts';
 import { BotLiveChart } from '../trading/BotLiveChart.tsx';
+import { apiFetch } from '../../utils/apiClient.ts';
 
 // =========================================================================
 // TRADINGVIEW GOLD CHART ADVANCED EMBED
@@ -570,7 +571,7 @@ export const GoldScalperView: React.FC = () => {
       playAlertTone('order');
 
       // Dispatch order to backend MT5 WebRequest queue so real MT5 terminal executes it!
-      fetch('/api/ea/queue-order', {
+      apiFetch('/api/ea/queue-order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -632,7 +633,7 @@ export const GoldScalperView: React.FC = () => {
 
     // Synchronize to backend queue for MT5 / broker terminal
     try {
-      const res = await fetch('/api/ea/queue-order', {
+      const res = await apiFetch('/api/ea/queue-order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -679,7 +680,7 @@ export const GoldScalperView: React.FC = () => {
   const handleCloseAllPositions = (reason?: string) => {
     if (positions.length === 0) return;
 
-    fetch('/api/ea/close-all', { method: 'POST' }).catch(() => {});
+    apiFetch('/api/ea/close-all', { method: 'POST' }).catch(() => {});
 
     const bookedProfit = basketProfit;
     setBroker((prev) => {
@@ -709,7 +710,7 @@ export const GoldScalperView: React.FC = () => {
     const target = positions.find((p) => p.ticket === ticket);
     if (!target) return;
 
-    fetch('/api/ea/queue-order', {
+    apiFetch('/api/ea/queue-order', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: 'CLOSE', ticket }),
@@ -838,7 +839,7 @@ export const GoldScalperView: React.FC = () => {
 
         // Resilient Fallback: Connect via Gateway Bridge (bypasses iframe origin / Cloudflare blocks)
         try {
-          const res = await fetch('/api/ea/deriv/verify', {
+          const res = await apiFetch('/api/ea/deriv/verify', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -903,7 +904,7 @@ export const GoldScalperView: React.FC = () => {
         };
 
         try {
-          await fetch('/api/ea/broker/connect', {
+          await apiFetch('/api/ea/broker/connect', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -942,7 +943,7 @@ export const GoldScalperView: React.FC = () => {
         return;
       }
 
-      const res = await fetch('/api/ea/broker/connect', {
+      const res = await apiFetch('/api/ea/broker/connect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -999,7 +1000,7 @@ export const GoldScalperView: React.FC = () => {
     try {
       // If Deriv, attempt live sync via gateway
       if (broker.brokerName.toLowerCase().includes('deriv')) {
-        const res = await fetch('/api/ea/broker/sync', {
+        const res = await apiFetch('/api/ea/broker/sync', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1016,7 +1017,7 @@ export const GoldScalperView: React.FC = () => {
       }
 
       // If MT5 broker, call /api/ea/broker/sync
-      const res = await fetch('/api/ea/broker/sync', {
+      const res = await apiFetch('/api/ea/broker/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1037,7 +1038,7 @@ export const GoldScalperView: React.FC = () => {
   // Disconnect Real Broker Cleanly
   const handleDisconnectBroker = async () => {
     try {
-      await fetch('/api/ea/broker/disconnect', { method: 'POST' });
+      await apiFetch('/api/ea/broker/disconnect', { method: 'POST' });
     } catch {}
     setBroker(null);
     localStorage.removeItem('njia_gold_scalper_broker');
@@ -1049,7 +1050,7 @@ export const GoldScalperView: React.FC = () => {
     if (isBotRunning) {
       sessionGoldBotRunning = false;
       setIsBotRunning(false);
-      fetch('/api/ea/control', {
+      apiFetch('/api/ea/control', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'STOP' }),
@@ -1058,7 +1059,7 @@ export const GoldScalperView: React.FC = () => {
     } else {
       sessionGoldBotRunning = true;
       setIsBotRunning(true);
-      fetch('/api/ea/control', {
+      apiFetch('/api/ea/control', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'START' }),

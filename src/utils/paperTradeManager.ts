@@ -4,6 +4,7 @@ import { emitPaperPositionsUpdated } from './portfolioGuard.ts';
 import { syncRealizedTradePnlToProp, evaluatePropTradeBlock } from './propGuardian.ts';
 import { scheduleTradingCloudPush } from './tradingCloudSync.ts';
 import { executeBrokerOrder, isBrokerMirrorEnabled } from './brokerBridge.ts';
+import { apiFetch } from './apiClient.ts';
 
 export const PAPER_TRADE_ALERT_EVENT = 'njia-paper-trade-auto-event';
 export const MULLAH_PROACTIVE_ALERT_EVENT = 'mullah-proactive-speak';
@@ -304,7 +305,7 @@ export function executePaperMarketOrder(params: {
     return { ok: false, error: 'Failed to persist paper position locally.' };
   }
 
-  fetch('/api/ea/open-trade', {
+  apiFetch('/api/ea/open-trade', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
