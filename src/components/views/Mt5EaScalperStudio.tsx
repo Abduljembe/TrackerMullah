@@ -1370,7 +1370,7 @@ export const Mt5EaScalperStudio: React.FC = () => {
           type: computed.direction,
           score: computed.confidenceScore,
           grade: !computed.isTradeable
-            ? `WAIT (${newTf} FILTERED)`
+            ? `C ${newTf} EARLY BIAS`
             : computed.confidenceScore >= 88 && computed.htfAligned
             ? `A+ ${newTf} SNIPER`
             : computed.confidenceScore >= 80 && computed.htfAligned

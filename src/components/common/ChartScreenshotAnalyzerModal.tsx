@@ -133,7 +133,7 @@ function buildClientFallbackAnalysis(
     timeframeHorizon: tfProfile.category,
     currentPrice: basePrice.toFixed(dec),
     trend: isBuy ? 'Bullish' : 'Bearish',
-    action: computed.action === 'NEUTRAL' ? 'WAIT / NEUTRAL' : computed.action,
+    action: computed.action === 'NEUTRAL' ? computed.direction : computed.action,
     confidenceScore: computed.confidenceScore,
     setupType: computed.setupLabel,
     entryZone: computed.entryZone,

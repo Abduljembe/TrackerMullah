@@ -144,7 +144,7 @@ export const TelegramSignalDispatcher: React.FC<TelegramSignalDispatcherProps> =
   const formattedMessage = `⚡️ *MULLAHTRACKER INSTITUTIONAL SIGNAL* ⚡️
 ━━━━━━━━━━━━━━━━━━
 🎯 *ASSET:* #${signal.symbol.replace('/', '')} (${signal.timeframe})
-📊 *DIRECTION:* ${signal.action === 'NEUTRAL' ? '⏸ NO SIGNAL (NEUTRAL / WAIT)' : `${signal.action.includes('BUY') ? '🟢 ' : '🔴 '}${signal.action}`}
+📊 *DIRECTION:* ${signal.action === 'NEUTRAL' ? '⚡ EARLY BIAS' : `${signal.action.includes('BUY') ? '🟢 ' : '🔴 '}${signal.action}`}
 🏆 *CONFLUENCE SCORE:* ${signal.score}% (${signal.grade})
 
 📍 *ENTRY ZONE:* \`${signal.entryZone}\`
