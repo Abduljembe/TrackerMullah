@@ -18,6 +18,7 @@ import {
   verifyFirebaseJwtWithCerts,
   timingSafeSecretMatch,
 } from '../server/middleware/security.ts';
+import { SignalOutcomeGrader } from '../server/services/signalOutcomeGrader.ts';
 
 function buildTrendingCandles(direction: 'up' | 'down', startPrice = 1.1, count = 60): SignalCandleInput[] {
   const candles: SignalCandleInput[] = [];
@@ -439,4 +440,134 @@ test('findBestPairSignal picks the highest-probability aligned timeframe over ch
   const h1Row = result.timeframeComparison.find((row) => row.timeframe === '1H');
   assert.ok(h1Row && m15Row && h1Row.rankScore > m15Row.rankScore);
 });
+
+test('SignalOutcomeGrader ignores fallback quotes, protects TP1 with breakeven, and aggregates leaderboard metrics', () => {
+  const grader = new SignalOutcomeGrader(null);
+  const t0 = 1_800_000_000_000;
+
+  // Register a BUY setup and verify geometry validation rejects bad inputs
+  assert.equal(
+    grader.registerSignal({
+      symbol: 'EUR/USD',
+      market: 'FOREX',
+      timeframe: '1H',
+      source: 'RADAR',
+      direction: 'BUY',
+      action: 'BUY',
+      entryPrice: 1.1,
+      sl: 1.11, // Invalid SL above entry for BUY
+      tp1: 1.12,
+      tp2: 1.13,
+      riskReward: '1:3.0',
+      confidenceScore: 84,
+      nowMs: t0,
+    }),
+    null
+  );
+
+  const goldSig = grader.registerSignal({
+    symbol: 'XAU/USD',
+    market: 'METALS',
+    timeframe: '1H',
+    source: 'RADAR',
+    direction: 'BUY',
+    action: 'STRONG BUY',
+    signalGrade: 'A+',
+    entryPrice: 3600,
+    sl: 3580,
+    tp1: 3624,
+    tp2: 3650,
+    riskReward: '1:2.5',
+    confidenceScore: 89,
+    nowMs: t0,
+  });
+  assert.ok(goldSig);
+
+  const eurusdSig = grader.registerSignal({
+    symbol: 'EUR/USD',
+    market: 'FOREX',
+    timeframe: '15m',
+    source: 'RADAR',
+    direction: 'SELL',
+    action: 'SELL',
+    signalGrade: 'A',
+    entryPrice: 1.1,
+    sl: 1.105,
+    tp1: 1.094,
+    tp2: 1.088,
+    riskReward: '1:2.4',
+    confidenceScore: 82,
+    nowMs: t0,
+  });
+  assert.ok(eurusdSig);
+
+  // Fallback quotes MUST NOT resolve TP/SL outcomes
+  const fallbackPass = grader.gradeAgainstQuotes(
+    {
+      XAUUSD: { price: 3660, isFallback: true },
+      EURUSD: { price: 1.11, isFallback: true },
+    },
+    { nowMs: t0 + 60_000 }
+  );
+  assert.equal(fallbackPass.gradedCount, 0);
+
+  // Live ticks: XAUUSD hits TP1, EURUSD stops out
+  const livePass1 = grader.gradeAgainstQuotes(
+    {
+      XAUUSD: { price: 3625, isFallback: false },
+      EURUSD: { price: 1.106, isFallback: false },
+    },
+    { nowMs: t0 + 120_000 }
+  );
+  assert.equal(livePass1.gradedCount, 2);
+  const afterPass1 = grader.getRecords();
+  assert.equal(afterPass1.find((r) => r.symbol === 'XAU/USD')?.status, 'TP1_HIT');
+  assert.equal(afterPass1.find((r) => r.symbol === 'EUR/USD')?.status, 'STOPPED_OUT');
+
+  // Pullback to entry on XAUUSD after TP1_HIT triggers auto-breakeven partial win instead of -1R loss
+  grader.gradeAgainstQuotes(
+    {
+      XAUUSD: { price: 3599, isFallback: false },
+    },
+    { nowMs: t0 + 180_000 }
+  );
+  const afterBe = grader.getRecords().find((r) => r.symbol === 'XAU/USD');
+  assert.equal(afterBe?.status, 'TP1_HIT');
+  assert.ok((afterBe?.realizedR || 0) > 0);
+
+  const board = grader.getLeaderboard();
+  assert.equal(board.summary.wins, 1);
+  assert.equal(board.summary.losses, 1);
+  assert.equal(board.summary.winRate, 50);
+  assert.ok(board.summary.profitFactor > 0);
+  assert.equal(board.byPair.length, 2);
+});
+
+test('computeTimeframeSignalLevels downgrades fallback quotes without real OHLCV to Grade C EARLY_BIAS', () => {
+  clearSignalStabilityCache();
+  const res = computeTimeframeSignalLevels({
+    symbol: 'EURUSD',
+    spotPrice: 1.096,
+    timeframe: '1H',
+    quote: {
+      price: 1.096,
+      changePercent: 0.65,
+      recommendAll: 0.85,
+      recommendMa: 0.9,
+      recommendOther: 0.75,
+      adx: 34,
+      rsi: 64,
+      isFallback: true,
+    },
+    market: 'FOREX',
+    disableStability: true,
+  });
+
+  assert.equal(res.feedStatus, 'FALLBACK');
+  assert.equal(res.isTradeable, false);
+  assert.equal(res.signalGrade, 'C');
+  assert.equal(res.signalTier, 'EARLY_BIAS');
+  assert.ok(res.feedWarning && res.feedWarning.toLowerCase().includes('fallback'));
+});
+
 

@@ -1552,6 +1552,8 @@ export interface ComputedSignalLevels {
   candleTrigger?: string;
   scorecardNote?: string;
   spreadGuardNote?: string;
+  feedStatus?: 'LIVE' | 'FALLBACK' | 'OHLCV';
+  feedWarning?: string;
   computedIndicators?: {
     rsi?: number;
     macd?: number;
@@ -2145,6 +2147,14 @@ export function computeTimeframeSignalLevels(params: {
   let finalWaitReason = evalRes.waitReason;
   let finalSetupLabel = evalRes.setupLabel;
   let spreadGuardNote: string | undefined;
+  const hasRealOhlcvCandles = Boolean(Array.isArray(candles) && candles.length >= 26);
+  const isFallbackFeed = Boolean(quote?.isFallback === true && !hasRealOhlcvCandles);
+  const feedStatus: 'LIVE' | 'FALLBACK' | 'OHLCV' = isFallbackFeed
+    ? 'FALLBACK'
+    : hasRealOhlcvCandles
+    ? 'OHLCV'
+    : 'LIVE';
+  let feedWarning: string | undefined;
 
   const isAlreadyLocked = Boolean(activeLockRecord && activeLockRecord.entryPrice !== undefined);
   const spreadBlockLimit = isAlreadyLocked ? maxAllowedSpreadPct + 10 : maxAllowedSpreadPct;
@@ -2162,6 +2172,19 @@ export function computeTimeframeSignalLevels(params: {
       spreadGuardNote = `Spread Caution (${pctRounded}% of TP1)`;
     } else {
       spreadGuardNote = `Spread ${pctRounded}% of TP1 (OK)`;
+    }
+  }
+
+  if (isFallbackFeed) {
+    feedWarning = 'Fallback/cached quote — live TradingView tick stream required for confirmed execution.';
+    if (!preferredDirection) {
+      finalIsTradeable = false;
+      finalAction = direction;
+      finalGrade = 'C';
+      finalTier = 'EARLY_BIAS';
+      executionMode = 'WAIT_FOR_CONFIRMATION';
+      finalWaitReason = 'Cached/Fallback quote detected — wait for live TradingView stream before entering.';
+      finalSetupLabel = `${tf.label} Early ${direction} Bias (Fallback Feed)`;
     }
   }
 
@@ -2259,6 +2282,8 @@ export function computeTimeframeSignalLevels(params: {
     candleTrigger: evalRes.candleTrigger,
     scorecardNote: evalRes.scorecardNote,
     spreadGuardNote,
+    feedStatus,
+    feedWarning,
     computedIndicators: evalRes.computedIndicators,
   };
 }

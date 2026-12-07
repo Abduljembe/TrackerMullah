@@ -339,6 +339,9 @@ export const ForexPowerSuiteView: React.FC = () => {
       tp2: sig.tp2,
       rr: sig.riskReward,
       score: sig.confidenceScore,
+      signalGrade: sig.signalGrade,
+      isTradeable: sig.isTradeable,
+      feedStatus: sig.feedStatus || (activeQuote && activeQuote.isFallback !== true ? 'LIVE' : 'FALLBACK'),
       grade: sig.isTradeable ? `Grade ${sig.signalGrade} · ${sig.timeframeLabel}` : `Grade C Bias · ${sig.timeframeLabel}`,
       confluences: confluences || sig.setupLabel,
     };
@@ -510,7 +513,19 @@ export const ForexPowerSuiteView: React.FC = () => {
             })()}
         </div>
 
-        <div className="flex items-center gap-3 shrink-0 pr-1">
+        <div className="flex items-center gap-2 shrink-0 pr-1">
+          <span
+            className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border hidden md:inline whitespace-nowrap ${
+              suiteDynamicSignal.feedStatus === 'FALLBACK'
+                ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                : 'bg-teal-500/15 text-[#0df2c9] border-teal-500/35'
+            }`}
+          >
+            {suiteDynamicSignal.feedStatus === 'FALLBACK' ? 'FALLBACK FEED' : 'TV LIVE'}
+          </span>
+          <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded border bg-[#08101e] border-[#1f3356] text-cyan-300 hidden lg:inline whitespace-nowrap">
+            {suiteDynamicSignal.action} · {suiteDynamicSignal.grade} ({suiteDynamicSignal.score}%)
+          </span>
           <span className="text-xs font-mono text-slate-400 hidden sm:inline whitespace-nowrap">
             {selectedAsset} <span aria-hidden="true">·</span> {currentPrice.toFixed(isJpy ? 3 : isGold || isIndex ? 2 : 5)}
           </span>

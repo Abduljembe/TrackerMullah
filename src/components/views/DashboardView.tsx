@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { useFinance } from '../../context/FinanceContext.tsx';
 import { MorningBriefingCard } from '../common/MorningBriefingCard.tsx';
+import { TopSetupsCommandCard } from '../common/TopSetupsCommandCard.tsx';
 import { WealthProfitBridgeCard } from '../common/WealthProfitBridgeCard.tsx';
 
 export const DashboardView: React.FC = () => {
@@ -97,6 +98,9 @@ export const DashboardView: React.FC = () => {
     <div className="space-y-6">
       {/* Executive Morning Briefing Cockpit */}
       <MorningBriefingCard />
+
+      {/* Today's Top Cross-Market Setups Command Center */}
+      <TopSetupsCommandCard />
 
       {/* Top Smart Intelligence Banner: Safe to Spend, M-Pesa, Currency Converter, & Badges */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">

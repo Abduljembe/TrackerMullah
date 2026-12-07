@@ -1,8 +1,9 @@
 import { LiveTvQuote, lookupTradingViewQuote } from './tradingViewSync.ts';
 import { scheduleTradingCloudPush } from './tradingCloudSync.ts';
+import { apiFetch } from './apiClient.ts';
 
-export type TrackedSignalStatus = 'ACTIVE' | 'TP1_HIT' | 'TP2_HIT' | 'STOPPED_OUT';
-export type TrackedSignalSource = 'RADAR' | 'EA_SCANNER' | 'BOT_STUDIO' | 'MANUAL';
+export type TrackedSignalStatus = 'ACTIVE' | 'TP1_HIT' | 'TP2_HIT' | 'STOPPED_OUT' | 'EXPIRED';
+export type TrackedSignalSource = 'AUTO_GRADER' | 'RADAR' | 'EA_SCANNER' | 'BOT_STUDIO' | 'MANUAL';
 
 export interface TrackedSignalRecord {
   id: string;
@@ -127,6 +128,13 @@ export function recordTrackedSignal(input: {
   };
 
   saveTrackedSignals([record, ...list]);
+  if (typeof window !== 'undefined') {
+    apiFetch('/api/signals/track', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(record),
+    }).catch(() => {});
+  }
   return record;
 }
 
@@ -142,12 +150,12 @@ export function evaluateTrackedSignalsAgainstQuotes(
   const alertsToEmit: SignalHitAlertDetail[] = [];
 
   const updated = list.map((rec) => {
-    if (rec.status === 'TP2_HIT' || rec.status === 'STOPPED_OUT') {
+    if (rec.status === 'TP2_HIT' || rec.status === 'STOPPED_OUT' || rec.status === 'EXPIRED') {
       return rec;
     }
 
     const q = lookupTradingViewQuote(quotes, rec.symbol);
-    if (!q || !(q.price > 0)) return rec;
+    if (!q || q.isFallback === true || !(q.price > 0)) return rec;
 
     const live = q.price;
     const riskDist = Math.abs(rec.entryPrice - rec.sl);
@@ -467,3 +475,71 @@ export function computeSymbolScorecardEdge(
     note: `Scorecard ${tag}${tfTxt}: ${winRate}% WR / ${avgR >= 0 ? '+' : ''}${avgR}R (${sample.length} trades, ${signTxt})`,
   };
 }
+
+export interface ServerLeaderboardPairRow {
+  symbol: string;
+  market: string;
+  wins: number;
+  losses: number;
+  active: number;
+  winRate: number;
+  totalR: number;
+  avgR: number;
+  profitFactor: number;
+  bestTimeframe: string;
+}
+
+export interface ServerLeaderboardPayload {
+  updatedAt: string;
+  summary: {
+    totalSignals: number;
+    activeCount: number;
+    resolvedCount: number;
+    wins: number;
+    losses: number;
+    tp2Hits: number;
+    expiredCount: number;
+    winRate: number;
+    tp2HitRate: number;
+    totalR: number;
+    avgR: number;
+    profitFactor: number;
+  };
+  byPair: ServerLeaderboardPairRow[];
+  byTimeframe: Array<{
+    timeframe: string;
+    wins: number;
+    losses: number;
+    active: number;
+    winRate: number | null;
+    totalR: number;
+  }>;
+  bySession: Array<{
+    sessionName: string;
+    wins: number;
+    losses: number;
+    winRate: number | null;
+    totalR: number;
+  }>;
+  recentSignals: Array<TrackedSignalRecord & { signalGrade?: string; sessionName?: string; setupLabel?: string }>;
+  feedHealth: {
+    liveQuotesCount: number;
+    fallbackQuotesCount: number;
+    lastScanAt: string | null;
+    lastGradedAt: string | null;
+  };
+}
+
+export async function fetchServerSignalLeaderboard(): Promise<ServerLeaderboardPayload | null> {
+  if (typeof window === 'undefined') return null;
+  try {
+    const resp = await fetch('/api/signals/leaderboard', { cache: 'no-store' });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    if (!data?.success) return null;
+    return data as ServerLeaderboardPayload;
+  } catch {
+    return null;
+  }
+}
+

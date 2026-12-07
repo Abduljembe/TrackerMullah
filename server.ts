@@ -12,6 +12,7 @@ const webpush = require('web-push') as typeof webpushTypes;
 import dotenv from 'dotenv';
 import {
   MAX_RISK_REWARD,
+  computeCurrencyStrengthFromQuotes,
   getTimeframeProfile,
   computeTimeframeSignalLevels,
   clampRiskRewardRatio,
@@ -22,8 +23,9 @@ import {
   type NewsHazardInput,
 } from './src/utils/signalEngine.ts';
 import { compileAndRunPineScript } from './src/utils/pineScriptEngine.ts';
-import { corsMiddleware, requireApiAuth, timingSafeSecretMatch } from './server/middleware/security.ts';
+import { corsMiddleware, requireApiAuth, timingSafeSecretMatch, type AuthenticatedRequest } from './server/middleware/security.ts';
 import { createBrokerRouter } from './server/routes/brokerRoutes.ts';
+import { serverSignalGrader } from './server/services/signalOutcomeGrader.ts';
 
 dotenv.config();
 
@@ -666,6 +668,7 @@ function extractServerMacroContext(quotes: Record<string, TradingViewQuote>): Ma
     dxyRecAll: typeof dxy?.recommendAll === 'number' ? dxy.recommendAll : undefined,
     us10yChangePercent: typeof us10y?.changePercent === 'number' ? us10y.changePercent : undefined,
     us10yRecAll: typeof us10y?.recommendAll === 'number' ? us10y.recommendAll : undefined,
+    currencyStrengths: computeCurrencyStrengthFromQuotes(quotes, '1H'),
   };
 }
 
@@ -2855,7 +2858,82 @@ app.get('/api/ea/daemon-status', (_req, res) => {
     activePositionsCount: botState.activePositions.length,
     closedTrades: daemonClosedTrades.slice(0, 30),
     dailyStats: botState.dailyStats,
+    signalLeaderboardSummary: serverSignalGrader.getLeaderboard().summary,
   });
+});
+
+app.get('/api/signals/leaderboard', async (_req, res) => {
+  try {
+    const quotes = Object.keys(tvQuotesCache).length > 0 ? tvQuotesCache : await fetchLiveTradingViewQuotes();
+    if (quotes && Object.keys(quotes).length > 0) {
+      serverSignalGrader.gradeAgainstQuotes(quotes, { isMarketOpen: isServerMarketOpen });
+      serverSignalGrader.scanAndLogHighConvictionSetups(quotes, extractServerMacroContext(quotes), {
+        isMarketOpen: isServerMarketOpen,
+      });
+    }
+    return res.json({
+      success: true,
+      ...serverSignalGrader.getLeaderboard(),
+    });
+  } catch {
+    return res.status(500).json({ success: false, error: 'Failed to compute signal leaderboard' });
+  }
+});
+
+app.post('/api/signals/track', requireApiAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const symbol = typeof body.symbol === 'string' ? body.symbol.trim().toUpperCase() : '';
+    const direction = body.direction === 'SELL' ? 'SELL' : body.direction === 'BUY' ? 'BUY' : null;
+    const allowedMarkets = new Set(['FOREX', 'METALS', 'INDICES', 'CRYPTO', 'US', 'NSE', 'SYNTHETICS']);
+    const rawMarket = typeof body.market === 'string' ? body.market.trim().toUpperCase() : 'FOREX';
+    const market = (allowedMarkets.has(rawMarket) ? rawMarket : 'FOREX') as
+      | 'FOREX'
+      | 'METALS'
+      | 'INDICES'
+      | 'CRYPTO'
+      | 'US'
+      | 'NSE'
+      | 'SYNTHETICS';
+    const allowedSources = new Set(['RADAR', 'EA_SCANNER', 'BOT_STUDIO', 'MANUAL']);
+    const rawSource = typeof body.source === 'string' ? body.source.trim().toUpperCase() : 'RADAR';
+    const source = (allowedSources.has(rawSource) ? rawSource : 'RADAR') as
+      | 'RADAR'
+      | 'EA_SCANNER'
+      | 'BOT_STUDIO'
+      | 'MANUAL';
+
+    if (!symbol || !direction) {
+      return res.status(400).json({ success: false, error: 'Valid symbol and BUY/SELL direction are required' });
+    }
+
+    const registered = serverSignalGrader.registerSignal({
+      symbol,
+      market,
+      timeframe: typeof body.timeframe === 'string' ? body.timeframe : '1H',
+      source,
+      direction,
+      action: typeof body.action === 'string' ? body.action : direction,
+      signalGrade: typeof body.signalGrade === 'string' ? body.signalGrade : 'A',
+      pairProfileLabel: typeof body.pairProfileLabel === 'string' ? body.pairProfileLabel : undefined,
+      setupLabel: typeof body.setupLabel === 'string' ? body.setupLabel : undefined,
+      entryPrice: Number(body.entryPrice),
+      sl: Number(body.sl),
+      tp1: Number(body.tp1),
+      tp2: Number(body.tp2),
+      riskReward: typeof body.riskReward === 'string' ? body.riskReward : '1:2.0',
+      confidenceScore: Number(body.confidenceScore),
+      ownerUid: req.authUser?.uid,
+    });
+
+    if (!registered) {
+      return res.status(400).json({ success: false, error: 'Invalid signal price geometry (check entry, SL, and TP levels)' });
+    }
+
+    return res.json({ success: true, signal: registered });
+  } catch {
+    return res.status(500).json({ success: false, error: 'Failed to track signal on server' });
+  }
 });
 
 app.post('/api/ea/daemon-sync', requireApiAuth, (req, res) => {
@@ -7919,7 +7997,32 @@ async function startServer() {
 
   if (!process.env.VERCEL) {
     startTradingViewWebSocketStream();
-    fetchLiveTradingViewQuotes(true).catch(() => {});
+    fetchLiveTradingViewQuotes(true)
+      .then((initialQuotes) => {
+        if (initialQuotes && Object.keys(initialQuotes).length > 0) {
+          serverSignalGrader.gradeAgainstQuotes(initialQuotes, { isMarketOpen: isServerMarketOpen });
+          serverSignalGrader.scanAndLogHighConvictionSetups(initialQuotes, extractServerMacroContext(initialQuotes), {
+            isMarketOpen: isServerMarketOpen,
+          });
+        }
+      })
+      .catch(() => {});
+
+    // 24/7 independent signal auditor: grades active setups & logs verified Grade A+/A pairs even with zero tabs open
+    setInterval(async () => {
+      try {
+        const quotes = await fetchLiveTradingViewQuotes(false);
+        if (quotes && Object.keys(quotes).length > 0) {
+          serverSignalGrader.gradeAgainstQuotes(quotes, { isMarketOpen: isServerMarketOpen });
+          serverSignalGrader.scanAndLogHighConvictionSetups(quotes, extractServerMacroContext(quotes), {
+            isMarketOpen: isServerMarketOpen,
+          });
+        }
+      } catch {
+        // Ignore transient network errors inside 24/7 background grader
+      }
+    }, 15_000);
+
     const httpServer = createServer(app);
     attachMullahLiveWebSocket(httpServer);
     httpServer.listen(PORT, '0.0.0.0', () => {

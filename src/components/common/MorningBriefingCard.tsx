@@ -33,7 +33,13 @@ export const MorningBriefingCard: React.FC = () => {
   const [propConfig, setPropConfig] = useState(() => loadPropConfig());
   const [propBlock, setPropBlock] = useState(() => evaluatePropTradeBlock());
   const [highImpactNews, setHighImpactNews] = useState<CalendarNewsEvent[]>([]);
-  const [daemonStats, setDaemonStats] = useState<{ isRunning: boolean; ticksProcessed: number } | null>(null);
+  const [daemonStats, setDaemonStats] = useState<{
+    isRunning: boolean;
+    ticksProcessed: number;
+    auditWinRate?: number;
+    auditResolved?: number;
+    auditActive?: number;
+  } | null>(null);
 
   useEffect(() => {
     const syncAll = () => {
@@ -61,7 +67,14 @@ export const MorningBriefingCard: React.FC = () => {
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => {
           if (d?.success) {
-            setDaemonStats({ isRunning: Boolean(d.isRunning), ticksProcessed: Number(d.ticksProcessed || 0) });
+            const lb = d.signalLeaderboardSummary;
+            setDaemonStats({
+              isRunning: Boolean(d.isRunning),
+              ticksProcessed: Number(d.ticksProcessed || 0),
+              auditWinRate: typeof lb?.winRate === 'number' ? lb.winRate : undefined,
+              auditResolved: typeof lb?.resolvedSignals === 'number' ? lb.resolvedSignals : undefined,
+              auditActive: typeof lb?.activeSignals === 'number' ? lb.activeSignals : undefined,
+            });
           }
         })
         .catch(() => {});
@@ -172,7 +185,15 @@ export const MorningBriefingCard: React.FC = () => {
             </span>
           </div>
           <p className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5">
-            {closedTrades.length} closed · {winRate}% win rate
+            {closedTrades.length} closed · {winRate}% win
+            {daemonStats && (daemonStats.auditResolved || daemonStats.auditActive) ? (
+              <span className="text-cyan-400">
+                {' '}· Audit:{' '}
+                {daemonStats.auditResolved && daemonStats.auditResolved > 0
+                  ? `${daemonStats.auditWinRate ?? 0}% (${daemonStats.auditResolved})`
+                  : `${daemonStats.auditActive} active`}
+              </span>
+            ) : null}
           </p>
         </div>
 

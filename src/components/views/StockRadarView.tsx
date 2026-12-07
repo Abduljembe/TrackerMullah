@@ -3151,6 +3151,8 @@ Summary: ${sig.summary}`;
       bestTimeframeReason: bestPairMatch.summaryReason,
       currencyEdgeNote: computed.currencyEdgeNote,
       pairProfileLabel: computed.pairProfileLabel,
+      feedStatus: computed.feedStatus,
+      feedWarning: computed.feedWarning,
       confirmationScore: !computed.isTradeable
         ? `${computed.confluenceCount}/5 (${tf}) · Grade C Bias: ${computed.waitReason || computed.htfSummary}`
         : typeof effAdx === 'number'
@@ -5023,6 +5025,8 @@ Summary: ${sig.summary}`;
                 bestTimeframeReason: activeSignal.bestTimeframeReason,
                 currencyEdgeNote: activeSignal.currencyEdgeNote,
                 pairProfileLabel: activeSignal.pairProfileLabel,
+                feedStatus: activeSignal.feedStatus,
+                feedWarning: activeSignal.feedWarning,
               }}
               onExecutePaperTrade={handleExecuteSignalToPaper}
               onOpenPriceAlert={(_target) => {

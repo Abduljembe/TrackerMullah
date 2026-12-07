@@ -18,12 +18,14 @@ import {
 } from 'lucide-react';
 import {
   TrackedSignalRecord,
+  ServerLeaderboardPayload,
   loadTrackedSignals,
   recordTrackedSignal,
   deleteTrackedSignal,
   clearTrackedSignals,
   evaluateTrackedSignalsAgainstQuotes,
   dispatchSignalWebhook,
+  fetchServerSignalLeaderboard,
   SCORECARD_EVENT,
 } from '../../utils/signalScorecard.ts';
 import { LiveTvQuote, lookupTradingViewQuote } from '../../utils/tradingViewSync.ts';
@@ -55,6 +57,8 @@ export const SignalScorecardDesk: React.FC<SignalScorecardDeskProps> = ({
   onSelectSymbol,
 }) => {
   const [signals, setSignals] = useState<TrackedSignalRecord[]>(() => loadTrackedSignals());
+  const [serverLeaderboard, setServerLeaderboard] = useState<ServerLeaderboardPayload | null>(null);
+  const [ledgerMode, setLedgerMode] = useState<'SERVER_AUDIT' | 'LOCAL'>('SERVER_AUDIT');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'WINS' | 'LOSSES'>('ALL');
   const [justLoggedNotice, setJustLoggedNotice] = useState(false);
   const [sentSignalId, setSentSignalId] = useState<string | null>(null);
@@ -67,7 +71,18 @@ export const SignalScorecardDesk: React.FC<SignalScorecardDeskProps> = ({
     };
     window.addEventListener(SCORECARD_EVENT, refresh);
     window.addEventListener('storage', refresh);
+
+    let mounted = true;
+    const loadServerAudit = async () => {
+      const res = await fetchServerSignalLeaderboard();
+      if (mounted && res) setServerLeaderboard(res);
+    };
+    loadServerAudit();
+    const timer = setInterval(loadServerAudit, 15000);
+
     return () => {
+      mounted = false;
+      clearInterval(timer);
       window.removeEventListener(SCORECARD_EVENT, refresh);
       window.removeEventListener('storage', refresh);
     };
@@ -104,18 +119,54 @@ export const SignalScorecardDesk: React.FC<SignalScorecardDeskProps> = ({
     setTimeout(() => setJustLoggedNotice(false), 2200);
   };
 
+  const activeSourceSignals = useMemo(() => {
+    if (ledgerMode === 'SERVER_AUDIT' && serverLeaderboard?.recentSignals) {
+      return serverLeaderboard.recentSignals;
+    }
+    return signals;
+  }, [ledgerMode, serverLeaderboard, signals]);
+
   const stats = useMemo(() => {
+    if (ledgerMode === 'SERVER_AUDIT' && serverLeaderboard?.summary) {
+      const s = serverLeaderboard.summary;
+      return {
+        total: s.totalSignals,
+        wins: s.wins,
+        losses: s.losses,
+        active: s.activeCount,
+        resolved: s.resolvedCount,
+        winRate: s.winRate,
+        totalR: s.totalR,
+        avgR: s.avgR,
+        profitFactor: s.profitFactor,
+        tp2HitRate: s.tp2HitRate,
+        timeframeBreakdown: serverLeaderboard.byTimeframe.map((t) => ({
+          tf: t.timeframe,
+          wins: t.wins,
+          losses: t.losses,
+          active: t.active,
+          winRate: t.winRate,
+          totalR: t.totalR,
+        })),
+      };
+    }
+
     const wins = signals.filter((s) => s.status === 'TP1_HIT' || s.status === 'TP2_HIT');
     const losses = signals.filter((s) => s.status === 'STOPPED_OUT');
     const active = signals.filter((s) => s.status === 'ACTIVE');
+    const tp2s = signals.filter((s) => s.status === 'TP2_HIT');
     const resolved = wins.length + losses.length;
     const winRate = resolved > 0 ? Math.round((wins.length / resolved) * 100) : 0;
+    const tp2HitRate = resolved > 0 ? Math.round((tp2s.length / resolved) * 100) : 0;
 
     const rValues = signals
       .filter((s) => typeof s.realizedR === 'number')
       .map((s) => s.realizedR as number);
     const totalR = rValues.reduce((acc, r) => acc + r, 0);
     const avgR = rValues.length > 0 ? Number((totalR / rValues.length).toFixed(2)) : 0;
+    const gainR = rValues.filter((r) => r >= 0).reduce((a, b) => a + b, 0);
+    const lossR = Math.abs(rValues.filter((r) => r < 0).reduce((a, b) => a + b, 0));
+    const profitFactor = lossR > 0 ? Number((gainR / lossR).toFixed(2)) : gainR > 0 ? 3.5 : 1.0;
 
     // Group by timeframe for breakdown
     const tfMap = new Map<string, { wins: number; losses: number; active: number; totalR: number }>();
@@ -150,18 +201,20 @@ export const SignalScorecardDesk: React.FC<SignalScorecardDeskProps> = ({
       winRate,
       totalR: Number(totalR.toFixed(2)),
       avgR,
+      profitFactor,
+      tp2HitRate,
       timeframeBreakdown,
     };
-  }, [signals]);
+  }, [ledgerMode, serverLeaderboard, signals]);
 
   const filteredSignals = useMemo(() => {
-    return signals.filter((s) => {
+    return activeSourceSignals.filter((s) => {
       if (statusFilter === 'ACTIVE') return s.status === 'ACTIVE';
       if (statusFilter === 'WINS') return s.status === 'TP1_HIT' || s.status === 'TP2_HIT';
       if (statusFilter === 'LOSSES') return s.status === 'STOPPED_OUT';
       return true;
     });
-  }, [signals, statusFilter]);
+  }, [activeSourceSignals, statusFilter]);
 
   const formatNum = (val: number) => {
     if (!Number.isFinite(val)) return '0.00';
@@ -192,6 +245,31 @@ export const SignalScorecardDesk: React.FC<SignalScorecardDeskProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          <div className="flex items-center p-1 rounded-xl bg-[#070b13] border border-[#162540] text-[11px] font-mono">
+            <button
+              type="button"
+              onClick={() => setLedgerMode('SERVER_AUDIT')}
+              className={`px-2.5 py-1 rounded-lg font-bold transition-colors cursor-pointer ${
+                ledgerMode === 'SERVER_AUDIT'
+                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+              title="24/7 server-verified outcomes graded continuously even when tabs are closed"
+            >
+              24/7 Server Audit
+            </button>
+            <button
+              type="button"
+              onClick={() => setLedgerMode('LOCAL')}
+              className={`px-2.5 py-1 rounded-lg font-bold transition-colors cursor-pointer ${
+                ledgerMode === 'LOCAL'
+                  ? 'bg-teal-500/20 text-[#0df2c9] border border-teal-500/40'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              My Scorecard ({signals.length})
+            </button>
+          </div>
           {currentTicker && activeSignalSnapshot && (
             <button
               type="button"
@@ -206,7 +284,7 @@ export const SignalScorecardDesk: React.FC<SignalScorecardDeskProps> = ({
               </span>
             </button>
           )}
-          {stats.resolved > 0 && (
+          {ledgerMode === 'LOCAL' && stats.resolved > 0 && (
             <button
               type="button"
               onClick={() => clearTrackedSignals('RESOLVED')}
@@ -228,7 +306,7 @@ export const SignalScorecardDesk: React.FC<SignalScorecardDeskProps> = ({
             {stats.resolved > 0 ? `${stats.winRate}%` : 'Pending'}
           </div>
           <span className="text-[10px] text-slate-500 font-mono">
-            {stats.wins} Wins / {stats.losses} Losses
+            {stats.wins} Wins / {stats.losses} Losses · {stats.tp2HitRate}% TP2
           </span>
         </div>
 
@@ -243,12 +321,12 @@ export const SignalScorecardDesk: React.FC<SignalScorecardDeskProps> = ({
         </div>
 
         <div className="p-3.5 rounded-xl bg-[#0c1424] border border-[#182744]">
-          <span className="text-[10px] text-slate-400 uppercase font-mono block">Active Tracking</span>
-          <div className="text-2xl font-extrabold font-mono text-cyan-400 mt-0.5">
-            {stats.active}
+          <span className="text-[10px] text-slate-400 uppercase font-mono block">Profit Factor</span>
+          <div className={`text-2xl font-extrabold font-mono mt-0.5 ${stats.profitFactor >= 1.4 ? 'text-emerald-400' : 'text-cyan-400'}`}>
+            {stats.profitFactor.toFixed(2)}
           </div>
           <span className="text-[10px] text-slate-500 font-mono">
-            Live vs TV Ticks
+            {stats.active} Active Open
           </span>
         </div>
 
@@ -258,7 +336,7 @@ export const SignalScorecardDesk: React.FC<SignalScorecardDeskProps> = ({
             {stats.total}
           </div>
           <span className="text-[10px] text-slate-500 font-mono">
-            Auto + Manual Setups
+            {ledgerMode === 'SERVER_AUDIT' ? '24/7 Server Graded' : 'Auto + Manual Setups'}
           </span>
         </div>
 
@@ -272,6 +350,71 @@ export const SignalScorecardDesk: React.FC<SignalScorecardDeskProps> = ({
           </span>
         </div>
       </div>
+
+      {/* Verified Top Performing Pairs & Session Edge (from 24/7 Server Audit) */}
+      {serverLeaderboard && (serverLeaderboard.byPair.length > 0 || serverLeaderboard.bySession.length > 0) && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+          {serverLeaderboard.byPair.length > 0 && (
+            <div className="p-3.5 rounded-xl bg-[#0c1424] border border-[#182744] space-y-2">
+              <span className="text-[10px] text-slate-400 uppercase tracking-wider font-mono font-bold flex items-center justify-between gap-1.5">
+                <span className="flex items-center gap-1.5">
+                  <Award className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Top Verified Pairs Leaderboard</span>
+                </span>
+                <span className="text-emerald-400 font-normal">
+                  {serverLeaderboard.feedHealth.liveQuotesCount} Live Feeds
+                </span>
+              </span>
+              <div className="flex flex-wrap gap-2">
+                {serverLeaderboard.byPair.slice(0, 6).map((row) => (
+                  <button
+                    key={row.symbol}
+                    type="button"
+                    onClick={() => onSelectSymbol?.(row.symbol)}
+                    className="px-2.5 py-1.5 rounded-lg bg-[#070b13] hover:bg-[#0e172a] border border-[#162540] text-xs font-mono flex items-center gap-2 cursor-pointer transition-colors"
+                  >
+                    <span className="font-bold text-white">{row.symbol}</span>
+                    <span className="text-[10px] text-cyan-300">{row.bestTimeframe}</span>
+                    <span className={row.winRate >= 55 ? 'text-emerald-400 font-bold' : 'text-slate-300'}>
+                      {row.wins + row.losses > 0 ? `${row.winRate}% WR` : `${row.active} Active`}
+                    </span>
+                    <span className={row.totalR >= 0 ? 'text-[#0df2c9]' : 'text-rose-400'}>
+                      {row.totalR >= 0 ? `+${row.totalR}R` : `${row.totalR}R`}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {serverLeaderboard.bySession.length > 0 && (
+            <div className="p-3.5 rounded-xl bg-[#0c1424] border border-[#182744] space-y-2">
+              <span className="text-[10px] text-slate-400 uppercase tracking-wider font-mono font-bold flex items-center gap-1.5">
+                <Clock className="w-3.5 h-3.5 text-cyan-400" />
+                <span>Verified Accuracy by Session</span>
+              </span>
+              <div className="flex flex-wrap gap-2">
+                {serverLeaderboard.bySession.map((sess) => (
+                  <div
+                    key={sess.sessionName}
+                    className="px-2.5 py-1.5 rounded-lg bg-[#070b13] border border-[#162540] text-xs font-mono flex items-center gap-2"
+                  >
+                    <span className="font-semibold text-white">{sess.sessionName}</span>
+                    <span className="text-emerald-400">{sess.wins}W</span>
+                    <span className="text-rose-400">{sess.losses}L</span>
+                    <span className="text-slate-300 font-bold">
+                      {sess.winRate !== null ? `${sess.winRate}%` : '—'}
+                    </span>
+                    <span className={sess.totalR >= 0 ? 'text-[#0df2c9]' : 'text-rose-400'}>
+                      {sess.totalR >= 0 ? `+${sess.totalR}R` : `${sess.totalR}R`}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Timeframe Accuracy Breakdown */}
       {stats.timeframeBreakdown.length > 0 && (
