@@ -570,4 +570,59 @@ test('computeTimeframeSignalLevels downgrades fallback quotes without real OHLCV
   assert.ok(res.feedWarning && res.feedWarning.toLowerCase().includes('fallback'));
 });
 
+test('missing quote without OHLCV marks feedStatus FALLBACK, avoids fake 1/5 HTF confluence, and unlocks immediately on live quote', () => {
+  clearSignalStabilityCache();
+  const t0 = 1_800_000_000_000;
+  const key = 'NZDUSD:1H:active';
+
+  // Frame 1: Unhydrated initial render before live quotes arrive
+  const unhydrated = computeTimeframeSignalLevels({
+    symbol: 'NZDUSD',
+    spotPrice: 0.5529,
+    timeframe: '1H',
+    quote: undefined,
+    candles: undefined,
+    market: 'FOREX',
+    stabilityKey: key,
+    nowMs: t0,
+  });
+
+  assert.equal(unhydrated.feedStatus, 'FALLBACK');
+  assert.equal(unhydrated.isTradeable, false);
+  assert.equal(unhydrated.signalGrade, 'C');
+  assert.equal(unhydrated.confluenceCount, 0);
+
+  // Frame 2: Live TradingView SELL quote arrives 100ms later — must immediately override the placeholder BUY lock
+  const hydrated = computeTimeframeSignalLevels({
+    symbol: 'NZDUSD',
+    spotPrice: 0.53973,
+    timeframe: '1H',
+    quote: {
+      price: 0.53973,
+      changePercent: -0.45,
+      recommendAll: -0.49,
+      recommendMa: -0.62,
+      recommendOther: -0.35,
+      adx: 44,
+      rsi: 32,
+      ema20: 0.542,
+      ema50: 0.546,
+      isFallback: false,
+      timeframeSignals: {
+        '60': { recommendAll: -0.49, recommendMa: -0.62, recommendOther: -0.35, adx: 44, rsi: 32 },
+        '240': { recommendAll: -0.58, recommendMa: -0.7, recommendOther: -0.42, adx: 39, rsi: 36 },
+        '1D': { recommendAll: -0.61, recommendMa: -0.75, recommendOther: -0.45, adx: 41, rsi: 38 },
+      },
+    },
+    market: 'FOREX',
+    stabilityKey: key,
+    nowMs: t0 + 100,
+  });
+
+  assert.equal(hydrated.feedStatus, 'LIVE');
+  assert.equal(hydrated.direction, 'SELL');
+  assert.ok(hydrated.action.includes('SELL'));
+  assert.equal(hydrated.isTradeable, true);
+  assert.ok(hydrated.confluenceCount >= 3);
+});
 

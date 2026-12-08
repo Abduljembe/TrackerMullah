@@ -236,6 +236,64 @@ let sharedEventSource: EventSource | null = null;
 let lastSseMessageAt = 0;
 const subscribers = new Set<(quotes: Record<string, LiveTvQuote>) => void>();
 
+function registerClientAliases(
+  target: Record<string, LiveTvQuote>,
+  key: string,
+  q: LiveTvQuote
+) {
+  target[key] = q;
+  const rawSym = q.symbol || key;
+  const clean = (rawSym.includes(':') ? rawSym.split(':')[1] : rawSym)
+    .replace('/', '')
+    .toUpperCase();
+  if (!clean) return;
+
+  const isSecondaryFeed =
+    (rawSym === 'TVC:GOLD' && Boolean(target['OANDA:XAUUSD'])) ||
+    (rawSym === 'TVC:SILVER' && Boolean(target['OANDA:XAGUSD'])) ||
+    (rawSym === 'TVC:PLATINUM' && Boolean(target['OANDA:XPTUSD'])) ||
+    (rawSym === 'TVC:PALLADIUM' && Boolean(target['OANDA:XPDUSD'])) ||
+    (rawSym === 'OANDA:XCUUSD' && Boolean(target['COMEX:HG1!']));
+
+  if (!isSecondaryFeed) {
+    target[clean] = q;
+    if (clean.length === 6 && !clean.includes('.') && !clean.includes('!')) {
+      target[`${clean.slice(0, 3)}/${clean.slice(3)}`] = q;
+    }
+  }
+  if (clean === 'NDX') {
+    target['NAS100'] = q;
+    target['US_TECH'] = q;
+  } else if (clean === 'SPX') {
+    target['US500'] = q;
+    target['SPX500'] = q;
+  } else if (clean === 'DJI') {
+    target['US30'] = q;
+    target['WALL_ST'] = q;
+  } else if (clean === 'DAX') {
+    target['GER40'] = q;
+  } else if (clean === 'UKX') {
+    target['UK100'] = q;
+  } else if (clean === 'NI225') {
+    target['JPN225'] = q;
+  } else if (clean === 'CL1!') {
+    target['WTI/USD'] = q;
+    target['WTICOUSD'] = q;
+  } else if (clean === 'BTCUSDT') {
+    target['BTCUSD'] = q;
+    target['BTC/USD'] = q;
+  } else if (clean === 'ETHUSDT') {
+    target['ETHUSD'] = q;
+    target['ETH/USD'] = q;
+  } else if (clean === 'SOLUSDT') {
+    target['SOLUSD'] = q;
+    target['SOL/USD'] = q;
+  } else if (clean === 'XRPUSDT') {
+    target['XRPUSD'] = q;
+    target['XRP/USD'] = q;
+  }
+}
+
 function mergeQuotesSafely(
   prev: Record<string, LiveTvQuote>,
   incoming: Record<string, LiveTvQuote>
@@ -243,16 +301,15 @@ function mergeQuotesSafely(
   const next: Record<string, LiveTvQuote> = { ...prev };
   for (const [k, q] of Object.entries(incoming)) {
     if (!q || typeof q.price !== 'number' || q.price <= 0) continue;
-    const existing = next[k];
+    const existing = next[k] || next[q.symbol || k];
     if (existing && !existing.isFallback && q.isFallback) continue;
     if (existing?.isLiveDerivTechnicals && !q.isLiveDerivTechnicals) continue;
     if (existing && !existing.isFallback && !q.isFallback && existing.time && q.time) {
       const existingTs = Date.parse(existing.time);
       const incomingTs = Date.parse(q.time);
       if (Number.isFinite(existingTs) && Number.isFinite(incomingTs) && incomingTs < existingTs) {
-        // Keep newer WS/SSE price/bid/ask while enriching technical indicators if incoming brings them
         if (q.timeframeSignals && !existing.timeframeSignals) {
-          next[k] = {
+          const enriched: LiveTvQuote = {
             ...q,
             price: existing.price,
             bid: existing.bid,
@@ -264,13 +321,16 @@ function mergeQuotesSafely(
             open: existing.open,
             time: existing.time,
           };
+          registerClientAliases(next, k, enriched);
         }
         continue;
       }
     }
-    next[k] = existing?.timeframeSignals && !q.timeframeSignals
-      ? { ...q, timeframeSignals: existing.timeframeSignals }
-      : q;
+    const mergedQuote: LiveTvQuote =
+      existing?.timeframeSignals && !q.timeframeSignals
+        ? { ...q, timeframeSignals: existing.timeframeSignals }
+        : q;
+    registerClientAliases(next, k, mergedQuote);
   }
   return next;
 }
@@ -339,7 +399,9 @@ async function fetchSharedQuotes(force = false): Promise<Record<string, LiveTvQu
   }
   if (!force && inflightPromise) return inflightPromise;
 
-  inflightPromise = fetch(force ? '/api/tradingview/prices?force=1' : '/api/tradingview/prices')
+  inflightPromise = fetch(force ? '/api/tradingview/prices?force=1' : '/api/tradingview/prices', {
+    signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(8000) : undefined,
+  })
     .then(async (res) => {
       if (!res.ok) return sharedQuotesCache;
       const data = await res.json();

@@ -226,6 +226,27 @@ let tvWsConnecting = false;
 let tvWsStarted = false;
 const tvSseClients = new Set<express.Response>();
 let tvBroadcastTimer: NodeJS.Timeout | null = null;
+const tvSseDirtyQuotes = new Map<string, TradingViewQuote>();
+
+function buildCanonicalWireQuotes(
+  source: Record<string, TradingViewQuote>
+): Record<string, TradingViewQuote> {
+  const out: Record<string, TradingViewQuote> = {};
+  const seenObjects = new Set<TradingViewQuote>();
+  for (const [key, q] of Object.entries(source)) {
+    if (!q || typeof q.price !== 'number' || q.price <= 0) continue;
+    if (seenObjects.has(q)) continue;
+    seenObjects.add(q);
+    const canonicalKey = q.symbol || key;
+    out[canonicalKey] = q;
+  }
+  return out;
+}
+
+function queueTvQuoteForSse(symbolKey: string, q?: TradingViewQuote) {
+  if (!q || tvSseClients.size === 0) return;
+  tvSseDirtyQuotes.set(q.symbol || symbolKey, q);
+}
 
 function sanitizeBidAskForPrice(
   price: number,
@@ -247,12 +268,23 @@ function broadcastTvQuotesToSse() {
   if (tvSseClients.size === 0 || tvBroadcastTimer) return;
   tvBroadcastTimer = setTimeout(() => {
     tvBroadcastTimer = null;
-    if (tvSseClients.size === 0) return;
+    if (tvSseClients.size === 0) {
+      tvSseDirtyQuotes.clear();
+      return;
+    }
+    const quotesPayload: Record<string, TradingViewQuote> =
+      tvSseDirtyQuotes.size > 0
+        ? Object.fromEntries(tvSseDirtyQuotes.entries())
+        : buildCanonicalWireQuotes(tvQuotesCache);
+    const isDelta = tvSseDirtyQuotes.size > 0;
+    tvSseDirtyQuotes.clear();
+    if (Object.keys(quotesPayload).length === 0) return;
     const payload = `data: ${JSON.stringify({
       success: true,
+      isDelta,
       timestamp: new Date().toISOString(),
       wsConnected: tvWsConnected,
-      quotes: tvQuotesCache,
+      quotes: quotesPayload,
     })}\n\n`;
     for (const client of tvSseClients) {
       try {
@@ -261,7 +293,7 @@ function broadcastTvQuotesToSse() {
         tvSseClients.delete(client);
       }
     }
-  }, 45);
+  }, 220);
 }
 
 function applyTvQuoteAliases(target: Record<string, TradingViewQuote>, rawSym: string, q: TradingViewQuote) {
@@ -518,6 +550,7 @@ function startTradingViewWebSocketStream() {
               };
 
               applyTvQuoteAliases(tvQuotesCache, rawSym, merged);
+              queueTvQuoteForSse(rawSym, merged);
               if (lpPrice !== undefined) {
                 tvWsLastTickBySymbol[rawSym] = nowMs;
               }
@@ -532,11 +565,13 @@ function startTradingViewWebSocketStream() {
             const xauEurPrice = Number((tvQuotesCache['XAUUSD'].price / tvQuotesCache['EURUSD'].price).toFixed(2));
             tvQuotesCache['XAUEUR'] = { ...tvQuotesCache['XAUUSD'], symbol: 'XAUEUR', price: xauEurPrice };
             tvQuotesCache['XAU/EUR'] = tvQuotesCache['XAUEUR'];
+            queueTvQuoteForSse('XAUEUR', tvQuotesCache['XAUEUR']);
           }
           if (tvQuotesCache['XAUUSD'] && tvQuotesCache['USDKES'] && tvQuotesCache['USDKES'].price > 0) {
             const xauKesPrice = Number((tvQuotesCache['XAUUSD'].price * tvQuotesCache['USDKES'].price).toFixed(2));
             tvQuotesCache['XAUKES'] = { ...tvQuotesCache['XAUUSD'], symbol: 'XAUKES', price: xauKesPrice };
             tvQuotesCache['XAU/KES'] = tvQuotesCache['XAUKES'];
+            queueTvQuoteForSse('XAUKES', tvQuotesCache['XAUKES']);
           }
           broadcastTvQuotesToSse();
         }
@@ -1435,7 +1470,8 @@ export async function fetchLiveTradingViewQuotes(forceRefresh = false): Promise<
 app.get('/api/tradingview/prices', async (req, res) => {
   try {
     const force = req.query.force === '1' || req.query.refresh === '1';
-    const quotes = await fetchLiveTradingViewQuotes(force);
+    const rawQuotes = await fetchLiveTradingViewQuotes(force);
+    const quotes = req.query.aliases === '1' ? rawQuotes : buildCanonicalWireQuotes(rawQuotes);
     return res.json({
       success: true,
       timestamp: new Date().toISOString(),
@@ -1449,7 +1485,7 @@ app.get('/api/tradingview/prices', async (req, res) => {
   }
 });
 
-// Endpoint: Real-time SSE stream pushing every TradingView WebSocket tick immediately
+// Endpoint: Real-time SSE stream pushing batched delta TradingView WebSocket ticks
 app.get('/api/tradingview/stream', async (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -1469,9 +1505,10 @@ app.get('/api/tradingview/stream', async (req, res) => {
   });
 
   try {
-    const quotes = await fetchLiveTradingViewQuotes();
+    const quotes = buildCanonicalWireQuotes(await fetchLiveTradingViewQuotes());
     res.write(`data: ${JSON.stringify({
       success: true,
+      isDelta: false,
       timestamp: new Date().toISOString(),
       wsConnected: tvWsConnected,
       quotes,

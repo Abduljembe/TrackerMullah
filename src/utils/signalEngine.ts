@@ -1201,7 +1201,8 @@ export function evaluateDirectionalConfluence(
   macroContext?: MacroCorrelationContext,
   newsHazard?: NewsHazardInput,
   htfCandles?: Record<string, SignalCandleInput[]>,
-  scorecardEdge?: ScorecardEdgeInput
+  scorecardEdge?: ScorecardEdgeInput,
+  candlesAreSynthetic?: boolean
 ): {
   direction: SignalDirection;
   action: SignalAction;
@@ -1234,6 +1235,21 @@ export function evaluateDirectionalConfluence(
   const single = evaluateSingleTimeframeScore(quote, spotPrice, timeframe, candles, pairProfile);
   const eff = single.eff;
 
+  const hasRealCandles = Boolean(Array.isArray(candles) && candles.length >= 26 && !candlesAreSynthetic);
+  const hasMtfData = Boolean(quote?.timeframeSignals && Object.keys(quote.timeframeSignals).length > 1);
+  const hasDirectionalEvidence = Boolean(
+    hasRealCandles ||
+      hasMtfData ||
+      typeof eff.recommendAll === 'number' ||
+      typeof eff.recommendMa === 'number' ||
+      typeof eff.recommendOther === 'number' ||
+      typeof eff.ema20 === 'number' ||
+      typeof eff.rsi === 'number' ||
+      typeof eff.macd === 'number' ||
+      (typeof eff.changePercent === 'number' && Math.abs(eff.changePercent) > 0.004) ||
+      (Array.isArray(candles) && candles.length >= 4)
+  );
+
   const tieBreakerBias: SignalDirection =
     fallbackDirection ||
     (typeof eff.recommendAll === 'number' && eff.recommendAll !== 0
@@ -1242,13 +1258,15 @@ export function evaluateDirectionalConfluence(
       ? eff.ema20 > eff.ema50 ? 'BUY' : 'SELL'
       : typeof eff.rsi === 'number' && eff.rsi !== 50
       ? eff.rsi > 50 ? 'BUY' : 'SELL'
-      : typeof eff.changePercent === 'number' && eff.changePercent < 0
-      ? 'SELL'
+      : typeof eff.changePercent === 'number' && eff.changePercent !== 0
+      ? eff.changePercent > 0 ? 'BUY' : 'SELL'
       : 'BUY');
 
   let composite = single.composite;
   if (Math.abs(composite) < 0.03 && fallbackDirection) {
     composite = fallbackDirection === 'SELL' ? -0.22 : 0.22;
+  } else if (Math.abs(composite) < 0.03 && typeof eff.changePercent === 'number' && Math.abs(eff.changePercent) > 0.02) {
+    composite = Math.max(-0.22, Math.min(0.22, eff.changePercent * 0.25));
   }
 
   const direction: SignalDirection =
@@ -1256,7 +1274,6 @@ export function evaluateDirectionalConfluence(
 
   // Evaluate Higher-Timeframe (HTF) Trend Chain from real HTF OHLCV candles and/or multi-timeframe quote data
   const htfChain = getHigherTimeframeChain(timeframe);
-  const hasMtfData = Boolean(quote?.timeframeSignals && Object.keys(quote.timeframeSignals).length > 1);
   const htfTimeframes: { tf: string; direction: SignalDirection; score: number }[] = [];
   let htfRealOhlcvCount = 0;
 
@@ -1277,7 +1294,8 @@ export function evaluateDirectionalConfluence(
 
   const htfOpposing = htfTimeframes.filter((h) => h.direction !== direction && Math.abs(h.score) >= 0.16);
   const htfAgreeing = htfTimeframes.filter((h) => h.direction === direction);
-  const htfAligned = htfTimeframes.length === 0 ? true : htfOpposing.length === 0;
+  const hasHtfContext = htfTimeframes.length > 0 || (hasRealCandles && htfChain.length === 0);
+  const htfAligned = htfTimeframes.length === 0 ? (htfChain.length === 0 && hasDirectionalEvidence) : htfOpposing.length === 0;
   const primaryHtfConflict =
     !fallbackDirection &&
     htfTimeframes.length > 0 &&
@@ -1286,8 +1304,10 @@ export function evaluateDirectionalConfluence(
 
   const htfVerifiedTag = htfRealOhlcvCount > 0 ? ' OHLCV' : '';
   const htfSummary =
-    htfTimeframes.length === 0
-      ? `${tf.label} Macro Anchor`
+    !hasDirectionalEvidence
+      ? `Syncing ${tf.label} Live Feed...`
+      : htfTimeframes.length === 0
+      ? (htfChain.length === 0 ? `${tf.label} Macro Anchor` : `${tf.label} Spot Feed (Awaiting HTF)`)
       : htfAligned
       ? `${htfAgreeing.map((h) => h.tf).join('+')}${htfVerifiedTag} Aligned (${direction})`
       : `Conflict vs ${htfOpposing.map((h) => `${h.tf} ${h.direction}`).join(', ')}`;
@@ -1316,9 +1336,10 @@ export function evaluateDirectionalConfluence(
   );
 
   // Compute Confluence Count (max 5 independent institutional pillars)
+  // Do NOT award free HTF confluence points when neither HTF data nor real OHLCV candles exist
   let confluenceCount = single.confluenceCount;
-  if (htfAligned && (!adxValue || adxValue >= minAdx - 1)) confluenceCount++;
-  if (macroEval.scoreDelta > 0 || strengthEval.scoreDelta >= 3 || candleAligned) confluenceCount++;
+  if (hasHtfContext && htfAligned && (!adxValue || adxValue >= minAdx - 1)) confluenceCount++;
+  if (hasDirectionalEvidence && (macroEval.scoreDelta > 0 || strengthEval.scoreDelta >= 3 || candleAligned)) confluenceCount++;
   confluenceCount = Math.min(5, Math.max(0, confluenceCount));
 
   // Confidence Scoring (calibrated so clean aligned trends reach 74-96% and truly flat/conflicted setups fall <70%)
@@ -1341,18 +1362,19 @@ export function evaluateDirectionalConfluence(
   const confluenceBonus = confluenceCount >= 4 ? 4 : confluenceCount === 3 ? 1 : confluenceCount <= 1 ? -8 : -4;
   const scorecardDelta = scorecardEdge?.scoreDelta || 0;
 
-  const rawConf =
-    71 +
-    absStrength * 22 +
-    adxBoost +
-    htfBoost +
-    session.scoreDelta +
-    macroEval.scoreDelta +
-    strengthEval.scoreDelta +
-    newsPenalty +
-    candleBoost +
-    confluenceBonus +
-    scorecardDelta;
+  const rawConf = !hasDirectionalEvidence
+    ? 52
+    : 71 +
+      absStrength * 22 +
+      adxBoost +
+      htfBoost +
+      session.scoreDelta +
+      macroEval.scoreDelta +
+      strengthEval.scoreDelta +
+      newsPenalty +
+      candleBoost +
+      confluenceBonus +
+      scorecardDelta;
   const confidenceScore = Math.round(Math.min(96, Math.max(48, rawConf)));
 
   // Balanced Tradeable Gate: block genuinely conflicted/dead setups while passing clean active-timeframe trends
@@ -1363,7 +1385,10 @@ export function evaluateDirectionalConfluence(
   let waitReason: string | undefined;
 
   if (!fallbackDirection) {
-    if (newsBlocked) {
+    if (!hasDirectionalEvidence) {
+      isTradeable = false;
+      waitReason = `Syncing live TradingView feed & ${tf.label} OHLCV candles before firing confirmed signals.`;
+    } else if (newsBlocked) {
       isTradeable = false;
       const minsTxt = typeof newsHazard?.minutesToNext === 'number'
         ? newsHazard.minutesToNext <= 0 ? 'LIVE' : `in ${newsHazard.minutesToNext}m`
@@ -1611,6 +1636,7 @@ interface SignalStabilityRecord {
   weakStreak: number;
   flipStreak: number;
   flipDirection?: SignalDirection;
+  isHydrated: boolean;
 }
 
 const signalStabilityStore = new Map<string, SignalStabilityRecord>();
@@ -1641,6 +1667,7 @@ export function computeTimeframeSignalLevels(params: {
   timeframe: string;
   quote?: Partial<LiveTvQuote>;
   candles?: SignalCandleInput[];
+  candlesAreSynthetic?: boolean;
   market?: 'FOREX' | 'METALS' | 'INDICES' | 'NSE' | 'US' | 'CRYPTO' | 'SYNTHETICS';
   preferredDirection?: SignalDirection;
   customSlDistance?: number;
@@ -1664,6 +1691,7 @@ export function computeTimeframeSignalLevels(params: {
     timeframe,
     quote,
     candles,
+    candlesAreSynthetic,
     market,
     preferredDirection,
     customSlDistance,
@@ -1684,9 +1712,12 @@ export function computeTimeframeSignalLevels(params: {
   const s = symbol.toUpperCase();
   const tf = getTimeframeProfile(timeframe);
   const decimals = getSymbolPrecision(s, spotPrice, market);
+  const hasRealOhlcvCandles = Boolean(Array.isArray(candles) && candles.length >= 26 && !candlesAreSynthetic);
+  const hasLiveQuote = Boolean(quote && typeof quote.price === 'number' && quote.price > 0 && quote.isFallback !== true);
+  const currentIsHydrated = hasLiveQuote || hasRealOhlcvCandles;
   const effectiveStabilityKey = disableStability || preferredDirection
     ? undefined
-    : stabilityKey || `${s}:${tf.normalized}:${Array.isArray(candles) && candles.length >= 26 ? 'ohlcv' : 'scan'}`;
+    : stabilityKey || `${s}:${tf.normalized}:${hasRealOhlcvCandles ? 'ohlcv' : 'scan'}`;
 
   const rawEvalRes = evaluateDirectionalConfluence(
     quote,
@@ -1699,17 +1730,19 @@ export function computeTimeframeSignalLevels(params: {
     macroContext,
     newsHazard,
     htfCandles,
-    scorecardEdge
+    scorecardEdge,
+    candlesAreSynthetic
   );
 
   // Schmitt-Trigger Signal Hysteresis Lock: hold directional bias & valid setups smoothly across minor tick fluctuations
+  // Never let an unhydrated placeholder lock block incoming live TradingView / OHLCV data!
   let evalRes = rawEvalRes;
   let activeLockRecord: SignalStabilityRecord | undefined;
   if (effectiveStabilityKey) {
     const prevLock = signalStabilityStore.get(effectiveStabilityKey);
     const minHoldMs = getMinSignalHoldMs(tf);
 
-    if (!prevLock) {
+    if (!prevLock || (!prevLock.isHydrated && currentIsHydrated) || (!prevLock.isHydrated && !currentIsHydrated)) {
       const created: SignalStabilityRecord = {
         direction: rawEvalRes.direction,
         action: rawEvalRes.action,
@@ -1724,6 +1757,7 @@ export function computeTimeframeSignalLevels(params: {
         lastConfirmedAt: nowMs,
         weakStreak: 0,
         flipStreak: 0,
+        isHydrated: currentIsHydrated,
       };
       signalStabilityStore.set(effectiveStabilityKey, created);
       activeLockRecord = created;
@@ -1831,6 +1865,7 @@ export function computeTimeframeSignalLevels(params: {
           lastConfirmedAt: nowMs,
           weakStreak: 0,
           flipStreak: 0,
+          isHydrated: currentIsHydrated,
         };
         signalStabilityStore.set(effectiveStabilityKey, flipped);
         activeLockRecord = flipped;
@@ -2147,8 +2182,7 @@ export function computeTimeframeSignalLevels(params: {
   let finalWaitReason = evalRes.waitReason;
   let finalSetupLabel = evalRes.setupLabel;
   let spreadGuardNote: string | undefined;
-  const hasRealOhlcvCandles = Boolean(Array.isArray(candles) && candles.length >= 26);
-  const isFallbackFeed = Boolean(quote?.isFallback === true && !hasRealOhlcvCandles);
+  const isFallbackFeed = Boolean(!hasLiveQuote && !hasRealOhlcvCandles);
   const feedStatus: 'LIVE' | 'FALLBACK' | 'OHLCV' = isFallbackFeed
     ? 'FALLBACK'
     : hasRealOhlcvCandles
@@ -2176,14 +2210,19 @@ export function computeTimeframeSignalLevels(params: {
   }
 
   if (isFallbackFeed) {
-    feedWarning = 'Fallback/cached quote — live TradingView tick stream required for confirmed execution.';
+    const missingQuotePrice = !quote || typeof quote.price !== 'number' || quote.price <= 0;
+    feedWarning = missingQuotePrice
+      ? 'Awaiting live TradingView tick stream — showing fallback directional lean only.'
+      : 'Fallback/cached quote — live TradingView tick stream required for confirmed execution.';
     if (!preferredDirection) {
       finalIsTradeable = false;
       finalAction = direction;
       finalGrade = 'C';
       finalTier = 'EARLY_BIAS';
       executionMode = 'WAIT_FOR_CONFIRMATION';
-      finalWaitReason = 'Cached/Fallback quote detected — wait for live TradingView stream before entering.';
+      finalWaitReason = missingQuotePrice
+        ? 'Syncing live TradingView stream — wait for real-time quote confirmation.'
+        : 'Cached/Fallback quote detected — wait for live TradingView stream before entering.';
       finalSetupLabel = `${tf.label} Early ${direction} Bias (Fallback Feed)`;
     }
   }

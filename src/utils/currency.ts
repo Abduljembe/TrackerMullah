@@ -71,11 +71,11 @@ export async function fetchLiveExchangeRates(): Promise<ExchangeRates> {
       if (localRes.ok) {
         const localData = await localRes.json();
         const quotes = localData.quotes || {};
-        const kesQuote = quotes['USD/KES'] || quotes['USDKES'];
-        const eurQuote = quotes['EUR/USD'] || quotes['EURUSD'];
-        const gbpQuote = quotes['GBP/USD'] || quotes['GBPUSD'];
-        const ugxQuote = quotes['USD/UGX'] || quotes['USDUGX'];
-        const tzsQuote = quotes['USD/TZS'] || quotes['USDTZS'];
+        const kesQuote = quotes['USD/KES'] || quotes['USDKES'] || quotes['FX_IDC:USDKES'];
+        const eurQuote = quotes['EUR/USD'] || quotes['EURUSD'] || quotes['FX:EURUSD'];
+        const gbpQuote = quotes['GBP/USD'] || quotes['GBPUSD'] || quotes['FX:GBPUSD'];
+        const ugxQuote = quotes['USD/UGX'] || quotes['USDUGX'] || quotes['FX_IDC:USDUGX'];
+        const tzsQuote = quotes['USD/TZS'] || quotes['USDTZS'] || quotes['FX_IDC:USDTZS'];
 
         if (kesQuote?.price) {
           const newRates: ExchangeRates = {

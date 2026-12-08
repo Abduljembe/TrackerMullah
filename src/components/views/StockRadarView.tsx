@@ -1764,8 +1764,8 @@ export const StockRadarView: React.FC = () => {
     };
   }, []);
 
-  // Real-time TradingView WebSocket / SSE feed quotes (sub-second fallback if SSE pauses)
-  const liveTvQuotes = useTradingViewQuotes(750);
+  // Real-time TradingView WebSocket / SSE feed quotes (SSE pushes 220ms deltas; 2.5s poll safety net)
+  const liveTvQuotes = useTradingViewQuotes(2500);
   const macroContext = useMemo(() => extractMacroCorrelationContext(liveTvQuotes), [liveTvQuotes]);
   const currencyStrengths = useMemo(
     () => computeCurrencyStrengthFromQuotes(liveTvQuotes, timeframe),
@@ -2006,11 +2006,21 @@ export const StockRadarView: React.FC = () => {
       const tvQ = lookupTradingViewQuote(liveTvQuotes, asset.ticker);
       const spot = tvQ && tvQ.price > 0 ? tvQ.price : asset.currentPrice;
       const cleanSym = asset.ticker.replace('/', '');
+      const effectiveQuote =
+        tvQ && tvQ.price > 0
+          ? tvQ
+          : {
+              symbol: asset.ticker,
+              price: asset.currentPrice,
+              changePercent: asset.changePercent,
+              changeValue: asset.changeValue,
+              isFallback: true,
+            };
 
       const bestMatch = findBestPairSignal({
         symbol: cleanSym,
         spotPrice: spot,
-        quote: tvQ,
+        quote: effectiveQuote,
         market: asset.market,
         macroContext: enrichedMacroContext,
         pipSpreadStr: asset.pipSpread,
@@ -2025,7 +2035,7 @@ export const StockRadarView: React.FC = () => {
               symbol: cleanSym,
               spotPrice: spot,
               timeframe: targetTf,
-              quote: tvQ,
+              quote: effectiveQuote,
               candles: candlesOverride,
               market: asset.market,
               macroContext: enrichedMacroContext,
@@ -2990,8 +3000,18 @@ Summary: ${sig.summary}`;
   const activeSignal = useMemo(() => {
     const p = currentDisplayPrice;
     const currentTv = currentTvQuote;
+    const effectiveTvQuote =
+      currentTv && currentTv.price > 0
+        ? currentTv
+        : {
+            symbol: selectedStock.ticker,
+            price: p,
+            changePercent: selectedStock.changePercent,
+            changeValue: selectedStock.changeValue,
+            isFallback: true,
+          };
     const tfProfile = getTimeframeProfile(timeframe || '15m');
-    const tfQuote = resolveQuoteForTimeframe(currentTv, tfProfile.label);
+    const tfQuote = resolveQuoteForTimeframe(effectiveTvQuote, tfProfile.label);
     const recAll = tfQuote.recommendAll;
     const rsiVal = tfQuote.rsi;
     const adxVal = tfQuote.adx;
@@ -3007,8 +3027,9 @@ Summary: ${sig.summary}`;
       symbol: selectedStock.ticker.replace('/', ''),
       spotPrice: p,
       timeframe: tfProfile.label,
-      quote: currentTv,
-      candles: hasRealHistoryCandles ? activeCandles : undefined,
+      quote: effectiveTvQuote,
+      candles: activeCandles.length >= 26 ? activeCandles : undefined,
+      candlesAreSynthetic: !hasRealHistoryCandles,
       market: selectedStock.market,
       macroContext: enrichedMacroContext,
       newsHazard: radarNewsGuard,
@@ -3023,7 +3044,7 @@ Summary: ${sig.summary}`;
     const bestPairMatch = findBestPairSignal({
       symbol: selectedStock.ticker.replace('/', ''),
       spotPrice: p,
-      quote: currentTv,
+      quote: effectiveTvQuote,
       market: selectedStock.market,
       macroContext: enrichedMacroContext,
       newsHazard: radarNewsGuard,
