@@ -4400,18 +4400,18 @@ Summary: ${sig.summary}`;
                   </span>
                   <span
                     className={`text-[9px] font-mono font-bold px-1.5 py-0.2 rounded ${
-                      activeStockSession.isOpen && isLiveStreaming
+                      activeStockSession.isOpen && isLiveStreaming && currentTvQuote && !currentTvQuote.isFallback
                         ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 animate-pulse'
                         : !activeStockSession.isOpen
                         ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-                        : 'bg-slate-800 text-slate-400'
+                        : 'bg-slate-800 text-amber-300 border border-amber-500/25'
                     }`}
                   >
-                    {activeStockSession.isOpen && isLiveStreaming
+                    {activeStockSession.isOpen && isLiveStreaming && currentTvQuote && !currentTvQuote.isFallback
                       ? 'LIVE TICK STREAM'
                       : !activeStockSession.isOpen
                       ? 'MARKET CLOSED · FROZEN'
-                      : 'STATIC'}
+                      : 'AWAITING LIVE FEED'}
                   </span>
                   <span
                     className={`text-[9px] font-mono font-bold px-1.5 py-0.2 rounded border ${

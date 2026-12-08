@@ -397,6 +397,145 @@ function ensureSharedStream() {
   }
 }
 
+let lastDirectTvFetch = 0;
+
+async function fetchDirectBrowserTradingViewQuotes(): Promise<Record<string, LiveTvQuote>> {
+  const now = Date.now();
+  if (now - lastDirectTvFetch < 4000) return {};
+  lastDirectTvFetch = now;
+
+  const baseCols = [
+    'close', 'change', 'change_abs', 'high', 'low', 'open',
+    'Recommend.All', 'Recommend.MA', 'Recommend.Other', 'RSI',
+    'MACD.macd', 'MACD.signal', 'EMA20', 'EMA50', 'EMA200', 'ATR', 'ADX',
+    'BB.upper', 'BB.lower', 'bid', 'ask',
+  ];
+  const tfBuckets = ['5', '15', '60', '240'] as const;
+  const tfFields = ['Recommend.All', 'Recommend.MA', 'Recommend.Other', 'RSI', 'MACD.macd', 'MACD.signal', 'EMA20', 'EMA50', 'change', 'ATR', 'ADX'] as const;
+  const columns = [...baseCols, ...tfBuckets.flatMap((tf) => tfFields.map((f) => `${f}|${tf}`))];
+
+  const scans: Array<{ url: string; tickers: string[] }> = [
+    {
+      url: 'https://scanner.tradingview.com/forex/scan',
+      tickers: [
+        'FX:EURUSD', 'FX:GBPUSD', 'FX:USDJPY', 'FX:AUDUSD', 'FX:USDCAD', 'FX:USDCHF', 'FX:NZDUSD',
+        'FX:EURGBP', 'FX:EURJPY', 'FX:EURCHF', 'FX:EURAUD', 'FX:EURCAD', 'FX:EURNZD',
+        'FX:GBPJPY', 'FX:GBPCHF', 'FX:GBPAUD', 'FX:GBPCAD', 'FX:GBPNZD',
+        'FX:AUDJPY', 'FX:CADJPY', 'FX:CHFJPY', 'FX:NZDJPY', 'FX:AUDCAD', 'FX:AUDNZD',
+        'FX:USDZAR', 'FX:USDMXN', 'FX:USDTRY', 'FX_IDC:USDSGD', 'FX_IDC:USDKES', 'FX_IDC:GBPKES', 'FX_IDC:EURKES',
+      ],
+    },
+    {
+      url: 'https://scanner.tradingview.com/cfd/scan',
+      tickers: [
+        'OANDA:XAUUSD', 'OANDA:XAGUSD', 'OANDA:XPTUSD', 'OANDA:XPDUSD', 'OANDA:XAUEUR',
+        'SP:SPX', 'DJ:DJI', 'XETR:DAX', 'TVC:UKX', 'TVC:NI225', 'TVC:HSI', 'TVC:DXY',
+      ],
+    },
+    {
+      url: 'https://scanner.tradingview.com/crypto/scan',
+      tickers: [
+        'BINANCE:BTCUSDT', 'BINANCE:ETHUSDT', 'BINANCE:SOLUSDT', 'BINANCE:XRPUSDT',
+        'BINANCE:LTCUSDT', 'BINANCE:DOGEUSDT', 'BINANCE:ADAUSDT', 'BINANCE:BNBUSDT',
+      ],
+    },
+    {
+      url: 'https://scanner.tradingview.com/america/scan',
+      tickers: ['NASDAQ:NDX', 'NASDAQ:AAPL', 'NASDAQ:NVDA', 'NASDAQ:MSFT', 'NASDAQ:TSLA', 'AMEX:SPY'],
+    },
+  ];
+
+  const out: Record<string, LiveTvQuote> = {};
+  const timeIso = new Date().toISOString();
+
+  await Promise.allSettled(
+    scans.map(async ({ url, tickers }) => {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+        body: JSON.stringify({ symbols: { tickers }, columns }),
+        signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(5500) : undefined,
+      });
+      if (!resp.ok) return;
+      const json = await resp.json();
+      const rows = Array.isArray(json?.data) ? json.data : [];
+      for (const row of rows) {
+        const rawSym = String(row?.s || '');
+        const d = row?.d;
+        if (!rawSym || !Array.isArray(d)) continue;
+        const price = Number(d[0]);
+        if (!Number.isFinite(price) || price <= 0) continue;
+
+        const timeframeSignals: Record<string, TimeframeTechnicals> = {
+          '1D': {
+            recommendAll: typeof d[6] === 'number' ? Math.round(d[6] * 100) / 100 : undefined,
+            recommendMa: typeof d[7] === 'number' ? Math.round(d[7] * 100) / 100 : undefined,
+            recommendOther: typeof d[8] === 'number' ? Math.round(d[8] * 100) / 100 : undefined,
+            rsi: typeof d[9] === 'number' ? Math.round(d[9] * 10) / 10 : undefined,
+            macd: typeof d[10] === 'number' ? d[10] : undefined,
+            macdSignal: typeof d[11] === 'number' ? d[11] : undefined,
+            ema20: typeof d[12] === 'number' ? d[12] : undefined,
+            ema50: typeof d[13] === 'number' ? d[13] : undefined,
+            changePercent: typeof d[1] === 'number' ? Math.round(d[1] * 100) / 100 : undefined,
+            atr: typeof d[15] === 'number' ? d[15] : undefined,
+            adx: typeof d[16] === 'number' ? Math.round(d[16] * 10) / 10 : undefined,
+          },
+        };
+
+        tfBuckets.forEach((tfKey, idx) => {
+          const offset = baseCols.length + idx * tfFields.length;
+          timeframeSignals[tfKey] = {
+            recommendAll: typeof d[offset] === 'number' ? Math.round(d[offset] * 100) / 100 : undefined,
+            recommendMa: typeof d[offset + 1] === 'number' ? Math.round(d[offset + 1] * 100) / 100 : undefined,
+            recommendOther: typeof d[offset + 2] === 'number' ? Math.round(d[offset + 2] * 100) / 100 : undefined,
+            rsi: typeof d[offset + 3] === 'number' ? Math.round(d[offset + 3] * 10) / 10 : undefined,
+            macd: typeof d[offset + 4] === 'number' ? d[offset + 4] : undefined,
+            macdSignal: typeof d[offset + 5] === 'number' ? d[offset + 5] : undefined,
+            ema20: typeof d[offset + 6] === 'number' ? d[offset + 6] : undefined,
+            ema50: typeof d[offset + 7] === 'number' ? d[offset + 7] : undefined,
+            changePercent: typeof d[offset + 8] === 'number' ? Math.round(d[offset + 8] * 100) / 100 : undefined,
+            atr: typeof d[offset + 9] === 'number' ? d[offset + 9] : undefined,
+            adx: typeof d[offset + 10] === 'number' ? Math.round(d[offset + 10] * 10) / 10 : undefined,
+          };
+        });
+
+        const bid = typeof d[19] === 'number' && d[19] > 0 && Math.abs(d[19] - price) <= price * 0.004 ? d[19] : undefined;
+        const ask = typeof d[20] === 'number' && d[20] > 0 && (!bid || d[20] >= bid) && Math.abs(d[20] - price) <= price * 0.004 ? d[20] : undefined;
+
+        out[rawSym] = {
+          symbol: rawSym,
+          price,
+          bid,
+          ask,
+          changePercent: typeof d[1] === 'number' ? Math.round(d[1] * 100) / 100 : 0,
+          changeValue: typeof d[2] === 'number' ? d[2] : 0,
+          high: typeof d[3] === 'number' ? d[3] : price,
+          low: typeof d[4] === 'number' ? d[4] : price,
+          open: typeof d[5] === 'number' ? d[5] : price,
+          time: timeIso,
+          isFallback: false,
+          recommendAll: timeframeSignals['1D'].recommendAll,
+          recommendMa: timeframeSignals['1D'].recommendMa,
+          recommendOther: timeframeSignals['1D'].recommendOther,
+          rsi: timeframeSignals['1D'].rsi,
+          macd: timeframeSignals['1D'].macd,
+          macdSignal: timeframeSignals['1D'].macdSignal,
+          ema20: timeframeSignals['1D'].ema20,
+          ema50: timeframeSignals['1D'].ema50,
+          ema200: typeof d[14] === 'number' ? d[14] : undefined,
+          atr: typeof d[15] === 'number' ? d[15] : undefined,
+          adx: typeof d[16] === 'number' ? Math.round(d[16] * 10) / 10 : undefined,
+          bbUpper: typeof d[17] === 'number' ? d[17] : undefined,
+          bbLower: typeof d[18] === 'number' ? d[18] : undefined,
+          timeframeSignals,
+        };
+      }
+    })
+  );
+
+  return out;
+}
+
 async function fetchSharedQuotes(force = false): Promise<Record<string, LiveTvQuote>> {
   const now = Date.now();
   const hasLiveGold = Boolean(sharedQuotesCache['OANDA:XAUUSD'] && !sharedQuotesCache['OANDA:XAUUSD'].isFallback);
@@ -409,16 +548,39 @@ async function fetchSharedQuotes(force = false): Promise<Record<string, LiveTvQu
     signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(8000) : undefined,
   })
     .then(async (res) => {
-      if (!res.ok) return sharedQuotesCache;
-      const data = await res.json();
-      if (data?.quotes && typeof data.quotes === 'object' && Object.keys(data.quotes).length > 0) {
-        sharedQuotesCache = mergeQuotesSafely(sharedQuotesCache, data.quotes);
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.quotes && typeof data.quotes === 'object' && Object.keys(data.quotes).length > 0) {
+          sharedQuotesCache = mergeQuotesSafely(sharedQuotesCache, data.quotes);
+          lastSharedFetch = Date.now();
+          notifySubscribers();
+        }
+      }
+      const hasLiveCore = Boolean(
+        sharedQuotesCache['OANDA:XAUUSD'] &&
+          !sharedQuotesCache['OANDA:XAUUSD'].isFallback &&
+          sharedQuotesCache['FX:EURUSD'] &&
+          !sharedQuotesCache['FX:EURUSD'].isFallback
+      );
+      if (!hasLiveCore) {
+        const directQuotes = await fetchDirectBrowserTradingViewQuotes();
+        if (Object.keys(directQuotes).length > 0) {
+          sharedQuotesCache = mergeQuotesSafely(sharedQuotesCache, directQuotes);
+          lastSharedFetch = Date.now();
+          notifySubscribers();
+        }
+      }
+      return sharedQuotesCache;
+    })
+    .catch(async () => {
+      const directQuotes = await fetchDirectBrowserTradingViewQuotes();
+      if (Object.keys(directQuotes).length > 0) {
+        sharedQuotesCache = mergeQuotesSafely(sharedQuotesCache, directQuotes);
         lastSharedFetch = Date.now();
         notifySubscribers();
       }
       return sharedQuotesCache;
     })
-    .catch(() => sharedQuotesCache)
     .finally(() => {
       inflightPromise = null;
     });
