@@ -1767,7 +1767,7 @@ export const StockRadarView: React.FC = () => {
   }, []);
 
   // Real-time TradingView WebSocket / SSE feed quotes (SSE pushes 220ms deltas; 2.5s poll safety net)
-  const liveTvQuotes = useTradingViewQuotes(2500);
+  const liveTvQuotes = useTradingViewQuotes(1000);
   const macroContext = useMemo(() => extractMacroCorrelationContext(liveTvQuotes), [liveTvQuotes]);
   const currencyStrengths = useMemo(
     () => computeCurrencyStrengthFromQuotes(liveTvQuotes, timeframe),

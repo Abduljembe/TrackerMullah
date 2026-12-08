@@ -308,7 +308,7 @@ function mergeQuotesSafely(
     if (existing && !existing.isFallback && !q.isFallback && existing.time && q.time) {
       const existingTs = Date.parse(existing.time);
       const incomingTs = Date.parse(q.time);
-      if (Number.isFinite(existingTs) && Number.isFinite(incomingTs) && incomingTs < existingTs) {
+      if (Number.isFinite(existingTs) && Number.isFinite(incomingTs) && incomingTs + 500 < existingTs) {
         if (q.timeframeSignals && !existing.timeframeSignals) {
           const enriched: LiveTvQuote = {
             ...q,
@@ -536,15 +536,21 @@ async function fetchDirectBrowserTradingViewQuotes(): Promise<Record<string, Liv
   return out;
 }
 
-async function fetchSharedQuotes(force = false): Promise<Record<string, LiveTvQuote>> {
+async function fetchSharedQuotes(force = false, fast = false): Promise<Record<string, LiveTvQuote>> {
   const now = Date.now();
   const hasLiveGold = Boolean(sharedQuotesCache['OANDA:XAUUSD'] && !sharedQuotesCache['OANDA:XAUUSD'].isFallback);
-  if (!force && hasLiveGold && now - lastSharedFetch < 350 && Object.keys(sharedQuotesCache).length > 0) {
+  if (!force && hasLiveGold && now - lastSharedFetch < 250 && Object.keys(sharedQuotesCache).length > 0) {
     return sharedQuotesCache;
   }
   if (!force && inflightPromise) return inflightPromise;
 
-  inflightPromise = fetch(force ? '/api/tradingview/prices?force=1' : '/api/tradingview/prices', {
+  const url = force
+    ? '/api/tradingview/prices?force=1'
+    : fast && hasLiveGold
+    ? '/api/tradingview/prices?fast=1'
+    : '/api/tradingview/prices';
+
+  inflightPromise = fetch(url, {
     signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(8000) : undefined,
   })
     .then(async (res) => {
@@ -738,13 +744,15 @@ export function useTradingViewQuotes(pollMs: number = 1500): Record<string, Live
       fetchSharedQuotes();
     }
 
-    // Fallback poll when SSE hasn't delivered a tick recently OR when TradingView live feed hasn't hydrated yet
+    // Fast poll when SSE hasn't delivered a tick recently OR when in serverless mode
+    const effectiveInterval = sseDisabledByServerless ? Math.min(pollMs, 950) : Math.min(pollMs, 1200);
     const timer = setInterval(() => {
       const hasLiveGold = Boolean(sharedQuotesCache['OANDA:XAUUSD'] && !sharedQuotesCache['OANDA:XAUUSD'].isFallback);
-      if (!hasLiveGold || Date.now() - lastSseMessageAt > Math.max(pollMs, 900)) {
-        fetchSharedQuotes(!hasLiveGold);
+      const sseStale = sseDisabledByServerless || Date.now() - lastSseMessageAt > Math.max(effectiveInterval, 900);
+      if (!hasLiveGold || sseStale) {
+        fetchSharedQuotes(!hasLiveGold, hasLiveGold);
       }
-    }, pollMs);
+    }, effectiveInterval);
 
     return () => {
       active = false;

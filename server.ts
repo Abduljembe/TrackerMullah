@@ -303,7 +303,7 @@ function broadcastTvQuotesToSse() {
         tvSseClients.delete(client);
       }
     }
-  }, 220);
+  }, 60);
 }
 
 function applyTvQuoteAliases(target: Record<string, TradingViewQuote>, rawSym: string, q: TradingViewQuote) {
@@ -440,18 +440,18 @@ function applyTvQuoteAliases(target: Record<string, TradingViewQuote>, rawSym: s
 }
 
 const TV_WS_SYMBOLS = [
-  "FX:EURUSD","FX:GBPUSD","FX:USDJPY","FX:AUDUSD","FX:USDCAD","FX:USDCHF","FX:NZDUSD",
+  "OANDA:XAUUSD","OANDA:XAGUSD","FX:EURUSD","FX:GBPUSD","FX:USDJPY","FX:AUDUSD","FX:USDCAD","FX:USDCHF","FX:NZDUSD",
+  "BINANCE:BTCUSDT","BINANCE:ETHUSDT","BINANCE:SOLUSDT","BINANCE:XRPUSDT",
+  "SP:SPX","DJ:DJI","NASDAQ:NDX","XETR:DAX","TVC:UKX","TVC:NI225","TVC:DXY","NYMEX:CL1!","ICEEUR:BRN1!",
   "FX:EURGBP","FX:EURJPY","FX:EURCHF","FX:EURAUD","FX:EURCAD","FX:EURNZD",
   "FX:GBPJPY","FX:GBPCHF","FX:GBPAUD","FX:GBPCAD","FX:GBPNZD",
   "FX:AUDJPY","FX:CADJPY","FX:CHFJPY","FX:NZDJPY","FX:AUDCAD","FX:AUDNZD","FX:CADCHF","FX:NZDCAD",
   "FX:USDZAR","FX:USDMXN","FX:USDTRY","FX_IDC:USDSGD","FX_IDC:USDKES","FX_IDC:GBPKES","FX_IDC:EURKES","FX_IDC:USDUGX","FX_IDC:USDTZS",
-  "OANDA:XAUUSD","OANDA:XAGUSD","OANDA:XPTUSD","OANDA:XPDUSD","OANDA:XAUEUR","OANDA:XCUUSD",
-  "SP:SPX","DJ:DJI","XETR:DAX","TVC:UKX","EURONEXT:PX1","TVC:NI225","TVC:HSI","OANDA:AU200AUD","TVC:SX5E","TVC:DXY",
-  "NASDAQ:NDX","NASDAQ:AAPL","NASDAQ:NVDA","NASDAQ:MSFT","NASDAQ:TSLA","NASDAQ:AMZN","NASDAQ:GOOGL","NASDAQ:META","AMEX:SPY",
+  "OANDA:XPTUSD","OANDA:XPDUSD","OANDA:XAUEUR","OANDA:XCUUSD","COMEX:HG1!","TVC:US10Y","TVC:US02Y",
+  "EURONEXT:PX1","TVC:HSI","OANDA:AU200AUD","TVC:SX5E",
+  "NASDAQ:AAPL","NASDAQ:NVDA","NASDAQ:MSFT","NASDAQ:TSLA","NASDAQ:AMZN","NASDAQ:GOOGL","NASDAQ:META","AMEX:SPY",
   "NSEKE:SCOM","NSEKE:EQTY","NSEKE:KCB","NSEKE:EABL","NSEKE:SCBK","NSEKE:BAT",
-  "BINANCE:BTCUSDT","BINANCE:ETHUSDT","BINANCE:SOLUSDT","BINANCE:XRPUSDT",
-  "BINANCE:LTCUSDT","BINANCE:DOGEUSDT","BINANCE:ADAUSDT","BINANCE:BNBUSDT",
-  "NYMEX:CL1!","ICEEUR:BRN1!","COMEX:HG1!","TVC:US10Y","TVC:US02Y"
+  "BINANCE:LTCUSDT","BINANCE:DOGEUSDT","BINANCE:ADAUSDT","BINANCE:BNBUSDT"
 ];
 
 const TV_REQUEST_HEADERS = {
@@ -535,8 +535,14 @@ function startTradingViewWebSocketStream() {
               const rawAsk = hasWsAsk ? v.ask : prev?.ask;
               const lpPrice = typeof v.lp === 'number' && v.lp > 0 ? v.lp : undefined;
               const prevLivePrice = prev && !prev.isFallback && prev.price > 0 ? prev.price : undefined;
-              const midFallback = rawBid && rawAsk ? Number(((rawBid + rawAsk) / 2).toFixed(rawSym.includes('JPY') ? 3 : rawSym.includes('XAU') ? 3 : 5)) : undefined;
-              const price = lpPrice ?? prevLivePrice ?? midFallback;
+              const digits = rawSym.includes('JPY') || rawSym.includes('XAU') || rawSym.includes('XAG')
+                ? 3
+                : /(SPX|DJI|NDX|DAX|UKX|NI225|HSI|SX5E|PX1)/.test(rawSym)
+                ? 2
+                : 5;
+              const midFallback =
+                rawBid && rawAsk ? Number(((rawBid + rawAsk) / 2).toFixed(digits)) : undefined;
+              const price = lpPrice ?? (hasWsBid && hasWsAsk ? midFallback : undefined) ?? prevLivePrice ?? midFallback;
               if (typeof price !== 'number' || price <= 0) continue;
 
               if (hasWsBid || hasWsAsk) {
@@ -561,7 +567,7 @@ function startTradingViewWebSocketStream() {
 
               applyTvQuoteAliases(tvQuotesCache, rawSym, merged);
               queueTvQuoteForSse(rawSym, merged);
-              if (lpPrice !== undefined) {
+              if (lpPrice !== undefined || (hasWsBid && hasWsAsk)) {
                 tvWsLastTickBySymbol[rawSym] = nowMs;
               }
               tvWsLastTickAt = nowMs;
@@ -661,16 +667,26 @@ async function fetchTradingViewWsSnapshot(symbols: string[], timeoutMs = 3200): 
               const v = msg.p[1].v || {};
               if (!rawSym) continue;
               const prev = result[rawSym];
-              const bidVal = typeof v.bid === 'number' && v.bid > 0 ? v.bid : prev?.bid;
-              const askVal = typeof v.ask === 'number' && v.ask > 0 ? v.ask : prev?.ask;
-              const price = typeof v.lp === 'number' && v.lp > 0 ? v.lp : prev?.price;
+              const hasWsBid = typeof v.bid === 'number' && v.bid > 0;
+              const hasWsAsk = typeof v.ask === 'number' && v.ask > 0;
+              const bidVal = hasWsBid ? v.bid : prev?.bid;
+              const askVal = hasWsAsk ? v.ask : prev?.ask;
+              const lpPrice = typeof v.lp === 'number' && v.lp > 0 ? v.lp : undefined;
+              const digits = rawSym.includes('JPY') || rawSym.includes('XAU') || rawSym.includes('XAG')
+                ? 3
+                : /(SPX|DJI|NDX|DAX|UKX|NI225|HSI|SX5E|PX1)/.test(rawSym)
+                ? 2
+                : 5;
+              const midFallback = bidVal && askVal ? Number(((bidVal + askVal) / 2).toFixed(digits)) : undefined;
+              const price = lpPrice ?? (hasWsBid && hasWsAsk ? midFallback : undefined) ?? prev?.price ?? midFallback;
               if (typeof price === 'number' && price > 0) {
+                const cleanSpread = sanitizeBidAskForPrice(price, bidVal, askVal);
                 const merged: TradingViewQuote = {
                   ...(prev || {}),
                   symbol: rawSym,
                   price,
-                  bid: bidVal,
-                  ask: askVal,
+                  bid: cleanSpread.bid,
+                  ask: cleanSpread.ask,
                   changePercent: typeof v.chp === 'number' ? Math.round(v.chp * 100) / 100 : (prev?.changePercent ?? 0),
                   changeValue: typeof v.ch === 'number' ? v.ch : (prev?.changeValue ?? 0),
                   high: typeof v.high_price === 'number' ? v.high_price : (prev?.high ?? price),
@@ -683,7 +699,7 @@ async function fetchTradingViewWsSnapshot(symbols: string[], timeoutMs = 3200): 
               }
             } else if (msg.m === 'quote_completed') {
               completedCount++;
-              if (completedCount >= Math.min(symbols.length, 40) && Object.keys(result).length > 0) {
+              if (completedCount >= Math.min(symbols.length, 40) && result['OANDA:XAUUSD'] && result['FX:EURUSD']) {
                 clearTimeout(timer);
                 finish();
               }
@@ -948,7 +964,10 @@ function injectDerivQuotes(target: Record<string, TradingViewQuote>, timeIso: st
   populate('OIL_CRUDE', target['WTICOUSD']?.price || 89.08, 2.15, 55.5);
 }
 
-export async function fetchLiveTradingViewQuotes(forceRefresh = false): Promise<Record<string, TradingViewQuote>> {
+export async function fetchLiveTradingViewQuotes(
+  forceRefresh = false,
+  fastWsOnly = false
+): Promise<Record<string, TradingViewQuote>> {
   startTradingViewWebSocketStream();
   startDerivServerStreamBridge();
   const now = Date.now();
@@ -959,6 +978,49 @@ export async function fetchLiveTradingViewQuotes(forceRefresh = false): Promise<
       typeof tvQuotesCache['FX:EURUSD']?.recommendAll === 'number'
   );
   const wsFresh = tvWsConnected && now - tvWsLastTickAt < 15000 && hasCachedLiveGold && hasScannerTechnicals;
+
+  // Fast serverless tick overlay: reuse <15s scanner indicators and fetch fresh TradingView WS ticks in ~250ms
+  if ((fastWsOnly || (!tvWsConnected && !forceRefresh)) && hasCachedLiveGold && hasScannerTechnicals && now - lastTvQuotesFetch < 15000) {
+    if (!tvWsConnected && now - lastTvQuotesFetch >= 500) {
+      const wsTicks = await fetchTradingViewWsSnapshot(TV_WS_SYMBOLS, 950);
+      if (Object.keys(wsTicks).length > 0) {
+        const mergedCache: Record<string, TradingViewQuote> = { ...tvQuotesCache };
+        for (const [symKey, wsQ] of Object.entries(wsTicks)) {
+          if (!wsQ || !(wsQ.price > 0)) continue;
+          const prev = mergedCache[symKey];
+          const combined: TradingViewQuote = {
+            ...(prev || {}),
+            ...wsQ,
+            symbol: prev?.symbol || wsQ.symbol,
+            isFallback: false,
+            timeframeSignals: prev?.timeframeSignals,
+            recommendAll: prev?.recommendAll,
+            recommendMa: prev?.recommendMa,
+            recommendOther: prev?.recommendOther,
+            rsi: prev?.rsi,
+            macd: prev?.macd,
+            macdSignal: prev?.macdSignal,
+            ema20: prev?.ema20,
+            ema50: prev?.ema50,
+            ema200: prev?.ema200,
+            atr: prev?.atr,
+            adx: prev?.adx,
+            bbUpper: prev?.bbUpper,
+            bbLower: prev?.bbLower,
+            pivotMiddle: prev?.pivotMiddle,
+            pivotR1: prev?.pivotR1,
+            pivotS1: prev?.pivotS1,
+            pivotR2: prev?.pivotR2,
+            pivotS2: prev?.pivotS2,
+          };
+          applyTvQuoteAliases(mergedCache, symKey, combined);
+        }
+        tvQuotesCache = mergedCache;
+        lastTvQuotesFetch = Date.now();
+      }
+    }
+    return tvQuotesCache;
+  }
 
   // When TradingView WebSocket + Scanner indicators are both hydrated, return cache immediately (0ms delay!)
   // and refresh REST technical indicator columns non-blockingly in background every 5s.
@@ -974,7 +1036,7 @@ export async function fetchLiveTradingViewQuotes(forceRefresh = false): Promise<
       }
       return tvQuotesCache;
     }
-    if (now - lastTvQuotesFetch < 800) {
+    if (now - lastTvQuotesFetch < 500) {
       return tvQuotesCache;
     }
   }
@@ -1043,7 +1105,7 @@ export async function fetchLiveTradingViewQuotes(forceRefresh = false): Promise<
       .catch(() => ({ data: [] }));
 
   try {
-    const [forexRes, cfdRes, americaRes, kenyaRes, cryptoRes, futuresRes, bondRes] = await Promise.all([
+    const [forexRes, cfdRes, americaRes, kenyaRes, cryptoRes, futuresRes, bondRes, wsSnapshotOverlay] = await Promise.all([
       scanPost('https://scanner.tradingview.com/forex/scan', forexTickers, tvColumns),
       scanPost('https://scanner.tradingview.com/cfd/scan', cfdTickers, tvColumns),
       scanPost('https://scanner.tradingview.com/america/scan', americaTickers, stockColumns),
@@ -1051,6 +1113,7 @@ export async function fetchLiveTradingViewQuotes(forceRefresh = false): Promise<
       scanPost('https://scanner.tradingview.com/crypto/scan', cryptoTickers, tvColumns),
       scanPost('https://scanner.tradingview.com/futures/scan', futuresTickers, tvColumns),
       scanPost('https://scanner.tradingview.com/bonds/scan', bondTickers, tvColumns),
+      !tvWsConnected ? fetchTradingViewWsSnapshot(TV_WS_SYMBOLS, 1100) : Promise.resolve({} as Record<string, TradingViewQuote>),
     ]);
 
     const updated: Record<string, TradingViewQuote> = {};
@@ -1190,11 +1253,44 @@ export async function fetchLiveTradingViewQuotes(forceRefresh = false): Promise<
     processData(futuresRes.data, false);
     processData(bondRes.data, false);
 
-    // If REST scanner failed/throttled, pull exact TradingView prices via one-shot WebSocket snapshot
-    if (liveTvCount === 0 && !updated['OANDA:XAUUSD']) {
-      const wsSnapshot = await fetchTradingViewWsSnapshot(TV_WS_SYMBOLS, 3200);
+    // Overlay real-time TradingView WebSocket snapshot ticks on top of CloudFront-cached REST scanner data
+    const wsSnapshot =
+      Object.keys(wsSnapshotOverlay || {}).length > 0
+        ? wsSnapshotOverlay
+        : liveTvCount === 0 && !updated['OANDA:XAUUSD']
+        ? await fetchTradingViewWsSnapshot(TV_WS_SYMBOLS, 2400)
+        : {};
+
+    if (Object.keys(wsSnapshot).length > 0) {
       for (const [k, v] of Object.entries(wsSnapshot)) {
-        updated[k] = { ...v, isFallback: false };
+        if (!v || !(v.price > 0)) continue;
+        const prevUpdated = updated[k];
+        const mergedSnap: TradingViewQuote = {
+          ...(prevUpdated || {}),
+          ...v,
+          symbol: prevUpdated?.symbol || v.symbol,
+          isFallback: false,
+          timeframeSignals: prevUpdated?.timeframeSignals,
+          recommendAll: prevUpdated?.recommendAll,
+          recommendMa: prevUpdated?.recommendMa,
+          recommendOther: prevUpdated?.recommendOther,
+          rsi: prevUpdated?.rsi,
+          macd: prevUpdated?.macd,
+          macdSignal: prevUpdated?.macdSignal,
+          ema20: prevUpdated?.ema20,
+          ema50: prevUpdated?.ema50,
+          ema200: prevUpdated?.ema200,
+          atr: prevUpdated?.atr,
+          adx: prevUpdated?.adx,
+          bbUpper: prevUpdated?.bbUpper,
+          bbLower: prevUpdated?.bbLower,
+          pivotMiddle: prevUpdated?.pivotMiddle,
+          pivotR1: prevUpdated?.pivotR1,
+          pivotS1: prevUpdated?.pivotS1,
+          pivotR2: prevUpdated?.pivotR2,
+          pivotS2: prevUpdated?.pivotS2,
+        };
+        applyTvQuoteAliases(updated, k, mergedSnap);
       }
       if (wsSnapshot['OANDA:XAUUSD'] || wsSnapshot['FX:EURUSD']) {
         liveTvCount += Object.keys(wsSnapshot).length;
@@ -1507,7 +1603,8 @@ export async function fetchLiveTradingViewQuotes(forceRefresh = false): Promise<
 app.get('/api/tradingview/prices', async (req, res) => {
   try {
     const force = req.query.force === '1' || req.query.refresh === '1';
-    const rawQuotes = await fetchLiveTradingViewQuotes(force);
+    const fast = req.query.fast === '1';
+    const rawQuotes = await fetchLiveTradingViewQuotes(force, fast);
     const quotes = req.query.aliases === '1' ? rawQuotes : buildCanonicalWireQuotes(rawQuotes);
     return res.json({
       success: true,
