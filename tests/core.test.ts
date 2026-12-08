@@ -626,3 +626,86 @@ test('missing quote without OHLCV marks feedStatus FALLBACK, avoids fake 1/5 HTF
   assert.ok(hydrated.confluenceCount >= 3);
 });
 
+test('computeTimeframeSignalLevels automatically uses live quote bid/ask spread over static estimates', () => {
+  clearSignalStabilityCache();
+  const wideSpreadQuote = {
+    price: 1.095,
+    bid: 1.0942,
+    ask: 1.0968, // 26 pips wide live spread — far above 25% of a 5m TP1 target!
+    changePercent: 0.45,
+    recommendAll: 0.65,
+    recommendMa: 0.72,
+    recommendOther: 0.55,
+    adx: 32,
+    rsi: 62,
+    ema20: 1.0935,
+    ema50: 1.0915,
+    isFallback: false,
+    timeframeSignals: {
+      '5': { recommendAll: 0.65, recommendMa: 0.72, recommendOther: 0.55, adx: 32, rsi: 62 },
+      '15': { recommendAll: 0.6, recommendMa: 0.68, recommendOther: 0.5, adx: 30, rsi: 60 },
+      '60': { recommendAll: 0.58, recommendMa: 0.65, recommendOther: 0.48, adx: 29, rsi: 59 },
+    },
+  };
+
+  const blockedByLiveSpread = computeTimeframeSignalLevels({
+    symbol: 'EURUSD',
+    spotPrice: 1.095,
+    timeframe: '5m',
+    quote: wideSpreadQuote,
+    pipSpreadStr: '0.6 pips', // Static estimate would look tight, but live bid/ask must block it
+    market: 'FOREX',
+    disableStability: true,
+  });
+
+  assert.equal(blockedByLiveSpread.isTradeable, false);
+  assert.equal(blockedByLiveSpread.signalGrade, 'C');
+  assert.ok(blockedByLiveSpread.spreadGuardNote?.includes('Live Spread Caution'));
+});
+
+test('findBestPairSignal verifies candidates with real OHLCV structure, Order Flow zones, and live bid/ask spreads', () => {
+  clearSignalStabilityCache();
+  const bullBars = buildTrendingCandles('up', 1.09, 60);
+  const lastClose = bullBars[bullBars.length - 1].close;
+  const best = findBestPairSignal({
+    symbol: 'EURUSD',
+    spotPrice: lastClose,
+    quote: {
+      price: lastClose,
+      bid: lastClose - 0.00004,
+      ask: lastClose + 0.00004,
+      changePercent: 0.5,
+      recommendAll: 0.68,
+      recommendMa: 0.75,
+      recommendOther: 0.55,
+      adx: 33,
+      rsi: 63,
+      isFallback: false,
+    },
+    market: 'FOREX',
+    htfCandles: {
+      '15m': bullBars,
+      '1H': bullBars,
+      '4H': bullBars,
+    },
+    resolveOrderFlowZones: () => ({
+      orderBlocks: [
+        {
+          type: 'BEARISH',
+          kind: 'OB',
+          priceLow: lastClose + 0.0042,
+          priceHigh: lastClose + 0.0055,
+          midpoint: lastClose + 0.0048,
+        },
+      ],
+      liquidityPools: [{ type: 'BSL', price: lastClose + 0.006 }],
+    }),
+    candidateTimeframes: ['1H', '15m'],
+  });
+
+  assert.equal(best.bestSignal.feedStatus, 'OHLCV');
+  assert.equal(best.bestSignal.isTradeable, true);
+  assert.ok(best.bestSignal.spreadGuardNote?.includes('Live Spread'));
+});
+
+

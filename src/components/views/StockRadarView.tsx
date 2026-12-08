@@ -116,6 +116,7 @@ import {
   computeCurrencyStrengthFromQuotes,
   computeTimeframeSignalLevels,
   findBestPairSignal,
+  getHigherTimeframeChain,
   getTimeframeProfile,
   resolveQuoteForTimeframe,
   sanitizeRiskRewardString,
@@ -126,6 +127,7 @@ import { recordTrackedSignal, evaluateTrackedSignalsAgainstQuotes, computeSymbol
 import { detectRealOrderBlocksAndPools } from '../../utils/orderFlowEngine.ts';
 import { openPaperTradeFromSignal, parseNumericLevel } from '../../utils/paperTradeManager.ts';
 import { useNewsGuard } from '../../utils/newsGuard.ts';
+import { useVerifiedOhlcvMap } from '../../utils/ohlcvScannerCache.ts';
 
 export interface TradingSignal {
   action: 'STRONG BUY' | 'BUY' | 'NEUTRAL' | 'HOLD' | 'SELL' | 'STRONG SELL';
@@ -2000,9 +2002,9 @@ export const StockRadarView: React.FC = () => {
   const [forexViewMode, setForexViewMode] = useState<'grid' | 'table'>('grid');
   const [forexSentimentFilter, setForexSentimentFilter] = useState<'ALL' | 'BULLISH' | 'BEARISH' | 'CONFIRMED'>('ALL');
 
-  // Live timeframe-aligned signal evaluator for any asset (with per-pair Best Timeframe, FX Strength, Scorecard & Spread guards)
+  // Live timeframe-aligned signal evaluator for any asset (with per-pair Best Timeframe, FX Strength, Scorecard, Order Flow & Live Spread guards)
   const getLiveAssetSignal = useCallback(
-    (asset: StockProfile, candlesOverride?: Candle[]) => {
+    (asset: StockProfile, candlesOverride?: Candle[], htfCandlesOverride?: Record<string, Candle[]>) => {
       const tvQ = lookupTradingViewQuote(liveTvQuotes, asset.ticker);
       const spot = tvQ && tvQ.price > 0 ? tvQ.price : asset.currentPrice;
       const cleanSym = asset.ticker.replace('/', '');
@@ -2016,6 +2018,8 @@ export const StockRadarView: React.FC = () => {
               changeValue: asset.changeValue,
               isFallback: true,
             };
+      const liveBid = tvQ && tvQ.price > 0 ? tvQ.bid : undefined;
+      const liveAsk = tvQ && tvQ.price > 0 ? tvQ.ask : undefined;
 
       const bestMatch = findBestPairSignal({
         symbol: cleanSym,
@@ -2023,23 +2027,38 @@ export const StockRadarView: React.FC = () => {
         quote: effectiveQuote,
         market: asset.market,
         macroContext: enrichedMacroContext,
+        htfCandles: htfCandlesOverride,
+        resolveOrderFlowZones: (_tf, bars) =>
+          detectRealOrderBlocksAndPools(bars as Candle[], spot, asset.ticker),
+        bid: liveBid,
+        ask: liveAsk,
         pipSpreadStr: asset.pipSpread,
       });
 
       const targetTf = autoBestTfPerPair ? bestMatch.bestTimeframe : (timeframe || '15m');
       const edge = computeSymbolScorecardEdge(asset.ticker, targetTf);
+      const effectiveTfBars = candlesOverride || htfCandlesOverride?.[targetTf];
+      const flowZones =
+        effectiveTfBars && effectiveTfBars.length >= 12
+          ? detectRealOrderBlocksAndPools(effectiveTfBars, spot, asset.ticker)
+          : null;
       const computed =
-        autoBestTfPerPair && !candlesOverride && !edge
+        autoBestTfPerPair && !candlesOverride && !edge && !htfCandlesOverride
           ? bestMatch.bestSignal
           : computeTimeframeSignalLevels({
               symbol: cleanSym,
               spotPrice: spot,
               timeframe: targetTf,
               quote: effectiveQuote,
-              candles: candlesOverride,
+              candles: effectiveTfBars,
               market: asset.market,
               macroContext: enrichedMacroContext,
+              htfCandles: htfCandlesOverride,
+              orderBlocks: flowZones?.orderBlocks,
+              liquidityPools: flowZones?.liquidityPools,
               scorecardEdge: edge || undefined,
+              bid: liveBid,
+              ask: liveAsk,
               pipSpreadStr: asset.pipSpread,
               stabilityKey: `${cleanSym}:${targetTf}:strip`,
             });
@@ -2067,20 +2086,67 @@ export const StockRadarView: React.FC = () => {
     [liveTvQuotes, timeframe, enrichedMacroContext, scorecardVersion, autoBestTfPerPair]
   );
 
-  // Top 3 Live Setups Leaderboard ranked across all featured assets (prioritizing Grade A+/A/B confirmed setups)
-  const topLiveSetups = useMemo(() => {
+  // Pass 1: Identify top 5 live candidates to verify with real multi-timeframe OHLCV + Order Flow structure
+  const topCandidateAssets = useMemo(() => {
     const scored = FEATURED_ASSETS.map((asset) => {
       const sig = getLiveAssetSignal(asset);
+      const isLive = Boolean(sig.tvQ && sig.tvQ.price > 0 && sig.tvQ.isFallback !== true);
+      const rank =
+        (isLive ? 40 : 0) +
+        sig.score +
+        sig.confluenceCount * 4 +
+        (sig.adxValue >= 25 ? 4 : 0) +
+        (sig.isTradeable ? 15 : 0);
+      return { asset, sig, rank };
+    });
+    scored.sort((a, b) => b.rank - a.rank);
+    return scored.slice(0, 6);
+  }, [getLiveAssetSignal]);
+
+  const topOhlcvRequests = useMemo(
+    () =>
+      topCandidateAssets.map(({ asset, sig }) => {
+        const tf = sig.signalTimeframe || sig.bestTimeframe || '1H';
+        const htf = getHigherTimeframeChain(tf)[0];
+        return {
+          symbol: asset.ticker,
+          timeframes: Array.from(new Set([tf, htf || '1H'])).slice(0, 2),
+        };
+      }),
+    [topCandidateAssets]
+  );
+
+  const verifiedTopOhlcvMap = useVerifiedOhlcvMap(topOhlcvRequests);
+
+  // Pass 2: Top 3 Live Setups Leaderboard verified with real OHLCV candles, Order Blocks, and live Bid/Ask spreads
+  const topLiveSetups = useMemo(() => {
+    const verifiedTop = topCandidateAssets.map(({ asset }) => {
+      const cleanSym = asset.ticker.replace('/', '');
+      const htfMap = verifiedTopOhlcvMap[asset.ticker] || verifiedTopOhlcvMap[cleanSym];
+      const sig = getLiveAssetSignal(asset, undefined, htfMap);
       return { asset, sig };
     });
 
-    scored.sort((a, b) => {
-      const scoreA = a.sig.score + a.sig.confluenceCount * 4 + (a.sig.adxValue >= 25 ? 4 : 0) + (a.sig.isTradeable ? 15 : 0);
-      const scoreB = b.sig.score + b.sig.confluenceCount * 4 + (b.sig.adxValue >= 25 ? 4 : 0) + (b.sig.isTradeable ? 15 : 0);
+    verifiedTop.sort((a, b) => {
+      const aLive = Boolean(a.sig.tvQ && a.sig.tvQ.price > 0 && a.sig.tvQ.isFallback !== true);
+      const bLive = Boolean(b.sig.tvQ && b.sig.tvQ.price > 0 && b.sig.tvQ.isFallback !== true);
+      if (aLive !== bLive) return aLive ? -1 : 1;
+      const scoreA =
+        a.sig.score +
+        a.sig.confluenceCount * 4 +
+        (a.sig.computed.feedStatus === 'OHLCV' ? 3 : 0) +
+        (a.sig.adxValue >= 25 ? 4 : 0) +
+        (a.sig.isTradeable ? 15 : 0);
+      const scoreB =
+        b.sig.score +
+        b.sig.confluenceCount * 4 +
+        (b.sig.computed.feedStatus === 'OHLCV' ? 3 : 0) +
+        (b.sig.adxValue >= 25 ? 4 : 0) +
+        (b.sig.isTradeable ? 15 : 0);
       return scoreB - scoreA;
     });
-    return scored.slice(0, 3);
-  }, [getLiveAssetSignal]);
+    return verifiedTop.slice(0, 3);
+  }, [topCandidateAssets, verifiedTopOhlcvMap, getLiveAssetSignal]);
 
   // Dedicated full roster of all 34 Forex pairs
   const allForexPairs = useMemo(() => {
@@ -3037,6 +3103,8 @@ Summary: ${sig.summary}`;
       orderBlocks: orderFlowZones?.orderBlocks,
       liquidityPools: orderFlowZones?.liquidityPools,
       scorecardEdge: scorecardEdge || undefined,
+      bid: currentTv?.bid,
+      ask: currentTv?.ask,
       pipSpreadStr: selectedStock.pipSpread,
       stabilityKey: `${selectedStock.ticker.replace('/', '')}:${tfProfile.label}:active`,
     });
@@ -3049,6 +3117,11 @@ Summary: ${sig.summary}`;
       macroContext: enrichedMacroContext,
       newsHazard: radarNewsGuard,
       htfCandles: effectiveHtfCandles,
+      resolveOrderFlowZones: (_tf, bars) =>
+        detectRealOrderBlocksAndPools(bars as Candle[], p, selectedStock.ticker),
+      scorecardEdge: scorecardEdge || undefined,
+      bid: currentTv?.bid,
+      ask: currentTv?.ask,
       pipSpreadStr: selectedStock.pipSpread,
     });
 
@@ -3597,6 +3670,14 @@ Summary: ${sig.summary}`;
                       <span>{sig.action}</span>
                       <span className="text-[#0df2c9]">{sig.score}%</span>
                       <span className={`text-[9px] ${sig.signalGrade === 'C' ? 'text-amber-300' : 'text-slate-400'}`}>{sig.signalGrade}</span>
+                      {sig.computed.feedStatus === 'OHLCV' && (
+                        <span
+                          className="text-[8px] px-1 py-0.2 rounded bg-teal-500/20 text-[#0df2c9] border border-teal-500/35"
+                          title="Verified with live OHLCV structure, Order Blocks & Bid/Ask spread"
+                        >
+                          OHLCV
+                        </span>
+                      )}
                     </button>
                   );
                 })}

@@ -19,6 +19,7 @@ import {
 import {
   computeCurrencyStrengthFromQuotes,
   findBestPairSignal,
+  getHigherTimeframeChain,
   getSymbolPrecision,
   type BestPairSignalResult,
 } from '../../utils/signalEngine.ts';
@@ -27,6 +28,9 @@ import {
   recordTrackedSignal,
   type ServerLeaderboardPayload,
 } from '../../utils/signalScorecard.ts';
+import { useVerifiedOhlcvMap } from '../../utils/ohlcvScannerCache.ts';
+import { detectRealOrderBlocksAndPools } from '../../utils/orderFlowEngine.ts';
+import type { Candle } from '../../utils/stockCandles.ts';
 
 interface WatchlistInstrument {
   symbol: string;
@@ -84,11 +88,46 @@ export const TopSetupsCommandCard: React.FC = () => {
     };
   }, []);
 
-  const evaluated = useMemo(() => {
+  const macroEnriched = useMemo(() => {
     const macroBase = extractMacroCorrelationContext(liveQuotes);
     const currencyStrengths = computeCurrencyStrengthFromQuotes(liveQuotes, '1H');
-    const enrichedMacro = { ...(macroBase || {}), currencyStrengths };
+    return { ...(macroBase || {}), currencyStrengths };
+  }, [liveQuotes]);
 
+  // Pass 1: rank live quote candidates to decide which top 5 instruments to verify with real multi-TF OHLCV candles
+  const ohlcvVerificationRequests = useMemo(() => {
+    const preRanked: Array<{ inst: WatchlistInstrument; bestTf: string; rankScore: number }> = [];
+    for (const inst of COMMAND_WATCHLIST) {
+      const cleanSym = inst.symbol.replace('/', '').toUpperCase();
+      const q = lookupTradingViewQuote(liveQuotes, inst.symbol) || lookupTradingViewQuote(liveQuotes, cleanSym);
+      if (!q || !(q.price > 0) || q.isFallback === true) continue;
+      const quickBest = findBestPairSignal({
+        symbol: cleanSym,
+        spotPrice: q.price,
+        quote: q,
+        market: inst.market,
+        macroContext: macroEnriched,
+      });
+      preRanked.push({
+        inst,
+        bestTf: quickBest.bestTimeframe,
+        rankScore:
+          quickBest.rankScore +
+          quickBest.bestSignal.confidenceScore +
+          (quickBest.bestSignal.isTradeable ? 25 : 0),
+      });
+    }
+    preRanked.sort((a, b) => b.rankScore - a.rankScore);
+    return preRanked.slice(0, 5).map(({ inst, bestTf }) => {
+      const htf = getHigherTimeframeChain(bestTf)[0];
+      const timeframes = Array.from(new Set([bestTf, htf || '1H', '4H'])).slice(0, 2);
+      return { symbol: inst.symbol, timeframes };
+    });
+  }, [liveQuotes, macroEnriched]);
+
+  const verifiedOhlcvBySymbol = useVerifiedOhlcvMap(ohlcvVerificationRequests);
+
+  const evaluated = useMemo(() => {
     const byPairMap = new Map<string, { winRate: number; resolved: number }>();
     if (leaderboard?.byPair) {
       for (const row of leaderboard.byPair) {
@@ -106,19 +145,27 @@ export const TopSetupsCommandCard: React.FC = () => {
       if (!q || !(q.price > 0)) continue;
 
       const isLiveQuote = q.isFallback !== true;
+      const spot = q.price;
+      const pairHtfCandles = verifiedOhlcvBySymbol[inst.symbol] || verifiedOhlcvBySymbol[cleanSym];
+
       const bestMatch = findBestPairSignal({
         symbol: cleanSym,
-        spotPrice: q.price,
+        spotPrice: spot,
         quote: q,
         market: inst.market,
-        macroContext: enrichedMacro,
+        macroContext: macroEnriched,
+        htfCandles: pairHtfCandles,
+        resolveOrderFlowZones: (_tf, bars) =>
+          detectRealOrderBlocksAndPools(bars as Candle[], spot, inst.symbol),
+        bid: q.bid,
+        ask: q.ask,
       });
-      const decimals = getSymbolPrecision(inst.symbol, q.price, inst.market);
+      const decimals = getSymbolPrecision(inst.symbol, spot, inst.market);
       const pairStats = byPairMap.get(inst.symbol.toUpperCase()) || byPairMap.get(cleanSym);
 
       items.push({
         instrument: inst,
-        price: q.price,
+        price: spot,
         isLiveQuote,
         changePercent: Number(q.changePercent || 0),
         bestMatch,
@@ -147,7 +194,7 @@ export const TopSetupsCommandCard: React.FC = () => {
       liveCount,
       confirmedCount,
     };
-  }, [liveQuotes, leaderboard]);
+  }, [liveQuotes, leaderboard, macroEnriched, verifiedOhlcvBySymbol]);
 
   const handleOpenChart = (symbol: string, timeframe: string) => {
     try {
@@ -280,7 +327,11 @@ export const TopSetupsCommandCard: React.FC = () => {
                               : 'bg-amber-500/15 text-amber-300 border-amber-500/35'
                           }`}
                         >
-                          {item.isLiveQuote ? 'TV LIVE' : 'FALLBACK'}
+                          {!item.isLiveQuote
+                            ? 'FALLBACK'
+                            : sig.feedStatus === 'OHLCV'
+                            ? 'OHLCV+OB'
+                            : 'TV LIVE'}
                         </span>
                         <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-[#101c33] text-cyan-300 border border-[#1d3258]">
                           {item.bestMatch.bestTimeframe}

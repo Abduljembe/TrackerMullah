@@ -666,7 +666,7 @@ export function evaluateTradingSession(
   };
 }
 
-function getHigherTimeframeChain(rawTf: string): string[] {
+export function getHigherTimeframeChain(rawTf: string): string[] {
   const norm = getTimeframeProfile(rawTf).normalized;
   if (norm === '1s' || norm === 'M1' || norm === 'M3' || norm === 'M5') return ['15m', '1H'];
   if (norm === 'M15' || norm === 'M30' || norm === '45m') return ['1H', '4H'];
@@ -1161,29 +1161,35 @@ function lookupHtfCandles(
   return undefined;
 }
 
-function parseEffectiveSpreadPrice(
+function parseEffectiveSpreadInfo(
   symbol: string,
   spotPrice: number,
   bid?: number,
   ask?: number,
   pipSpreadStr?: string
-): number {
-  if (typeof bid === 'number' && typeof ask === 'number' && bid > 0 && ask > bid) {
-    return ask - bid;
+): { spreadPrice: number; isLiveBidAsk: boolean } {
+  if (
+    typeof bid === 'number' &&
+    typeof ask === 'number' &&
+    bid > 0 &&
+    ask > bid &&
+    (spotPrice <= 0 || ask - bid < spotPrice * 0.12)
+  ) {
+    return { spreadPrice: ask - bid, isLiveBidAsk: true };
   }
-  if (!pipSpreadStr) return 0;
+  if (!pipSpreadStr) return { spreadPrice: 0, isLiveBidAsk: false };
   const numMatch = pipSpreadStr.replace(/,/g, '').match(/([0-9]+(?:\.[0-9]+)?)/);
-  if (!numMatch) return 0;
+  if (!numMatch) return { spreadPrice: 0, isLiveBidAsk: false };
   const val = parseFloat(numMatch[1]);
-  if (!Number.isFinite(val) || val <= 0) return 0;
+  if (!Number.isFinite(val) || val <= 0) return { spreadPrice: 0, isLiveBidAsk: false };
   const lower = pipSpreadStr.toLowerCase();
   const s = symbol.toUpperCase();
   if (lower.includes('pip')) {
-    if (s.includes('XAU') || s.includes('GOLD')) return val * 0.1;
-    if (s.includes('JPY') || s.includes('KES') || spotPrice >= 20) return val * 0.01;
-    return val * 0.0001;
+    if (s.includes('XAU') || s.includes('GOLD')) return { spreadPrice: val * 0.1, isLiveBidAsk: false };
+    if (s.includes('JPY') || s.includes('KES') || spotPrice >= 20) return { spreadPrice: val * 0.01, isLiveBidAsk: false };
+    return { spreadPrice: val * 0.0001, isLiveBidAsk: false };
   }
-  return val;
+  return { spreadPrice: val, isLiveBidAsk: false };
 }
 
 /**
@@ -2165,8 +2171,12 @@ export function computeTimeframeSignalLevels(params: {
     tp2Distance = Number(Math.min(slDistance * MAX_RISK_REWARD, tp1Distance * 1.55).toFixed(decimals));
   }
 
-  // Spread-to-Target Scalp Guard: block short-TF signals when live spread eats >25% of TP1 (>35% on Intraday/Swing)
-  const effectiveSpread = parseEffectiveSpreadPrice(s, spotPrice, bid, ask, pipSpreadStr);
+  // Spread-to-Target Scalp Guard: prefer live quote bid/ask spread, falling back to static asset spread estimate
+  const effectiveBid = typeof bid === 'number' && bid > 0 ? bid : quote?.bid;
+  const effectiveAsk = typeof ask === 'number' && ask > 0 ? ask : quote?.ask;
+  const spreadInfo = parseEffectiveSpreadInfo(s, spotPrice, effectiveBid, effectiveAsk, pipSpreadStr);
+  const effectiveSpread = spreadInfo.spreadPrice;
+  const spreadSourceLabel = spreadInfo.isLiveBidAsk ? 'Live Spread' : 'Est Spread';
   const spreadToTp1Pct = tp1Distance > 0 && effectiveSpread > 0 ? (effectiveSpread / tp1Distance) * 100 : 0;
   const maxAllowedSpreadPct = tf.category === 'Ultra-Scalp' || tf.category === 'Scalp' ? 25 : 35;
   let finalIsTradeable = evalRes.isTradeable;
@@ -2201,11 +2211,11 @@ export function computeTimeframeSignalLevels(params: {
       finalGrade = 'C';
       finalTier = 'EARLY_BIAS';
       executionMode = 'WAIT_FOR_CONFIRMATION';
-      finalWaitReason = `Spread Caution: spread (${effectiveSpread.toFixed(decimals)}) consumes ${pctRounded}% of ${tf.label} TP1 (> ${maxAllowedSpreadPct}% cap) — consider 1H+ or tighter spread.`;
-      finalSetupLabel = `${tf.label} Early ${direction} Bias (Wide Spread ${pctRounded}% of TP1)`;
-      spreadGuardNote = `Spread Caution (${pctRounded}% of TP1)`;
+      finalWaitReason = `${spreadSourceLabel} Caution: spread (${effectiveSpread.toFixed(decimals)}) consumes ${pctRounded}% of ${tf.label} TP1 (> ${maxAllowedSpreadPct}% cap) — consider 1H+ or tighter spread.`;
+      finalSetupLabel = `${tf.label} Early ${direction} Bias (Wide ${spreadSourceLabel} ${pctRounded}% of TP1)`;
+      spreadGuardNote = `${spreadSourceLabel} Caution (${pctRounded}% of TP1)`;
     } else {
-      spreadGuardNote = `Spread ${pctRounded}% of TP1 (OK)`;
+      spreadGuardNote = `${spreadSourceLabel} ${pctRounded}% of TP1 (OK)`;
     }
   }
 
@@ -2356,6 +2366,14 @@ export function findBestPairSignal(params: {
   macroContext?: MacroCorrelationContext;
   newsHazard?: NewsHazardInput;
   htfCandles?: Record<string, SignalCandleInput[]>;
+  htfOrderFlow?: Record<string, { orderBlocks?: OrderBlockZoneInput[]; liquidityPools?: LiquidityPoolInput[] }>;
+  resolveOrderFlowZones?: (
+    timeframe: string,
+    candles: SignalCandleInput[]
+  ) => { orderBlocks?: OrderBlockZoneInput[]; liquidityPools?: LiquidityPoolInput[] } | null | undefined;
+  scorecardEdge?: ScorecardEdgeInput;
+  bid?: number;
+  ask?: number;
   pipSpreadStr?: string;
   candidateTimeframes?: string[];
   nowMs?: number;
@@ -2368,6 +2386,11 @@ export function findBestPairSignal(params: {
     macroContext,
     newsHazard,
     htfCandles,
+    htfOrderFlow,
+    resolveOrderFlowZones,
+    scorecardEdge,
+    bid,
+    ask,
     pipSpreadStr,
     candidateTimeframes,
     nowMs,
@@ -2377,9 +2400,12 @@ export function findBestPairSignal(params: {
   const framesToTest = candidateTimeframes && candidateTimeframes.length > 0
     ? candidateTimeframes
     : pairProfile.preferredTimeframes;
+  const effectiveBid = typeof bid === 'number' && bid > 0 ? bid : quote?.bid;
+  const effectiveAsk = typeof ask === 'number' && ask > 0 ? ask : quote?.ask;
 
   const evaluations = framesToTest.map((tf, idx) => {
     const tfCandles = lookupHtfCandles(htfCandles, tf);
+    const directFlow = htfOrderFlow?.[tf] || (tfCandles && tfCandles.length >= 12 ? resolveOrderFlowZones?.(tf, tfCandles) : null);
     const sig = computeTimeframeSignalLevels({
       symbol,
       spotPrice,
@@ -2390,6 +2416,11 @@ export function findBestPairSignal(params: {
       macroContext,
       newsHazard,
       htfCandles,
+      orderBlocks: directFlow?.orderBlocks,
+      liquidityPools: directFlow?.liquidityPools,
+      scorecardEdge,
+      bid: effectiveBid,
+      ask: effectiveAsk,
       pipSpreadStr,
       disableStability: true,
       nowMs,
@@ -2400,6 +2431,7 @@ export function findBestPairSignal(params: {
       (sig.isTradeable ? 18 : 0) +
       (sig.signalGrade === 'A+' ? 8 : sig.signalGrade === 'A' ? 5 : sig.signalGrade === 'B' ? 2 : 0) +
       sig.confluenceCount * 3 +
+      (sig.feedStatus === 'OHLCV' ? 3 : 0) +
       (adx >= pairProfile.minTrendAdx + 4 ? 4 : adx < pairProfile.minTrendAdx ? -4 : 0) +
       (framesToTest.length - idx); // Tie-break gently toward the pair's primary sweet-spot TF
 
