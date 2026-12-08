@@ -41,7 +41,7 @@ export async function fetchCachedOhlcvCandles(
   timeframe: string
 ): Promise<Candle[] | null> {
   const cleanSym = ticker.trim().toUpperCase().replace('/', '').replace(/\s+/g, '');
-  if (!cleanSym || /^(R_|1HZ|BOOM|CRASH|STP|JD\d+|RB\d+)/.test(cleanSym)) {
+  if (!cleanSym) {
     return null;
   }
   const key = makeCacheKey(ticker, timeframe);

@@ -14,6 +14,7 @@ import {
   MAX_RISK_REWARD,
   computeCurrencyStrengthFromQuotes,
   getTimeframeProfile,
+  getHigherTimeframeChain,
   computeTimeframeSignalLevels,
   clampRiskRewardRatio,
   formatRiskReward,
@@ -21,11 +22,20 @@ import {
   resolveQuoteForTimeframe,
   type MacroCorrelationContext,
   type NewsHazardInput,
+  type SignalCandleInput,
 } from './src/utils/signalEngine.ts';
+import { detectRealOrderBlocksAndPools } from './src/utils/orderFlowEngine.ts';
 import { compileAndRunPineScript } from './src/utils/pineScriptEngine.ts';
 import { corsMiddleware, requireApiAuth, timingSafeSecretMatch, type AuthenticatedRequest } from './server/middleware/security.ts';
 import { createBrokerRouter } from './server/routes/brokerRoutes.ts';
 import { serverSignalGrader } from './server/services/signalOutcomeGrader.ts';
+import {
+  resolveDerivSpec,
+  buildDerivQuoteFromCandlesAndTick,
+  getCachedServerDerivCandles,
+  fetchServerDerivCandlesOnDemand,
+  startServerDerivWebSocketStream,
+} from './server/services/derivFeedService.ts';
 
 dotenv.config();
 
@@ -694,6 +704,28 @@ async function fetchTradingViewWsSnapshot(symbols: string[], timeoutMs = 3200): 
 }
 
 const derivLiveTelemetryCache: Record<string, { quote: TradingViewQuote; updatedAt: number }> = {};
+let derivServerStreamStarted = false;
+
+function startDerivServerStreamBridge() {
+  if (derivServerStreamStarted || process.env.VERCEL) return;
+  derivServerStreamStarted = true;
+  startServerDerivWebSocketStream((spec, derivQuote) => {
+    const nowMs = Date.now();
+    const normalizedQuote: TradingViewQuote = {
+      ...derivQuote,
+      symbol: spec.appSymbol,
+      isFallback: false,
+    };
+    derivLiveTelemetryCache[spec.appSymbol] = { quote: normalizedQuote, updatedAt: nowMs };
+    tvQuotesCache[spec.appSymbol] = normalizedQuote;
+    tvQuotesCache[spec.appSymbol.replace(/_/g, '')] = normalizedQuote;
+    for (const alias of spec.aliases) {
+      tvQuotesCache[alias] = normalizedQuote;
+    }
+    queueTvQuoteForSse(spec.appSymbol, normalizedQuote);
+    broadcastTvQuotesToSse();
+  });
+}
 
 function extractServerMacroContext(quotes: Record<string, TradingViewQuote>): MacroCorrelationContext {
   const dxy = quotes['DXY'] || quotes['TVC:DXY'];
@@ -781,8 +813,11 @@ function injectDerivQuotes(target: Record<string, TradingViewQuote>, timeIso: st
       return;
     }
 
-    const isSynthetic = clean.startsWith('R_') || clean.includes('1HZ') || clean.includes('BOOM') || clean.includes('CRASH') || clean === 'STP' || clean.startsWith('JD') || clean.startsWith('RB');
-    if (!target[clean] || isSynthetic) {
+    const hasLiveNonFallback = Boolean(
+      target[clean] && target[clean].isFallback === false && target[clean].price > 0
+    );
+    if (!hasLiveNonFallback) {
+      const isSynthetic = clean.startsWith('R_') || clean.includes('1HZ') || clean.includes('BOOM') || clean.includes('CRASH') || clean === 'STP' || clean.startsWith('JD') || clean.startsWith('RB');
       const spread = price * 0.0015;
       const isJpy = clean.includes('JPY');
       const isCryptoSmall = clean.includes('DOGE') || clean.includes('ADA') || clean.includes('XRP');
@@ -799,6 +834,7 @@ function injectDerivQuotes(target: Record<string, TradingViewQuote>, timeIso: st
         low: Number((price - spread).toFixed(digits)),
         open: Number((price - (spread * 0.4)).toFixed(digits)),
         time: timeIso,
+        isFallback: true,
         recommendAll: recAll,
         recommendMa: bullBias ? Math.min(0.8, rsiMag * 1.1) : -Math.min(0.8, rsiMag * 1.1),
         recommendOther: bullBias ? Math.min(0.6, rsiMag * 0.8) : -Math.min(0.6, rsiMag * 0.8),
@@ -914,6 +950,7 @@ function injectDerivQuotes(target: Record<string, TradingViewQuote>, timeIso: st
 
 export async function fetchLiveTradingViewQuotes(forceRefresh = false): Promise<Record<string, TradingViewQuote>> {
   startTradingViewWebSocketStream();
+  startDerivServerStreamBridge();
   const now = Date.now();
   const hasCachedLiveGold = Boolean(tvQuotesCache['OANDA:XAUUSD'] && !tvQuotesCache['OANDA:XAUUSD'].isFallback);
   const hasScannerTechnicals = Boolean(
@@ -1803,9 +1840,10 @@ app.get('/api/ea/signal', async (req, res) => {
     });
   }
 
+  const tfProfile = getTimeframeProfile(tf);
   const liveQuotes = await fetchLiveTradingViewQuotes();
   const clean = symbol.replace('/', '').toUpperCase();
-  const quote = liveQuotes[clean] || liveQuotes[symbol] || liveQuotes[`OANDA:${clean}`] || liveQuotes[`FX:${clean}`];
+  let quote = liveQuotes[clean] || liveQuotes[symbol] || liveQuotes[`OANDA:${clean}`] || liveQuotes[`FX:${clean}`];
 
   const isGold = symbol.includes('XAU') || symbol.includes('GOLD');
   const isJpy = symbol.includes('JPY');
@@ -1819,14 +1857,85 @@ app.get('/api/ea/signal', async (req, res) => {
     else if (isIndex) basePrice = 27744.26;
   }
 
+  // On-demand Deriv WebSocket hydration when requesting a synthetic before background stream settles
+  const derivSpec = resolveDerivSpec(clean);
+  if (derivSpec && (!quote || quote.isFallback === true)) {
+    const [m15Bars, h1Bars] = await Promise.all([
+      fetchServerDerivCandlesOnDemand(derivSpec.appSymbol, '15m', 80),
+      fetchServerDerivCandlesOnDemand(derivSpec.appSymbol, '1H', 80),
+    ]);
+    const hydrated = buildDerivQuoteFromCandlesAndTick({
+      symbol: derivSpec.appSymbol,
+      m15Candles: m15Bars,
+      h1Candles: h1Bars,
+      tickPrice: quote?.isFallback === false ? quote.price : undefined,
+      bid: quote?.bid,
+      ask: quote?.ask,
+    });
+    if (hydrated) {
+      quote = hydrated;
+      basePrice = hydrated.price;
+    }
+  }
+
+  // Hydrate primary + higher timeframe real OHLCV bars & Order Flow structure
+  const htfChain = getHigherTimeframeChain(tfProfile.normalized);
+  const htfTarget = htfChain[0] || (tfProfile.normalized === '1H' ? '4H' : '1H');
+  const [primaryRes, htfRes] = await Promise.allSettled([
+    fetchServerOhlcvHistory(clean, tfProfile.normalized),
+    htfTarget !== tfProfile.normalized
+      ? fetchServerOhlcvHistory(clean, htfTarget)
+      : Promise.resolve(null),
+  ]);
+
+  const toSignalBars = (bars: any[] | undefined): SignalCandleInput[] =>
+    Array.isArray(bars)
+      ? bars.map((b) => ({
+          timeLabel: b.timeLabel,
+          open: b.open,
+          high: b.high,
+          low: b.low,
+          close: b.close,
+          volume: typeof b.volume === 'number' ? b.volume : 0,
+        }))
+      : [];
+
+  const primaryBars =
+    primaryRes.status === 'fulfilled' && primaryRes.value?.success
+      ? toSignalBars(primaryRes.value.candles)
+      : [];
+  const htfBars =
+    htfRes.status === 'fulfilled' && htfRes.value && htfRes.value.success
+      ? toSignalBars(htfRes.value.candles)
+      : [];
+
+  if (primaryBars.length >= 10 && (!quote || quote.isFallback === true)) {
+    basePrice = primaryBars[primaryBars.length - 1].close;
+  }
+
+  const htfCandles: Record<string, SignalCandleInput[]> = {};
+  if (primaryBars.length >= 12) htfCandles[tfProfile.normalized] = primaryBars;
+  if (htfBars.length >= 12) htfCandles[htfTarget] = htfBars;
+
+  const orderFlow =
+    primaryBars.length >= 12
+      ? detectRealOrderBlocksAndPools(primaryBars as any, basePrice, clean)
+      : { orderBlocks: undefined, liquidityPools: undefined };
+
   const macroContext = extractServerMacroContext(liveQuotes);
   const newsHazard = await getServerNewsHazardForSymbol(clean, 30);
 
   const computed = computeTimeframeSignalLevels({
     symbol: clean,
     spotPrice: basePrice,
-    timeframe: tf,
+    timeframe: tfProfile.normalized,
     quote,
+    candles: primaryBars.length >= 12 ? primaryBars : undefined,
+    htfCandles: Object.keys(htfCandles).length > 0 ? htfCandles : undefined,
+    orderBlocks: orderFlow.orderBlocks as any,
+    liquidityPools: orderFlow.liquidityPools as any,
+    bid: quote?.bid,
+    ask: quote?.ask,
     macroContext,
     newsHazard,
   });
@@ -1841,6 +1950,10 @@ app.get('/api/ea/signal', async (req, res) => {
     action: computed.isTradeable ? computed.direction : 'WAIT',
     biasedDirection: computed.direction,
     isTradeable: computed.isTradeable,
+    signalTier: computed.signalTier,
+    feedStatus: computed.feedStatus,
+    ohlcvVerified: primaryBars.length >= 26,
+    spreadGuardNote: computed.spreadGuardNote,
     waitReason: computed.waitReason,
     signalGrade: computed.signalGrade,
     htfAligned: computed.htfAligned,
@@ -1865,7 +1978,7 @@ app.get('/api/ea/signal', async (req, res) => {
     killzoneActive: computed.sessionQuality !== 'OFF_PEAK' && !computed.newsBlocked,
     sessionName: computed.sessionName,
     sessionQuality: computed.sessionQuality,
-    source: 'TRADINGVIEW_REAL_TIME_FEED',
+    source: primaryBars.length >= 26 ? 'OHLCV_ORDERFLOW_ENGINE' : 'TRADINGVIEW_REAL_TIME_FEED',
     serverTimeUtc: new Date().toISOString(),
   });
 });
@@ -2031,7 +2144,19 @@ app.post('/api/ea/ai-scan-and-open', requireApiAuth, async (req, res) => {
     const macroContext = extractServerMacroContext(liveQuotes);
     await getLiveForexFactoryEvents();
 
-    const openCandidates = [];
+    const htfChain = getHigherTimeframeChain(tfProfile.normalized);
+    const htfTarget = htfChain[0] || (tfProfile.normalized === '1H' ? '4H' : '1H');
+
+    // Pass 1: Fast pre-screen across all open scanSpecs
+    const preScreened: Array<{
+      spec: (typeof scanSpecs)[number];
+      q: TradingViewQuote | undefined;
+      spot: number;
+      newsHazard: NewsHazardInput;
+      computed: ReturnType<typeof computeTimeframeSignalLevels>;
+      quickRank: number;
+    }> = [];
+
     for (const spec of scanSpecs) {
       if (!isServerMarketOpen(spec.symbol)) continue;
       const newsHazard = await getServerNewsHazardForSymbol(spec.symbol, 30);
@@ -2052,9 +2177,89 @@ app.post('/api/ea/ai-scan-and-open', requireApiAuth, async (req, res) => {
         quote: q,
         market: spec.market,
         preferredDirection: spec.symbol === 'BOOM1000' ? 'BUY' : spec.symbol === 'CRASH1000' ? 'SELL' : undefined,
+        bid: q?.bid,
+        ask: q?.ask,
         macroContext,
         newsHazard,
+        disableStability: true,
       });
+
+      preScreened.push({
+        spec,
+        q,
+        spot,
+        newsHazard,
+        computed,
+        quickRank: (q && q.isFallback !== true ? 25 : 0) + (computed.isTradeable ? 20 : 0) + computed.confidenceScore,
+      });
+    }
+
+    // Pass 2: Verify the top 6 candidates with real multi-TF OHLCV candles + Order Flow zones
+    const topForOhlcv = new Set(
+      [...preScreened]
+        .sort((a, b) => b.quickRank - a.quickRank)
+        .slice(0, 6)
+        .map((item) => item.spec.symbol)
+    );
+
+    const ohlcvBySymbol = new Map<string, { primaryBars: SignalCandleInput[]; htfBars: SignalCandleInput[] }>();
+    await Promise.allSettled(
+      Array.from(topForOhlcv).map(async (sym) => {
+        const [pRes, hRes] = await Promise.allSettled([
+          fetchServerOhlcvHistory(sym, tfProfile.normalized),
+          htfTarget !== tfProfile.normalized ? fetchServerOhlcvHistory(sym, htfTarget) : Promise.resolve(null),
+        ]);
+        const toBars = (bars: any[] | undefined): SignalCandleInput[] =>
+          Array.isArray(bars)
+            ? bars.map((b) => ({
+                timeLabel: b.timeLabel,
+                open: b.open,
+                high: b.high,
+                low: b.low,
+                close: b.close,
+                volume: typeof b.volume === 'number' ? b.volume : 0,
+              }))
+            : [];
+        const primaryBars = pRes.status === 'fulfilled' && pRes.value?.success ? toBars(pRes.value.candles) : [];
+        const htfBars = hRes.status === 'fulfilled' && hRes.value?.success ? toBars(hRes.value.candles) : [];
+        ohlcvBySymbol.set(sym, { primaryBars, htfBars });
+      })
+    );
+
+    const openCandidates = preScreened.map((entry) => {
+      const { spec, q, newsHazard } = entry;
+      const ohlcvData = ohlcvBySymbol.get(spec.symbol);
+      const primaryBars = ohlcvData?.primaryBars || [];
+      const htfBars = ohlcvData?.htfBars || [];
+      const spot =
+        primaryBars.length >= 10 && (!q || q.isFallback === true)
+          ? primaryBars[primaryBars.length - 1].close
+          : entry.spot;
+
+      let computed = entry.computed;
+      if (primaryBars.length >= 12) {
+        const htfCandles: Record<string, SignalCandleInput[]> = {
+          [tfProfile.normalized]: primaryBars,
+        };
+        if (htfBars.length >= 12) htfCandles[htfTarget] = htfBars;
+        const orderFlow = detectRealOrderBlocksAndPools(primaryBars as any, spot, spec.symbol);
+        computed = computeTimeframeSignalLevels({
+          symbol: spec.symbol,
+          spotPrice: spot,
+          timeframe: tfProfile.normalized,
+          quote: q,
+          candles: primaryBars,
+          htfCandles,
+          orderBlocks: orderFlow.orderBlocks as any,
+          liquidityPools: orderFlow.liquidityPools as any,
+          bid: q?.bid,
+          ask: q?.ask,
+          market: spec.market,
+          preferredDirection: spec.symbol === 'BOOM1000' ? 'BUY' : spec.symbol === 'CRASH1000' ? 'SELL' : undefined,
+          macroContext,
+          newsHazard,
+        });
+      }
 
       const tfQuote = resolveQuoteForTimeframe(q, tfProfile.normalized);
       const adxVal = typeof tfQuote.adx === 'number' ? tfQuote.adx : typeof q?.adx === 'number' ? q.adx : 26.4;
@@ -2081,13 +2286,17 @@ app.post('/api/ea/ai-scan-and-open', requireApiAuth, async (req, res) => {
           ? `+${computed.tp1UnitValue} to +${computed.tp2UnitValue} pips`
           : `+$${Math.round(computed.tp1Distance * pointDollarMult * activeLots)} (TP1) / +$${Math.round(computed.tp2Distance * pointDollarMult * activeLots)} (TP2)`;
 
-      openCandidates.push({
+      return {
         symbol: spec.symbol,
         name: spec.name,
         basePrice: spot,
         timeframe: computed.timeframe,
         type: computed.direction,
         isTradeable: computed.isTradeable,
+        signalTier: computed.signalTier,
+        feedStatus: computed.feedStatus,
+        ohlcvVerified: primaryBars.length >= 26,
+        spreadGuardNote: computed.spreadGuardNote,
         waitReason: computed.waitReason,
         htfSummary: computed.htfSummary,
         macroAligned: computed.macroAligned,
@@ -2118,8 +2327,8 @@ app.post('/api/ea/ai-scan-and-open', requireApiAuth, async (req, res) => {
           killzone: computed.newsBlocked ? `NEWS GUARD ACTIVE: ${computed.waitReason}` : `${computed.breakEvenNote}`,
         },
         aiThesis: `${spec.symbol} [${computed.signalGrade}] on ${tfProfile.label} at ${spot.toFixed(computed.decimals)}. ${computed.htfSummary}. ${computed.macroNote}. ${computed.tp1Note}; ${computed.breakEvenNote}. R:R ${computed.riskReward}.`,
-      });
-    }
+      };
+    });
 
     const sortedOpportunities = openCandidates.sort((a, b) => {
       if (a.isTradeable !== b.isTradeable) return a.isTradeable ? -1 : 1;
@@ -4061,25 +4270,64 @@ async function fetchTradingViewWsCandles(
   return flight;
 }
 
-// Endpoint 2.4: Real-Time Historical & Live OHLCV Candles via Binance (Crypto Taker-Buy) + TradingView WebSocket (Forex, Metals, Indices, Equities) + Yahoo Fallback
-app.get('/api/stocks/history', async (req, res) => {
-  try {
-    const rawTicker = String(req.query.ticker || '').toUpperCase().trim();
-    const rawTf = String(req.query.timeframe || '1D').trim();
-    const tf = rawTf.toUpperCase();
-    const force = req.query.force === '1' || req.query.refresh === '1';
-    if (!rawTicker) {
-      return res.status(400).json({ success: false, error: 'Ticker is required' });
-    }
+const serverOhlcvCache = new Map<string, { payload: any; fetchedAt: number }>();
+const serverOhlcvInflight = new Map<string, Promise<any>>();
 
-    const clean = rawTicker.replace(/\s+/g, '');
+async function fetchServerOhlcvHistory(rawTicker: string, rawTf: string, force = false): Promise<any> {
+  const cleanTicker = rawTicker.toUpperCase().trim();
+  const tf = rawTf.trim().toUpperCase();
+  const cacheKey = `${cleanTicker}::${rawTf.trim()}`;
+  const existing = serverOhlcvCache.get(cacheKey);
+  if (!force && existing && Date.now() - existing.fetchedAt < 30_000) {
+    return existing.payload;
+  }
+  const pending = serverOhlcvInflight.get(cacheKey);
+  if (!force && pending) {
+    return pending;
+  }
+
+  const task = (async () => {
+    const clean = cleanTicker.replace(/\s+/g, '');
     const cleanNoSlash = clean.replace('/', '');
 
-    if (/^(R_|1HZ|BOOM|CRASH|JD\d+|STPIDX|WLDAUD|WLDEUR|WLDGBP|WLDUSD|WLDXAU)/.test(cleanNoSlash)) {
-      return res.json({ success: false, candles: [], reason: 'deriv_ws' });
+    // 0. Live Deriv Synthetics OHLCV (server-side cached + on-demand WS fetch)
+    const derivSpec = resolveDerivSpec(cleanNoSlash);
+    if (derivSpec) {
+      let bars = !force ? getCachedServerDerivCandles(derivSpec.appSymbol, rawTf) : [];
+      if (bars.length < 20 || force) {
+        const fetched = await fetchServerDerivCandlesOnDemand(derivSpec.appSymbol, rawTf, 100);
+        if (fetched.length >= 10) bars = fetched;
+      }
+      if (bars.length >= 10) {
+        const liveQ =
+          derivLiveTelemetryCache[derivSpec.appSymbol]?.quote ||
+          tvQuotesCache[derivSpec.appSymbol] ||
+          tvQuotesCache[cleanNoSlash];
+        const normalizedBars = bars.map((b) => ({ ...b, volume: b.volume ?? 0 }));
+        if (liveQ && liveQ.isFallback === false && liveQ.price > 0) {
+          const last = normalizedBars[normalizedBars.length - 1];
+          normalizedBars[normalizedBars.length - 1] = {
+            ...last,
+            close: liveQ.price,
+            high: Math.max(last.high, liveQ.price),
+            low: Math.min(last.low, liveQ.price),
+          };
+        }
+        const payload = {
+          success: true,
+          ticker: rawTicker,
+          derivSymbol: derivSpec.derivApiSymbol,
+          provider: 'deriv_ws',
+          interval: rawTf,
+          candles: normalizedBars,
+        };
+        serverOhlcvCache.set(cacheKey, { payload, fetchedAt: Date.now() });
+        return payload;
+      }
+      return { success: false, candles: [], reason: 'deriv_ws_unavailable' };
     }
 
-    // 1. Binance public spot klines first for major Crypto pairs (matches BINANCE:* on TradingView + provides takerBuyVolume)
+    // 1. Binance public spot klines first for major Crypto pairs
     const binanceMap: Record<string, string> = {
       BTCUSD: 'BTCUSDT',
       BTCUSDT: 'BTCUSDT',
@@ -4150,13 +4398,15 @@ app.get('/api/stocks/history', async (req, res) => {
                 takerBuyVolume: Math.round(takerBuy),
               };
             });
-            return res.json({
+            const payload = {
               success: true,
               ticker: rawTicker,
               provider: 'binance_spot',
               interval: bInterval,
               candles,
-            });
+            };
+            serverOhlcvCache.set(cacheKey, { payload, fetchedAt: Date.now() });
+            return payload;
           }
         }
       } catch {
@@ -4175,7 +4425,6 @@ app.get('/api/stocks/history', async (req, res) => {
           tvCandles = await fetchTradingViewWsCandles(oandaAlt, resolution, count, isIntraday, force);
         }
         if (tvCandles.length >= 5) {
-          // Align final candle close/high/low with freshest WS tick in memory if newer
           const liveQuote = tvQuotesCache[tvSymbol] || tvQuotesCache[cleanNoSlash];
           if (liveQuote && !liveQuote.isFallback && liveQuote.price > 0) {
             const last = tvCandles[tvCandles.length - 1];
@@ -4188,14 +4437,16 @@ app.get('/api/stocks/history', async (req, res) => {
               low: Number(Math.min(last.low, lp).toFixed(dec)),
             };
           }
-          return res.json({
+          const payload = {
             success: true,
             ticker: rawTicker,
             tvSymbol,
             provider: 'tradingview_ws',
             interval: resolution,
             candles: tvCandles,
-          });
+          };
+          serverOhlcvCache.set(cacheKey, { payload, fetchedAt: Date.now() });
+          return payload;
         }
       } catch {
         // Fall through cleanly to Yahoo Finance fallback only if TV WS failed
@@ -4249,7 +4500,7 @@ app.get('/api/stocks/history', async (req, res) => {
       yahooMap[clean] ||
       (clean.includes('/') ? `${clean.replace('/', '')}=X` : isSixLetterFx ? `${clean}=X` : '');
     if (!yahooSym) {
-      return res.json({ success: false, candles: [], reason: 'no_yahoo_symbol' });
+      return { success: false, candles: [], reason: 'no_yahoo_symbol' };
     }
 
     let range = '3mo';
@@ -4270,7 +4521,7 @@ app.get('/api/stocks/history', async (req, res) => {
     const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSym)}?range=${range}&interval=${interval}`;
     const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(4000) });
     if (!r.ok) {
-      return res.json({ success: false, candles: [] });
+      return { success: false, candles: [] };
     }
     const data: any = await r.json();
     const result = data?.chart?.result?.[0];
@@ -4332,14 +4583,40 @@ app.get('/api/stocks/history', async (req, res) => {
       candles = grouped;
     }
 
-    return res.json({
+    const payload = {
       success: candles.length > 0,
       ticker: rawTicker,
       yahooSymbol: yahooSym,
       provider: 'yahoo_finance',
       interval: tf === '4H' ? '4h' : interval,
       candles,
+    };
+    if (candles.length > 0) {
+      serverOhlcvCache.set(cacheKey, { payload, fetchedAt: Date.now() });
+    }
+    return payload;
+  })()
+    .catch(() => ({ success: false, candles: [] }))
+    .finally(() => {
+      serverOhlcvInflight.delete(cacheKey);
     });
+
+  serverOhlcvInflight.set(cacheKey, task);
+  return task;
+}
+
+// Endpoint 2.4: Real-Time Historical & Live OHLCV Candles via Deriv WS + Binance + TradingView WS + Yahoo Fallback
+app.get('/api/stocks/history', async (req, res) => {
+  try {
+    const rawTicker = String(req.query.ticker || '').toUpperCase().trim();
+    const rawTf = String(req.query.timeframe || '1D').trim();
+    const force = req.query.force === '1' || req.query.refresh === '1';
+    if (!rawTicker) {
+      return res.status(400).json({ success: false, error: 'Ticker is required' });
+    }
+
+    const payload = await fetchServerOhlcvHistory(rawTicker, rawTf, force);
+    return res.json(payload);
   } catch {
     return res.json({ success: false, candles: [] });
   }
@@ -8034,6 +8311,7 @@ async function startServer() {
 
   if (!process.env.VERCEL) {
     startTradingViewWebSocketStream();
+    startDerivServerStreamBridge();
     fetchLiveTradingViewQuotes(true)
       .then((initialQuotes) => {
         if (initialQuotes && Object.keys(initialQuotes).length > 0) {

@@ -1,4 +1,4 @@
-import React, { useMemo, useState, useEffect } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   ShieldAlert,
   Globe2,
@@ -51,6 +51,8 @@ import {
   resolveTradingViewPrice,
 } from '../../utils/tradingViewSync.ts';
 import { computeCurrencyStrengthFromQuotes, findBestPairSignal } from '../../utils/signalEngine.ts';
+import { useVerifiedOhlcvMap } from '../../utils/ohlcvScannerCache.ts';
+import { detectRealOrderBlocksAndPools } from '../../utils/orderFlowEngine.ts';
 
 type SuiteTab =
   | 'all'
@@ -248,27 +250,16 @@ export const ForexPowerSuiteView: React.FC = () => {
   const [quantQuery, setQuantQuery] = useState<string>('');
   const [selectedAsset, setSelectedAsset] = useState<string>('XAU/USD');
   const [customPairInput, setCustomPairInput] = useState<string>('');
-  const [suiteLiveCandles, setSuiteLiveCandles] = useState<Candle[] | null>(null);
   const liveQuotes = useTradingViewQuotes(3200);
 
-  useEffect(() => {
-    let cancelled = false;
-    fetch(`/api/stocks/history?ticker=${encodeURIComponent(selectedAsset)}&timeframe=15m`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (!cancelled && data?.success && Array.isArray(data.candles) && data.candles.length >= 12) {
-          setSuiteLiveCandles(data.candles);
-        } else if (!cancelled) {
-          setSuiteLiveCandles(null);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setSuiteLiveCandles(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedAsset]);
+  const suiteOhlcvRequests = useMemo(
+    () => [{ symbol: selectedAsset, timeframes: ['15m', '1H', '4H', '1D'] }],
+    [selectedAsset]
+  );
+  const verifiedOhlcvBySymbol = useVerifiedOhlcvMap(suiteOhlcvRequests);
+  const cleanSuiteAsset = selectedAsset.replace('/', '').toUpperCase();
+  const suiteHtfCandles = verifiedOhlcvBySymbol[selectedAsset] || verifiedOhlcvBySymbol[cleanSuiteAsset];
+  const suiteLiveCandles = suiteHtfCandles?.['15m'] || suiteHtfCandles?.['1H'] || null;
 
   const filteredQuantCategories = useMemo(() => {
     const q = quantQuery.trim().toLowerCase();
@@ -303,7 +294,13 @@ export const ForexPowerSuiteView: React.FC = () => {
     const macroBase = extractMacroCorrelationContext(liveQuotes);
     const currencyStrengths = computeCurrencyStrengthFromQuotes(liveQuotes, '1H');
     const cleanSym = selectedAsset.replace('/', '').toUpperCase();
-    const market = isGold
+    const isSynthetic = /^(R_|1HZ|BOOM|CRASH|STP|JD\d+|RB\d+)/.test(cleanSym);
+    const isCrypto = /^(BTC|ETH|SOL|XRP|BNB|ADA|DOGE|LTC)/.test(cleanSym);
+    const market = isSynthetic
+      ? 'SYNTHETICS'
+      : isCrypto
+      ? 'CRYPTO'
+      : isGold
       ? 'METALS'
       : isIndex
       ? 'INDICES'
@@ -315,7 +312,11 @@ export const ForexPowerSuiteView: React.FC = () => {
       quote: activeQuote,
       market,
       macroContext: { ...(macroBase || {}), currencyStrengths },
-      htfCandles: suiteLiveCandles && suiteLiveCandles.length >= 26 ? { '15m': suiteLiveCandles } : undefined,
+      htfCandles: suiteHtfCandles,
+      resolveOrderFlowZones: (_tf, bars) =>
+        detectRealOrderBlocksAndPools(bars as Candle[], currentPrice, selectedAsset),
+      bid: activeQuote?.bid,
+      ask: activeQuote?.ask,
     });
     const sig = best.bestSignal;
     const confluences = [
@@ -345,7 +346,7 @@ export const ForexPowerSuiteView: React.FC = () => {
       grade: sig.isTradeable ? `Grade ${sig.signalGrade} · ${sig.timeframeLabel}` : `Grade C Bias · ${sig.timeframeLabel}`,
       confluences: confluences || sig.setupLabel,
     };
-  }, [liveQuotes, selectedAsset, currentPrice, activeQuote, isGold, isIndex, suiteLiveCandles]);
+  }, [liveQuotes, selectedAsset, currentPrice, activeQuote, isGold, isIndex, suiteHtfCandles]);
 
   const dynamicSignalPayload = suiteDynamicSignal;
 

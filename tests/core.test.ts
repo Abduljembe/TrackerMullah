@@ -19,6 +19,13 @@ import {
   timingSafeSecretMatch,
 } from '../server/middleware/security.ts';
 import { SignalOutcomeGrader } from '../server/services/signalOutcomeGrader.ts';
+import {
+  resolveDerivSpec,
+  computeServerOhlcTechnicals,
+  buildDerivQuoteFromCandlesAndTick,
+  mapTimeframeToDerivGranularity,
+  type ServerOhlcBar,
+} from '../server/services/derivFeedService.ts';
 
 function buildTrendingCandles(direction: 'up' | 'down', startPrice = 1.1, count = 60): SignalCandleInput[] {
   const candles: SignalCandleInput[] = [];
@@ -707,5 +714,68 @@ test('findBestPairSignal verifies candidates with real OHLCV structure, Order Fl
   assert.equal(best.bestSignal.isTradeable, true);
   assert.ok(best.bestSignal.spreadGuardNote?.includes('Live Spread'));
 });
+
+test('derivFeedService resolves Deriv aliases, computes OHLC technicals, and builds non-fallback multi-TF quotes', () => {
+  assert.equal(resolveDerivSpec('VOL75')?.derivApiSymbol, 'R_75');
+  assert.equal(resolveDerivSpec('BOOM300')?.derivApiSymbol, 'BOOM300N');
+  assert.equal(resolveDerivSpec('STEPINDEX')?.derivApiSymbol, 'stpRNG');
+  assert.equal(mapTimeframeToDerivGranularity('15m'), 900);
+  assert.equal(mapTimeframeToDerivGranularity('1H'), 3600);
+  assert.equal(mapTimeframeToDerivGranularity('4H'), 14400);
+
+  const rawTrend = buildTrendingCandles('up', 428000, 60);
+  const derivBars: ServerOhlcBar[] = rawTrend.map((bar, idx) => ({
+    time: 1_800_000_000 + idx * 900,
+    timeLabel: bar.timeLabel || '12:00',
+    fullDate: bar.timeLabel || '2026-10-01 12:00',
+    open: bar.open,
+    high: bar.high,
+    low: bar.low,
+    close: bar.close * (1 + idx * 0.0005),
+  }));
+
+  const tech = computeServerOhlcTechnicals(derivBars);
+  assert.ok(tech);
+  assert.ok(tech.rsi > 55);
+  assert.ok(tech.atr > 0);
+  assert.ok(tech.recommendAll > 0);
+
+  const builtQuote = buildDerivQuoteFromCandlesAndTick({
+    symbol: 'R_75',
+    m15Candles: derivBars,
+    h1Candles: derivBars,
+    tickPrice: derivBars[derivBars.length - 1].close,
+    bid: derivBars[derivBars.length - 1].close - 12,
+    ask: derivBars[derivBars.length - 1].close + 12,
+  });
+
+  assert.ok(builtQuote);
+  assert.equal(builtQuote.isFallback, false);
+  assert.ok(builtQuote.timeframeSignals?.['15']);
+  assert.ok(builtQuote.timeframeSignals?.['60']);
+  assert.ok(builtQuote.timeframeSignals?.['240']);
+
+  clearSignalStabilityCache();
+  const signal = computeTimeframeSignalLevels({
+    symbol: 'R_75',
+    spotPrice: builtQuote.price,
+    timeframe: '15m',
+    quote: builtQuote,
+    candles: derivBars.map((b) => ({ ...b, volume: 0 })),
+    htfCandles: {
+      '15m': derivBars.map((b) => ({ ...b, volume: 0 })),
+      '1H': derivBars.map((b) => ({ ...b, volume: 0 })),
+    },
+    bid: builtQuote.bid,
+    ask: builtQuote.ask,
+    market: 'SYNTHETICS',
+    disableStability: true,
+  });
+
+  assert.equal(signal.feedStatus, 'OHLCV');
+  assert.equal(signal.direction, 'BUY');
+  assert.ok(signal.sl < signal.entryPrice);
+});
+
 
 
