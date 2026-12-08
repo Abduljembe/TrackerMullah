@@ -397,9 +397,15 @@ export async function fetchServerDerivCandlesOnDemand(
       } catch {}
       resolve(bars);
     };
-    const timer = setTimeout(() => finish(existing?.bars || []), 3200);
+    const timer = setTimeout(() => finish(existing?.bars || []), 1800);
     try {
-      ws = new WebSocket('wss://ws.derivws.com/websockets/v3?app_id=1089');
+      ws = new WebSocket('wss://ws.derivws.com/websockets/v3?app_id=1089', {
+        perMessageDeflate: false,
+        headers: {
+          Origin: 'https://app.deriv.com',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        },
+      });
       ws.onopen = () => {
         ws?.send(
           JSON.stringify({
@@ -510,7 +516,13 @@ export function startServerDerivWebSocketStream(
 
   const connect = () => {
     try {
-      const ws = new WebSocket('wss://ws.derivws.com/websockets/v3?app_id=1089');
+      const ws = new WebSocket('wss://ws.derivws.com/websockets/v3?app_id=1089', {
+        perMessageDeflate: false,
+        headers: {
+          Origin: 'https://app.deriv.com',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        },
+      });
       socket = ws;
 
       ws.onopen = () => {

@@ -234,6 +234,7 @@ let lastSharedFetch = 0;
 let inflightPromise: Promise<Record<string, LiveTvQuote>> | null = null;
 let sharedEventSource: EventSource | null = null;
 let lastSseMessageAt = 0;
+let sseDisabledByServerless = false;
 const subscribers = new Set<(quotes: Record<string, LiveTvQuote>) => void>();
 
 function registerClientAliases(
@@ -362,7 +363,7 @@ function ensureSharedStream() {
     sharedQuotesCache = mergeQuotesSafely(sharedQuotesCache, tagged);
     notifySubscribers();
   });
-  if (typeof EventSource === 'undefined' || sharedEventSource) return;
+  if (typeof EventSource === 'undefined' || sharedEventSource || sseDisabledByServerless) return;
   try {
     const es = new EventSource('/api/tradingview/stream');
     sharedEventSource = es;
@@ -375,14 +376,19 @@ function ensureSharedStream() {
           lastSseMessageAt = Date.now();
           notifySubscribers();
         }
+        if (data?.serverlessSnapshot) {
+          sseDisabledByServerless = true;
+          try { es.close(); } catch {}
+          sharedEventSource = null;
+        }
       } catch {}
     };
     es.onerror = () => {
       try { es.close(); } catch {}
       sharedEventSource = null;
-      if (subscribers.size > 0) {
+      if (!sseDisabledByServerless && subscribers.size > 0) {
         setTimeout(() => {
-          if (subscribers.size > 0) ensureSharedStream();
+          if (!sseDisabledByServerless && subscribers.size > 0) ensureSharedStream();
         }, 1200);
       }
     };

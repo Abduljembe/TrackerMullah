@@ -1,4 +1,4 @@
-import { Candle } from './stockCandles.ts';
+import type { Candle } from './stockCandles.ts';
 
 export type PineScriptType = 'indicator' | 'strategy';
 
@@ -497,7 +497,10 @@ type Stmt =
 
 class ExprParser {
   private pos = 0;
-  constructor(private tokens: Token[]) {}
+  private tokens: Token[];
+  constructor(tokens: Token[]) {
+    this.tokens = tokens;
+  }
 
   private peek(): Token {
     return this.tokens[this.pos] || this.tokens[this.tokens.length - 1];

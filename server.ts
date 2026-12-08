@@ -5,7 +5,7 @@ import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
 import { WebSocketServer, WebSocket } from 'ws';
 import type webpushTypes from 'web-push';
-import { GoogleGenAI, FunctionDeclaration, Type, ThinkingLevel, Modality, LiveServerMessage } from '@google/genai';
+import { GoogleGenAI, type FunctionDeclaration, Type, ThinkingLevel, Modality, type LiveServerMessage } from '@google/genai';
 
 const require = createRequire(import.meta.url);
 const webpush = require('web-push') as typeof webpushTypes;
@@ -1530,6 +1530,22 @@ app.get('/api/tradingview/stream', async (req, res) => {
   res.setHeader('X-Accel-Buffering', 'no');
   res.setTimeout?.(0);
   res.flushHeaders?.();
+
+  if (process.env.VERCEL) {
+    try {
+      const quotes = buildCanonicalWireQuotes(await fetchLiveTradingViewQuotes());
+      res.write(`retry: 4000\ndata: ${JSON.stringify({
+        success: true,
+        isDelta: false,
+        serverlessSnapshot: true,
+        timestamp: new Date().toISOString(),
+        wsConnected: false,
+        quotes,
+      })}\n\n`);
+    } catch {}
+    res.end();
+    return;
+  }
 
   tvSseClients.add(res);
   const keepalive = setInterval(() => {
