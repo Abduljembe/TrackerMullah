@@ -14,6 +14,7 @@ import {
   SlidersHorizontal,
   ClipboardList,
   Trash2,
+  Send,
 } from 'lucide-react';
 import { useFinance } from '../../context/FinanceContext.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
@@ -890,6 +891,7 @@ export const JarvisAssistant: React.FC = () => {
   // 'auto' uses Gemini Neural Voice with automatic Unlimited Local Speech fallback; 'unlimited' always uses 0-quota local speech
   const [voiceEngineMode, setVoiceEngineMode] = useState<'auto' | 'unlimited'>('auto');
   const [showVoiceSettings, setShowVoiceSettings] = useState<boolean>(false);
+  const [textInput, setTextInput] = useState<string>('');
   const [autoplayBlocked, setAutoplayBlocked] = useState<boolean>(false);
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [mullahMemory, setMullahMemory] = useState<MullahMemoryProfile>(() => loadLocalMullahMemory(null));
@@ -2796,10 +2798,11 @@ export const JarvisAssistant: React.FC = () => {
   }, [buildAppSnapshot, enqueueLivePcmChunk, executeJarvisActions, stopLiveAudioStream, stopSpeaking]);
 
   const sendSpokenCommand = useCallback(
-    async (spokenText: string) => {
+    async (spokenText: string, source: 'voice' | 'text' = 'voice') => {
       const trimmed = spokenText.trim();
       const normalizedCmd = trimmed.toLowerCase().replace(/\s+/g, ' ');
       if (!trimmed || isProcessingCommandRef.current || jarvisStateRef.current === 'thinking') return;
+      const shouldAutoListenAfter = source === 'voice';
 
       const now = Date.now();
       // Reject duplicate identical transcripts fired rapidly by browser SpeechRecognition
@@ -2944,7 +2947,7 @@ export const JarvisAssistant: React.FC = () => {
               actionsExecuted: [...actionsExecuted, 'Instant 0-Quota'],
             },
           ]);
-          await speakText(replyText, true);
+          await speakText(replyText, shouldAutoListenAfter);
           return;
         }
       }
@@ -2993,7 +2996,7 @@ export const JarvisAssistant: React.FC = () => {
             actionsExecuted: [...actionsExecuted, 'M-Pesa Smart Parser'],
           },
         ]);
-        await speakText(smsReply, true);
+        await speakText(smsReply, shouldAutoListenAfter);
         return;
       }
 
@@ -3032,7 +3035,7 @@ export const JarvisAssistant: React.FC = () => {
         };
 
         setMessages((prev) => [...prev, assistantMsg]);
-        await speakText(replyText, true);
+        await speakText(replyText, shouldAutoListenAfter);
       } catch (err: unknown) {
         setJarvisState('idle');
         const rawErr = err instanceof Error ? err.message : 'Unable to reach Mullah voice servers.';
@@ -3940,7 +3943,7 @@ export const JarvisAssistant: React.FC = () => {
                     ? 'Live Audio Link Active — Speak freely...'
                     : 'Listening... Speak your command'
                   : jarvisState === 'thinking'
-                  ? 'Analyzing live markets & telemetry...'
+                  ? 'Thinking...'
                   : jarvisState === 'speaking'
                   ? 'Mullah is speaking (tap core to interrupt)'
                   : wakeWordEnabled && wakeMicState === 'active'
@@ -3953,8 +3956,8 @@ export const JarvisAssistant: React.FC = () => {
               </div>
               <div className="text-[10px] font-mono text-slate-400">
                 {wakeWordEnabled && wakeMicState === 'active'
-                  ? 'Just say "Hello Mullah" or "Hello Mullah, scan Gold 15M" anytime — no tap needed'
-                  : 'Try: "Hello Mullah", "Open Gold Scalper", "Add 45 USD coffee expense", or "Scan Gold 15M"'}
+                  ? 'Ask me anything at all — general chat, news, ideas, or "Scan Gold 15M"'
+                  : 'Talk or type about anything — general Q&A, coding, ideas, finance, or live markets'}
               </div>
             </div>
 
@@ -4075,6 +4078,36 @@ export const JarvisAssistant: React.FC = () => {
               </button>
             </div>
           )}
+
+          {/* Direct Type-or-Voice Input Bar */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const msg = textInput.trim();
+              if (!msg || jarvisState === 'thinking') return;
+              hasUserGestureRef.current = true;
+              setTextInput('');
+              void sendSpokenCommand(msg, 'text');
+            }}
+            className="px-3 py-2.5 bg-[#040a14] border-t border-[#14233b] flex items-center gap-2"
+          >
+            <input
+              type="text"
+              value={textInput}
+              onChange={(e) => setTextInput(e.target.value)}
+              placeholder="Ask Mullah anything..."
+              aria-label="Ask Mullah anything"
+              className="flex-1 bg-[#091424] border border-[#1b2e4b] focus:border-[#0df2c9] rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={!textInput.trim() || jarvisState === 'thinking'}
+              aria-label="Send message"
+              className="p-2 rounded-xl bg-[#0df2c9]/15 hover:bg-[#0df2c9]/25 disabled:opacity-40 border border-[#0df2c9]/45 text-[#0df2c9] transition-colors cursor-pointer shrink-0"
+            >
+              <Send className="w-4 h-4" />
+            </button>
+          </form>
         </div>
       )}
     </>
