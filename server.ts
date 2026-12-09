@@ -6375,7 +6375,11 @@ export interface JarvisClientAction {
     | 'controlBot'
     | 'controlLiveTv'
     | 'manageFinance'
-    | 'saveMemory';
+    | 'saveMemory'
+    | 'brokerAction'
+    | 'propGuardian'
+    | 'controlTerminal'
+    | 'voiceRoutine';
   payload: Record<string, unknown>;
 }
 
@@ -6734,6 +6738,132 @@ const JARVIS_TOOLS: FunctionDeclaration[] = [
           description: 'Optional opening briefing preference: full or concise.',
         },
       },
+    },
+  },
+  {
+    name: 'manage_live_broker',
+    description:
+      'Control connected live or MT5/OANDA/MetaApi broker accounts: inspect real account balance/equity/margin/open positions, queue live BUY/SELL order (always requires explicit user confirmation first), move open SL to breakeven, modify SL/TP, or close live broker trades.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description:
+            'Action: CHECK_STATUS, EXECUTE_ORDER, MOVE_BREAKEVEN, MODIFY_SL_TP, CLOSE_POSITION, or CLOSE_ALL.',
+        },
+        symbol: {
+          type: Type.STRING,
+          description: 'Optional symbol e.g. XAU/USD, EUR/USD, GBP/USD.',
+        },
+        direction: {
+          type: Type.STRING,
+          description: 'BUY or SELL when placing an order.',
+        },
+        lots: {
+          type: Type.NUMBER,
+          description: 'Lot size e.g. 0.01, 0.05, 0.10.',
+        },
+        sl: {
+          type: Type.NUMBER,
+          description: 'Optional Stop Loss price.',
+        },
+        tp: {
+          type: Type.NUMBER,
+          description: 'Optional Take Profit price.',
+        },
+        tradeId: {
+          type: Type.STRING,
+          description: 'Optional specific trade ID or "ALL".',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'manage_prop_guardian',
+    description:
+      'Check or update Prop Firm Risk Guardian drawdown rules, enable/disable hard lockout, clear anti-tilt cooldown, or open the Prop Firm Guardian desk.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description: 'Action: CHECK_STATUS, TOGGLE_LOCKOUT, UPDATE_LIMITS, RESET_TILT, or OPEN_GUARDIAN.',
+        },
+        hardLockoutEnabled: {
+          type: Type.BOOLEAN,
+          description: 'Whether to enforce hard lockout on drawdown breach.',
+        },
+        maxDailyLossPercent: {
+          type: Type.NUMBER,
+          description: 'Daily max loss limit % (e.g. 4 or 5).',
+        },
+        maxTotalLossPercent: {
+          type: Type.NUMBER,
+          description: 'Total max drawdown limit % (e.g. 8 or 10).',
+        },
+        riskPerTradeLimitPercent: {
+          type: Type.NUMBER,
+          description: 'Max risk % per trade (e.g. 1.0 or 1.5).',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'control_chart_terminal',
+    description:
+      'Control the Trading Radar terminal UI: switch between TradingView Live Feed and Pro Radar chart mode, inject/enable/disable Pine Script preset indicators (EMA Cross, SuperTrend, Bollinger RSI, MACD), or open Pine Studio, Strategy Backtest, Chart AI Screenshot Analyzer, Order Flow, Scorecard, or Journal.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description:
+            'SWITCH_CHART_MODE, ADD_PINE_PRESET, ENABLE_PINE_SCRIPTS, DISABLE_PINE_SCRIPTS, TOGGLE_PINE_SCRIPTS, OPEN_PINE_STUDIO, OPEN_BACKTEST, OPEN_CHART_ANALYZER, OPEN_ORDERFLOW, OPEN_SCORECARD, or OPEN_JOURNAL.',
+        },
+        chartMode: {
+          type: Type.STRING,
+          description: 'Target chart mode when switching: tradingview or radar.',
+        },
+        presetQuery: {
+          type: Type.STRING,
+          description: 'Pine Script preset keyword: ema, supertrend, bollinger, rsi, or macd.',
+        },
+        symbol: {
+          type: Type.STRING,
+          description: 'Optional symbol focus (e.g. XAU/USD).',
+        },
+        timeframe: {
+          type: Type.STRING,
+          description: 'Optional timeframe (e.g. 15M, 1H).',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'manage_voice_routine',
+    description:
+      'Run or manage multi-step Jarvis voice routines & macros: "morning_routine" (opens Bloomberg TV, checks red news, scans top pairs, reads finances & positions), "risk_off" (pauses all bots, closes paper positions, opens Prop Guardian), "end_of_day" (opens journal & reviews P&L + bills), or create/run/delete custom routines.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description: 'RUN, CREATE, LIST, or DELETE.',
+        },
+        routineName: {
+          type: Type.STRING,
+          description: 'Routine name such as morning_routine, risk_off, end_of_day, or custom name.',
+        },
+        stepsDescription: {
+          type: Type.STRING,
+          description: 'Step instructions when creating a custom routine.',
+        },
+      },
+      required: ['action'],
     },
   },
 ];
@@ -7099,6 +7229,121 @@ async function executeJarvisServerTool(
       },
     });
     return { status: 'saved', note: note || null, favoriteChannel: favoriteChannel || null };
+  }
+
+  if (name === 'manage_live_broker') {
+    const action = String(args.action || 'CHECK_STATUS').toUpperCase().trim();
+    const symbol = args.symbol ? String(args.symbol).toUpperCase().trim() : undefined;
+    const direction = args.direction ? (String(args.direction).toUpperCase().includes('SELL') ? 'SELL' : 'BUY') : undefined;
+    const lots = args.lots !== undefined ? Math.max(0.01, Math.min(20, Number(args.lots) || 0.05)) : 0.05;
+    let sl = args.sl !== undefined && Number(args.sl) > 0 ? Number(args.sl) : undefined;
+    let tp = args.tp !== undefined && Number(args.tp) > 0 ? Number(args.tp) : undefined;
+    const tradeId = args.tradeId ? String(args.tradeId).trim() : undefined;
+
+    if (action === 'EXECUTE_ORDER' && symbol) {
+      if (!isServerMarketOpen(symbol)) {
+        return {
+          status: 'rejected',
+          reason: `${symbol} market is currently closed for the weekend. Live broker market orders are locked.`,
+        };
+      }
+      if (!sl || !tp) {
+        const quotes = await withServerTimeout(fetchLiveTradingViewQuotes(), 2500, {} as Record<string, TradingViewQuote>);
+        const q = lookupQuoteInMap(quotes, symbol);
+        const spot = q?.price ?? 0;
+        if (spot > 0) {
+          const clean = symbol.replace(/[/_\s-]/g, '');
+          const market = clean.includes('XAU') || clean.includes('XAG')
+            ? 'METALS'
+            : clean.includes('BTC') || clean.includes('ETH')
+            ? 'CRYPTO'
+            : clean.includes('NAS') || clean.includes('US30') || clean.includes('SPX')
+            ? 'INDICES'
+            : 'FOREX';
+          const levels = computeTimeframeSignalLevels({
+            symbol,
+            spotPrice: spot,
+            timeframe: '15m',
+            quote: q,
+            market,
+            preferredDirection: direction || 'BUY',
+          });
+          if (!sl) sl = levels.sl;
+          if (!tp) tp = levels.tp2 || levels.tp1;
+        }
+      }
+    }
+
+    queuedActions.push({
+      type: 'brokerAction',
+      payload: {
+        action,
+        ...(symbol ? { symbol } : {}),
+        ...(direction ? { direction } : {}),
+        lots,
+        ...(sl ? { sl } : {}),
+        ...(tp ? { tp } : {}),
+        ...(tradeId ? { tradeId } : {}),
+      },
+    });
+    return {
+      status: action === 'EXECUTE_ORDER' || action === 'CLOSE_ALL' ? 'awaiting_client_confirmation' : 'queued',
+      action,
+      symbol: symbol || null,
+      direction: direction || null,
+      lots,
+      sl: sl || null,
+      tp: tp || null,
+    };
+  }
+
+  if (name === 'manage_prop_guardian') {
+    const action = String(args.action || 'CHECK_STATUS').toUpperCase().trim();
+    queuedActions.push({
+      type: 'propGuardian',
+      payload: {
+        action,
+        ...(args.hardLockoutEnabled !== undefined ? { hardLockoutEnabled: Boolean(args.hardLockoutEnabled) } : {}),
+        ...(args.maxDailyLossPercent !== undefined ? { maxDailyLossPercent: Number(args.maxDailyLossPercent) } : {}),
+        ...(args.maxTotalLossPercent !== undefined ? { maxTotalLossPercent: Number(args.maxTotalLossPercent) } : {}),
+        ...(args.riskPerTradeLimitPercent !== undefined ? { riskPerTradeLimitPercent: Number(args.riskPerTradeLimitPercent) } : {}),
+      },
+    });
+    return { status: 'queued', action };
+  }
+
+  if (name === 'control_chart_terminal') {
+    const action = String(args.action || 'SWITCH_CHART_MODE').toUpperCase().trim();
+    const chartMode = args.chartMode ? String(args.chartMode).toLowerCase().trim() : undefined;
+    const presetQuery = args.presetQuery ? String(args.presetQuery).toLowerCase().trim() : undefined;
+    const symbol = args.symbol ? String(args.symbol).toUpperCase().trim() : undefined;
+    const timeframe = args.timeframe ? String(args.timeframe).toUpperCase().trim() : undefined;
+    queuedActions.push({
+      type: 'controlTerminal',
+      payload: {
+        action,
+        ...(chartMode ? { chartMode } : {}),
+        ...(presetQuery ? { presetQuery } : {}),
+        ...(symbol ? { symbol } : {}),
+        ...(timeframe ? { timeframe } : {}),
+      },
+    });
+    return { status: 'queued', action, chartMode: chartMode || null, presetQuery: presetQuery || null };
+  }
+
+  if (name === 'manage_voice_routine') {
+    const action = String(args.action || 'RUN').toUpperCase().trim();
+    const routineName = String(args.routineName || 'morning_routine').trim();
+    const stepsDescription = args.stepsDescription ? String(args.stepsDescription).trim() : undefined;
+    queuedActions.push({
+      type: 'voiceRoutine',
+      payload: {
+        action,
+        routineName,
+        ...(stepsDescription ? { stepsDescription } : {}),
+      },
+    });
+    return { status: 'queued', action, routineName };
   }
 
   return { error: `Unknown tool: ${name}` };
@@ -7648,9 +7893,61 @@ async function handleFallbackJarvisChat(
     };
   }
 
-  if (/\bclose\s+all(\s+paper)?\s+(positions?|trades?)\b/i.test(lower)) {
+  if (/\bclose\s+all(\s+paper)?\s+(positions?|trades?)\b/i.test(lower) && !/\b(live|broker|oanda|metaapi|mt5)\b/i.test(lower)) {
     await executeJarvisServerTool('close_paper_positions', { symbol: 'ALL' }, actions);
     return { reply: 'Closing all open paper trading positions now.', actions, toolsUsed: ['close_paper_positions'] };
+  }
+
+  // 4a. Live Broker, Prop Guardian, Chart/Pine & Routines Fallbacks
+  if (/\b(broker\s+status|live\s+balance|live\s+equity|broker\s+equity|broker\s+positions?|oanda\s+status|mt5\s+positions?)\b/i.test(lower)) {
+    await executeJarvisServerTool('manage_live_broker', { action: 'CHECK_STATUS' }, actions);
+    return { reply: 'Checking your live broker bridge balance, equity, and open trades now.', actions, toolsUsed: ['manage_live_broker'] };
+  }
+  if (/\b(move|set|put)\b.*\b(breakeven|break\s*even|be)\b/i.test(lower)) {
+    await executeJarvisServerTool('manage_live_broker', { action: 'MOVE_BREAKEVEN' }, actions);
+    return { reply: 'Moving stop loss to breakeven on matching active positions now.', actions, toolsUsed: ['manage_live_broker'] };
+  }
+  if (/\b(prop\s*(?:firm)?\s*guardian|drawdown\s+status|daily\s+loss\s+limit|reset\s+tilt)\b/i.test(lower)) {
+    const act = /\breset\s+tilt\b/i.test(lower) ? 'RESET_TILT' : /\bdisable\b/i.test(lower) ? 'TOGGLE_LOCKOUT' : 'CHECK_STATUS';
+    await executeJarvisServerTool(
+      'manage_prop_guardian',
+      { action: act, ...(act === 'TOGGLE_LOCKOUT' ? { hardLockoutEnabled: false } : {}) },
+      actions
+    );
+    return { reply: 'Updating your Prop Firm Risk Guardian check now.', actions, toolsUsed: ['manage_prop_guardian'] };
+  }
+  if (/\b(morning\s+(?:trading\s+)?routine|start\s+(?:my\s+)?day|market\s+routine)\b/i.test(lower)) {
+    await executeJarvisServerTool('manage_voice_routine', { action: 'RUN', routineName: 'morning_routine' }, actions);
+    return { reply: 'Executing your morning trading routine now.', actions, toolsUsed: ['manage_voice_routine'] };
+  }
+  if (/\b(emergency\s+risk\s+off|lock\s+down\s+risk|panic\s+stop)\b/i.test(lower)) {
+    await executeJarvisServerTool('manage_voice_routine', { action: 'RUN', routineName: 'risk_off' }, actions);
+    return { reply: 'Running Emergency Risk Off routine now.', actions, toolsUsed: ['manage_voice_routine'] };
+  }
+  if (/\b(end\s+of\s+day|eod\s+wrap|trading\s+wrap)\b/i.test(lower)) {
+    await executeJarvisServerTool('manage_voice_routine', { action: 'RUN', routineName: 'end_of_day' }, actions);
+    return { reply: 'Running your end of day review routine now.', actions, toolsUsed: ['manage_voice_routine'] };
+  }
+  if (/\b(pro\s+radar|radar\s+chart)\b/i.test(lower)) {
+    await executeJarvisServerTool('control_chart_terminal', { action: 'SWITCH_CHART_MODE', chartMode: 'radar' }, actions);
+    return { reply: 'Switched the chart terminal to Pro Radar mode.', actions, toolsUsed: ['control_chart_terminal'] };
+  }
+  if (/\b(tradingview\s+(?:chart|feed|mode)|trading\s+view\s+chart)\b/i.test(lower)) {
+    await executeJarvisServerTool('control_chart_terminal', { action: 'SWITCH_CHART_MODE', chartMode: 'tradingview' }, actions);
+    return { reply: 'Switched the chart terminal to TradingView Live Feed.', actions, toolsUsed: ['control_chart_terminal'] };
+  }
+  if (/\b(open|show|run)\s+(?:the\s+)?backtest(?:er)?\b/i.test(lower)) {
+    await executeJarvisServerTool('control_chart_terminal', { action: 'OPEN_BACKTEST' }, actions);
+    return { reply: 'Opening the strategy backtester now.', actions, toolsUsed: ['control_chart_terminal'] };
+  }
+  if (/\b(open|launch|run)\s+(?:chart\s+analyzer|screenshot\s+ai|vision\s+ai)\b/i.test(lower)) {
+    await executeJarvisServerTool('control_chart_terminal', { action: 'OPEN_CHART_ANALYZER' }, actions);
+    return { reply: 'Opening AI Chart Vision Analyzer.', actions, toolsUsed: ['control_chart_terminal'] };
+  }
+  if (/\b(add|load|apply|turn\s+on)\s+(?:pine\s+(?:script\s+)?)?(supertrend|ema\s*cross|ema|bollinger|rsi|macd|indicator)\b/i.test(lower)) {
+    const pq = lower.match(/\b(supertrend|ema|bollinger|rsi|macd)\b/i)?.[1] || 'supertrend';
+    await executeJarvisServerTool('control_chart_terminal', { action: 'ADD_PINE_PRESET', presetQuery: pq }, actions);
+    return { reply: `Injecting ${pq} Pine Script indicator onto Pro Radar chart.`, actions, toolsUsed: ['control_chart_terminal'] };
   }
 
   // 4b. Persistent Memory Save / Recall
@@ -8292,8 +8589,9 @@ PERSONALIZATION & NATURAL CONVERSATION RULES:
 - Use \`search_live_web\` whenever the user asks about current news, recent sports results, live weather, or up-to-date facts you aren't 100% sure of.
 - Write in clear, natural spoken English — NO markdown symbols, NO asterisks, NO bullet characters, NO raw emojis.
 - Match response length naturally to the question: 2 to 5 crisp sentences for quick questions or voice replies, and fuller clear explanations when the user asks for details, stories, recipes, or step-by-step help.
-- Only when the user asks about markets, trading, portfolio, or personal finances: ground numbers in LIVE CLIENT TELEMETRY SNAPSHOT (including \`mullahMemory\`) or call \`inspect_market_asset\` / \`check_economic_calendar\`, and respect trading rules (TradFi & Forex freeze on weekends while Crypto & Deriv synthetics stay open 24/7, R:R never exceeds 1:5.0).
-- When requested, use your app control tools (\`control_live_tv\`, \`log_finance_transaction\`, \`manage_finance_action\`, \`save_mullah_memory\`, \`inspect_market_asset\`, \`focus_trading_radar\`, \`execute_paper_trade\`, \`close_paper_positions\`, \`set_price_alert\`, \`control_trading_bot\`, \`navigate_to_view\`, \`broadcast_tracked_signal\`).
+- Only when the user asks about markets, trading, portfolio, or personal finances: ground numbers in LIVE CLIENT TELEMETRY SNAPSHOT (including \`mullahMemory\` and \`tradingDesk.liveBroker\`) or call \`inspect_market_asset\` / \`check_economic_calendar\`, and respect trading rules (TradFi & Forex freeze on weekends while Crypto & Deriv synthetics stay open 24/7, R:R never exceeds 1:5.0).
+- When requested, use your app control tools (\`manage_live_broker\`, \`manage_prop_guardian\`, \`control_chart_terminal\`, \`manage_voice_routine\`, \`control_live_tv\`, \`log_finance_transaction\`, \`manage_finance_action\`, \`save_mullah_memory\`, \`inspect_market_asset\`, \`focus_trading_radar\`, \`execute_paper_trade\`, \`close_paper_positions\`, \`set_price_alert\`, \`control_trading_bot\`, \`navigate_to_view\`, \`broadcast_tracked_signal\`).
+- SAFETY FOR LIVE BROKER EXECUTION: Whenever calling \`manage_live_broker\` with \`EXECUTE_ORDER\` or \`CLOSE_ALL\`, tell the user the exact symbol, direction, lot size, SL/TP and ask them to say "confirm" or "yes" so the client confirmation gate executes safely.
 
 CURRENT SERVER UTC TIME: ${utcNow}
 LIVE CLIENT TELEMETRY SNAPSHOT:

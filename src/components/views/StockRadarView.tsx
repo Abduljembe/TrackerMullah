@@ -55,7 +55,7 @@ import { useFinance } from '../../context/FinanceContext.tsx';
 import { InvestmentItem } from '../../types/finance.ts';
 import { CandlestickChart, ChartStyleType } from '../common/CandlestickChart.tsx';
 import { PineScriptStudio } from '../common/PineScriptStudio.tsx';
-import { ActivePineScript, compileAndRunPineScript } from '../../utils/pineScriptEngine.ts';
+import { ActivePineScript, compileAndRunPineScript, PINE_PRESET_TEMPLATES } from '../../utils/pineScriptEngine.ts';
 import {
   PINE_BRIDGE_UPDATED_EVENT,
   PineBridgeConfig,
@@ -1832,10 +1832,14 @@ export const StockRadarView: React.FC = () => {
     [activePineScripts]
   );
 
+  const voiceChartOverrideRef = useRef<'radar' | 'tradingview' | null>(null);
+
   // Automatic Feed Routing: Keep Pro Radar active when Pine Script overlays are enabled or on NSE stocks
   useEffect(() => {
     if (selectedStock.market === 'NSE' || hasEnabledPineScript) {
       setChartViewMode('radar');
+    } else if (voiceChartOverrideRef.current) {
+      setChartViewMode(voiceChartOverrideRef.current);
     } else {
       setChartViewMode('tradingview');
     }
@@ -1961,7 +1965,8 @@ export const StockRadarView: React.FC = () => {
           'paper', 'scorecard', 'orderflow', 'barchart', 'livetv', 'journal', 'risk-calc',
           'sessions', 'prop-guard', 'correlation', 'broker-arbiter', 'strength',
           'backtest', 'calendar', 'news', 'sentiment', 'dispatcher', 'intermarket',
-          'adr', 'mtf-matrix', 'cot', 'camarilla',
+          'adr', 'mtf-matrix', 'cot', 'camarilla', 'pine-studio', 'exposure-risk', 'chart-replay',
+          'central-banks', 'liquidity-map',
         ]);
         if (allowedTabs.has(detail.bottomTab)) {
           setBottomTab(detail.bottomTab as typeof bottomTab);
@@ -1984,6 +1989,112 @@ export const StockRadarView: React.FC = () => {
     window.addEventListener('njia-jarvis-focus-asset', handler);
     return () => window.removeEventListener('njia-jarvis-focus-asset', handler);
   }, []);
+
+  // J.A.R.V.I.S. full terminal & Pine Script control bridge
+  useEffect(() => {
+    const applyTerminalControl = (detail: {
+      chartMode?: 'radar' | 'tradingview';
+      pineAction?: 'ADD_PRESET' | 'TOGGLE_ALL' | 'ENABLE_ALL' | 'DISABLE_ALL' | 'OPEN_STUDIO' | 'REMOVE_ALL';
+      presetQuery?: string;
+      bottomTab?: string;
+      openChartAnalyzer?: boolean;
+      openAlertsModal?: boolean;
+      scrollToWorkbench?: boolean;
+    }) => {
+      if (!detail) return;
+      if (detail.chartMode === 'radar' || detail.chartMode === 'tradingview') {
+        voiceChartOverrideRef.current = detail.chartMode;
+        setChartViewMode(detail.chartMode);
+      }
+      if (detail.pineAction) {
+        if (detail.pineAction === 'OPEN_STUDIO') {
+          setBottomTab('pine-studio');
+          setShowToolsHub(false);
+          setTimeout(() => {
+            document.getElementById('trading-workbench')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }, 80);
+        } else if (detail.pineAction === 'ADD_PRESET') {
+          const q = (detail.presetQuery || 'supertrend').toLowerCase();
+          const preset =
+            PINE_PRESET_TEMPLATES.find(
+              (p) =>
+                p.id.toLowerCase().includes(q) ||
+                p.name.toLowerCase().includes(q) ||
+                p.description.toLowerCase().includes(q)
+            ) || PINE_PRESET_TEMPLATES[0];
+          if (preset) {
+            handleInjectPineScript({
+              id: preset.id,
+              name: preset.name,
+              code: preset.code,
+              enabled: true,
+              source: 'preset',
+              updatedAt: Date.now(),
+            });
+            voiceChartOverrideRef.current = 'radar';
+          }
+        } else if (detail.pineAction === 'DISABLE_ALL') {
+          setActivePineScripts((prev) => prev.map((s) => ({ ...s, enabled: false, updatedAt: Date.now() })));
+          voiceChartOverrideRef.current = 'tradingview';
+          setChartViewMode('tradingview');
+        } else if (detail.pineAction === 'ENABLE_ALL') {
+          setActivePineScripts((prev) => {
+            if (prev.length === 0) {
+              const p = PINE_PRESET_TEMPLATES[1] || PINE_PRESET_TEMPLATES[0];
+              return [
+                {
+                  id: p.id,
+                  name: p.name,
+                  code: p.code,
+                  enabled: true,
+                  source: 'preset',
+                  updatedAt: Date.now(),
+                },
+              ];
+            }
+            return prev.map((s) => ({ ...s, enabled: true, updatedAt: Date.now() }));
+          });
+          voiceChartOverrideRef.current = 'radar';
+          setChartViewMode('radar');
+        } else if (detail.pineAction === 'TOGGLE_ALL') {
+          setActivePineScripts((prev) => prev.map((s) => ({ ...s, enabled: !s.enabled, updatedAt: Date.now() })));
+        } else if (detail.pineAction === 'REMOVE_ALL') {
+          setActivePineScripts([]);
+          voiceChartOverrideRef.current = 'tradingview';
+          setChartViewMode('tradingview');
+        }
+      }
+      if (detail.bottomTab) {
+        setBottomTab(detail.bottomTab as WorkbenchToolId);
+        if (detail.scrollToWorkbench !== false) {
+          setTimeout(() => {
+            document.getElementById('trading-workbench')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }, 90);
+        }
+      }
+      if (detail.openChartAnalyzer) {
+        setIsChartAnalyzerOpen(true);
+      }
+      if (detail.openAlertsModal) {
+        setIsAlertsModalOpen(true);
+      }
+    };
+
+    try {
+      const pendingRaw = sessionStorage.getItem('njia_jarvis_pending_terminal');
+      if (pendingRaw) {
+        sessionStorage.removeItem('njia_jarvis_pending_terminal');
+        applyTerminalControl(JSON.parse(pendingRaw));
+      }
+    } catch {}
+
+    const onTerm = (evt: Event) => {
+      const custom = evt as CustomEvent<Parameters<typeof applyTerminalControl>[0]>;
+      applyTerminalControl(custom.detail);
+    };
+    window.addEventListener('njia-jarvis-terminal-control', onTerm);
+    return () => window.removeEventListener('njia-jarvis-terminal-control', onTerm);
+  }, [handleInjectPineScript]);
 
   // Price Alerts Modal & Notification State
   const [isAlertsModalOpen, setIsAlertsModalOpen] = useState(false);

@@ -373,14 +373,59 @@ export function createBrokerRouter(deps: BrokerRouterDependencies): Router {
 
   router.post('/close', async (req, res) => {
     const cfg = getBrokerServerConfig();
-    const { tradeId } = req.body || {};
+    const { tradeId, symbol } = req.body || {};
     const cleanId = String(tradeId || '').replace(/[^a-zA-Z0-9_-]/g, '');
-    if (!cleanId) {
-      return res.status(400).json({ success: false, error: 'Valid tradeId is required' });
+    const cleanSym = symbol ? String(symbol).toUpperCase().replace(/[^A-Z0-9/]/g, '') : '';
+    const isAll = cleanId.toUpperCase() === 'ALL';
+    if (!cleanId && !cleanSym) {
+      return res.status(400).json({ success: false, error: 'Valid tradeId or symbol is required' });
     }
 
     if (cfg.oandaConfigured) {
       try {
+        if (isAll || !cleanId) {
+          const tradesResp = await fetch(
+            `${cfg.oandaBaseUrl}/v3/accounts/${encodeURIComponent(cfg.oandaAccountId)}/openTrades`,
+            {
+              headers: { Authorization: `Bearer ${cfg.oandaKey}` },
+              signal: AbortSignal.timeout(5000),
+            }
+          );
+          const tJson: any = tradesResp.ok ? await tradesResp.json() : { trades: [] };
+          const openList: any[] = Array.isArray(tJson?.trades) ? tJson.trades : [];
+          const targets = cleanSym
+            ? openList.filter((t) => String(t.instrument || '').replace('_', '') === cleanSym.replace('/', ''))
+            : openList;
+          if (targets.length === 0) {
+            return res.json({ success: true, bridge: 'oanda', closedCount: 0, pnl: 0, message: 'No matching open OANDA trades.' });
+          }
+          let totalPnl = 0;
+          let closedCount = 0;
+          for (const tr of targets) {
+            const cResp = await fetch(
+              `${cfg.oandaBaseUrl}/v3/accounts/${encodeURIComponent(cfg.oandaAccountId)}/trades/${encodeURIComponent(String(tr.id))}/close`,
+              {
+                method: 'PUT',
+                headers: { Authorization: `Bearer ${cfg.oandaKey}`, 'Content-Type': 'application/json' },
+                body: JSON.stringify({ units: 'ALL' }),
+                signal: AbortSignal.timeout(6000),
+              }
+            );
+            if (cResp.ok) {
+              const cJson: any = await cResp.json();
+              closedCount += 1;
+              totalPnl += Number(cJson?.orderFillTransaction?.pl) || 0;
+            }
+          }
+          return res.json({
+            success: closedCount > 0,
+            bridge: 'oanda',
+            closedCount,
+            pnl: Math.round(totalPnl * 100) / 100,
+            message: `Closed ${closedCount} OANDA trade(s).`,
+          });
+        }
+
         const resp = await fetch(
           `${cfg.oandaBaseUrl}/v3/accounts/${encodeURIComponent(cfg.oandaAccountId)}/trades/${encodeURIComponent(cleanId)}/close`,
           {
@@ -394,6 +439,7 @@ export function createBrokerRouter(deps: BrokerRouterDependencies): Router {
         return res.status(resp.ok ? 200 : 400).json({
           success: resp.ok,
           bridge: 'oanda',
+          closedCount: resp.ok ? 1 : 0,
           pnl: Number(json?.orderFillTransaction?.pl) || 0,
           error: resp.ok ? undefined : json?.errorMessage || 'Failed to close OANDA trade',
         });
@@ -404,6 +450,43 @@ export function createBrokerRouter(deps: BrokerRouterDependencies): Router {
 
     if (cfg.metaApiConfigured) {
       try {
+        if (isAll || !cleanId) {
+          const posResp = await fetch(
+            `${cfg.metaApiBaseUrl}/users/current/accounts/${encodeURIComponent(cfg.metaApiAccountId)}/positions`,
+            {
+              headers: { 'auth-token': cfg.metaApiToken },
+              signal: AbortSignal.timeout(5000),
+            }
+          );
+          const list: any = posResp.ok ? await posResp.json() : [];
+          const openList: any[] = Array.isArray(list) ? list : [];
+          const targets = cleanSym
+            ? openList.filter((p) => String(p.symbol || '').toUpperCase().replace('/', '') === cleanSym.replace('/', ''))
+            : openList;
+          if (targets.length === 0) {
+            return res.json({ success: true, bridge: 'metaapi', closedCount: 0, message: 'No matching open MetaApi positions.' });
+          }
+          let closedCount = 0;
+          for (const p of targets) {
+            const cResp = await fetch(
+              `${cfg.metaApiBaseUrl}/users/current/accounts/${encodeURIComponent(cfg.metaApiAccountId)}/trade`,
+              {
+                method: 'POST',
+                headers: { 'auth-token': cfg.metaApiToken, 'Content-Type': 'application/json' },
+                body: JSON.stringify({ actionType: 'POSITION_CLOSE_ID', positionId: String(p.id) }),
+                signal: AbortSignal.timeout(6000),
+              }
+            );
+            if (cResp.ok) closedCount += 1;
+          }
+          return res.json({
+            success: closedCount > 0,
+            bridge: 'metaapi',
+            closedCount,
+            message: `Closed ${closedCount} MetaApi position(s).`,
+          });
+        }
+
         const resp = await fetch(
           `${cfg.metaApiBaseUrl}/users/current/accounts/${encodeURIComponent(cfg.metaApiAccountId)}/trade`,
           {
@@ -413,13 +496,187 @@ export function createBrokerRouter(deps: BrokerRouterDependencies): Router {
             signal: AbortSignal.timeout(6000),
           }
         );
-        return res.status(resp.ok ? 200 : 400).json({ success: resp.ok, bridge: 'metaapi' });
+        return res.status(resp.ok ? 200 : 400).json({ success: resp.ok, bridge: 'metaapi', closedCount: resp.ok ? 1 : 0 });
       } catch {
         return res.status(502).json({ success: false, error: 'MetaApi close timeout' });
       }
     }
 
-    return res.status(400).json({ success: false, error: 'No cloud broker configured' });
+    if (Date.now() - deps.getLastMt5ContactTime() < 35000) {
+      const ticketNum = Number(cleanId);
+      deps.enqueueMt5Order({
+        id: `BRK_CLS_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+        action: isAll ? 'CLOSE_ALL' : 'CLOSE',
+        symbol: (cleanSym || 'XAUUSD').replace('/', ''),
+        volume: 0,
+        sl: 0,
+        tp: 0,
+        magic: 445566,
+        ticket: Number.isFinite(ticketNum) && ticketNum > 0 ? ticketNum : undefined,
+        timestamp: Date.now(),
+      });
+      return res.json({
+        success: true,
+        bridge: 'mt5_ea',
+        closedCount: isAll ? deps.getRealMt5Positions().length : 1,
+        message: isAll
+          ? 'Queued CLOSE_ALL instruction for connected MT5 terminal.'
+          : `Queued CLOSE instruction for MT5 ticket ${cleanId || cleanSym}.`,
+      });
+    }
+
+    return res.status(400).json({ success: false, error: 'No live cloud broker configured and desktop MT5 EA is offline.' });
+  });
+
+  router.post('/modify', async (req, res) => {
+    const cfg = getBrokerServerConfig();
+    const { tradeId, symbol, sl, tp, moveToBreakeven } = req.body || {};
+    const cleanId = String(tradeId || 'ALL').replace(/[^a-zA-Z0-9_-]/g, '');
+    const cleanSym = symbol ? String(symbol).toUpperCase().replace(/[^A-Z0-9/]/g, '') : '';
+    const isAll = cleanId.toUpperCase() === 'ALL';
+    const explicitSl = sl !== undefined && Number(sl) > 0 && Number.isFinite(Number(sl)) ? Number(sl) : undefined;
+    const explicitTp = tp !== undefined && Number(tp) > 0 && Number.isFinite(Number(tp)) ? Number(tp) : undefined;
+    const toBe = Boolean(moveToBreakeven);
+
+    if (!explicitSl && !explicitTp && !toBe) {
+      return res.status(400).json({ success: false, error: 'Specify sl, tp, or moveToBreakeven.' });
+    }
+
+    if (cfg.oandaConfigured) {
+      try {
+        const tradesResp = await fetch(
+          `${cfg.oandaBaseUrl}/v3/accounts/${encodeURIComponent(cfg.oandaAccountId)}/openTrades`,
+          {
+            headers: { Authorization: `Bearer ${cfg.oandaKey}` },
+            signal: AbortSignal.timeout(5000),
+          }
+        );
+        if (!tradesResp.ok) {
+          return res.status(400).json({ success: false, bridge: 'oanda', error: 'Unable to fetch open OANDA trades' });
+        }
+        const tJson: any = await tradesResp.json();
+        const openList: any[] = Array.isArray(tJson?.trades) ? tJson.trades : [];
+        const targets = openList.filter((t) => {
+          if (!isAll && String(t.id) !== cleanId) return false;
+          if (cleanSym && String(t.instrument || '').replace('_', '') !== cleanSym.replace('/', '')) return false;
+          return true;
+        });
+        if (targets.length === 0) {
+          return res.json({ success: true, bridge: 'oanda', modifiedCount: 0, message: 'No matching open OANDA trades to modify.' });
+        }
+
+        let modifiedCount = 0;
+        for (const tr of targets) {
+          const nextSl = toBe ? Number(tr.price) : explicitSl;
+          const payload: Record<string, unknown> = {};
+          if (nextSl && Number.isFinite(nextSl)) payload.stopLoss = { price: String(nextSl), timeInForce: 'GTC' };
+          if (explicitTp && Number.isFinite(explicitTp)) payload.takeProfit = { price: String(explicitTp), timeInForce: 'GTC' };
+          if (Object.keys(payload).length === 0) continue;
+
+          const mResp = await fetch(
+            `${cfg.oandaBaseUrl}/v3/accounts/${encodeURIComponent(cfg.oandaAccountId)}/trades/${encodeURIComponent(String(tr.id))}/orders`,
+            {
+              method: 'PUT',
+              headers: { Authorization: `Bearer ${cfg.oandaKey}`, 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+              signal: AbortSignal.timeout(6000),
+            }
+          );
+          if (mResp.ok) modifiedCount += 1;
+        }
+        return res.json({
+          success: modifiedCount > 0,
+          bridge: 'oanda',
+          modifiedCount,
+          message: toBe
+            ? `Moved SL to breakeven on ${modifiedCount} OANDA trade(s).`
+            : `Updated protection on ${modifiedCount} OANDA trade(s).`,
+        });
+      } catch {
+        return res.status(502).json({ success: false, bridge: 'oanda', error: 'OANDA modify timeout' });
+      }
+    }
+
+    if (cfg.metaApiConfigured) {
+      try {
+        const posResp = await fetch(
+          `${cfg.metaApiBaseUrl}/users/current/accounts/${encodeURIComponent(cfg.metaApiAccountId)}/positions`,
+          {
+            headers: { 'auth-token': cfg.metaApiToken },
+            signal: AbortSignal.timeout(5000),
+          }
+        );
+        if (!posResp.ok) {
+          return res.status(400).json({ success: false, bridge: 'metaapi', error: 'Unable to fetch open MetaApi positions' });
+        }
+        const list: any = await posResp.json();
+        const openList: any[] = Array.isArray(list) ? list : [];
+        const targets = openList.filter((p) => {
+          if (!isAll && String(p.id) !== cleanId) return false;
+          if (cleanSym && String(p.symbol || '').toUpperCase().replace('/', '') !== cleanSym.replace('/', '')) return false;
+          return true;
+        });
+        if (targets.length === 0) {
+          return res.json({ success: true, bridge: 'metaapi', modifiedCount: 0, message: 'No matching MetaApi positions to modify.' });
+        }
+
+        let modifiedCount = 0;
+        for (const p of targets) {
+          const nextSl = toBe ? Number(p.openPrice) : explicitSl ?? (p.stopLoss ? Number(p.stopLoss) : undefined);
+          const nextTp = explicitTp ?? (p.takeProfit ? Number(p.takeProfit) : undefined);
+          const body: Record<string, unknown> = {
+            actionType: 'POSITION_MODIFY',
+            positionId: String(p.id),
+          };
+          if (nextSl) body.stopLoss = nextSl;
+          if (nextTp) body.takeProfit = nextTp;
+          const mResp = await fetch(
+            `${cfg.metaApiBaseUrl}/users/current/accounts/${encodeURIComponent(cfg.metaApiAccountId)}/trade`,
+            {
+              method: 'POST',
+              headers: { 'auth-token': cfg.metaApiToken, 'Content-Type': 'application/json' },
+              body: JSON.stringify(body),
+              signal: AbortSignal.timeout(6000),
+            }
+          );
+          if (mResp.ok) modifiedCount += 1;
+        }
+        return res.json({
+          success: modifiedCount > 0,
+          bridge: 'metaapi',
+          modifiedCount,
+          message: toBe
+            ? `Moved SL to breakeven on ${modifiedCount} MetaApi position(s).`
+            : `Updated protection on ${modifiedCount} MetaApi position(s).`,
+        });
+      } catch {
+        return res.status(502).json({ success: false, bridge: 'metaapi', error: 'MetaApi modify timeout' });
+      }
+    }
+
+    if (Date.now() - deps.getLastMt5ContactTime() < 35000) {
+      const targets = deps.getRealMt5Positions().filter((p) => {
+        if (!isAll && String(p.ticket) !== cleanId) return false;
+        if (cleanSym && p.symbol.toUpperCase().replace('/', '') !== cleanSym.replace('/', '')) return false;
+        return true;
+      });
+      for (const p of targets) {
+        if (toBe) p.sl = p.openPrice;
+        else if (explicitSl) p.sl = explicitSl;
+        if (explicitTp) p.tp = explicitTp;
+      }
+      return res.json({
+        success: targets.length > 0,
+        bridge: 'mt5_ea',
+        modifiedCount: targets.length,
+        message:
+          targets.length > 0
+            ? `Updated local MT5 position target(s) (${targets.length}); EA auto-breakeven manages trailing stops on desktop.`
+            : 'No matching active MT5 positions found.',
+      });
+    }
+
+    return res.status(400).json({ success: false, error: 'No live cloud broker configured and desktop MT5 EA is offline.' });
   });
 
   router.get('/closed-trades', async (_req, res) => {

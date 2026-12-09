@@ -32,7 +32,15 @@ import { loadOpenPaperPositions, evaluatePortfolioExposure } from '../../utils/p
 import { loadTrackedSignals, dispatchSignalWebhook } from '../../utils/signalScorecard.ts';
 import { getAssetMarketSession } from '../../utils/marketHours.ts';
 import { computeTimeframeSignalLevels } from '../../utils/signalEngine.ts';
-import { evaluatePropTradeBlock, loadPropConfig } from '../../utils/propGuardian.ts';
+import { evaluatePropTradeBlock, loadPropConfig, savePropConfig, PROP_GUARD_EVENT } from '../../utils/propGuardian.ts';
+import {
+  BrokerStatusResponse,
+  closeAllBrokerTrades,
+  closeBrokerTrade,
+  executeBrokerOrder,
+  fetchBrokerStatus,
+  modifyBrokerTrade,
+} from '../../utils/brokerBridge.ts';
 import {
   executePaperMarketOrder,
   closePaperPositionsByQuery,
@@ -43,6 +51,7 @@ import { fetchSharedCalendarEvents, CalendarNewsEvent } from '../../utils/newsGu
 import {
   MullahMemoryProfile,
   MullahVoiceGender,
+  MullahVoiceRoutine,
   HUMAN_VOICE_PERSONAS,
   getDefaultCloudVoiceForGender,
   loadLocalMullahMemory,
@@ -65,7 +74,19 @@ interface JarvisAction {
     | 'controlBot'
     | 'controlLiveTv'
     | 'manageFinance'
-    | 'saveMemory';
+    | 'saveMemory'
+    | 'brokerAction'
+    | 'propGuardian'
+    | 'controlTerminal'
+    | 'voiceRoutine';
+  payload: Record<string, unknown>;
+}
+
+interface PendingConfirmation {
+  id: string;
+  kind: 'broker_execute' | 'broker_close_all' | 'copilot_risk_off';
+  summary: string;
+  expiresAt: number;
   payload: Record<string, unknown>;
 }
 
@@ -278,6 +299,22 @@ function parseSpokenFastCommand(
   | {
       kind: 'voicePersona';
       gender: MullahVoiceGender;
+    }
+  | {
+      kind: 'brokerAction';
+      payload: Record<string, unknown>;
+    }
+  | {
+      kind: 'propGuardian';
+      payload: Record<string, unknown>;
+    }
+  | {
+      kind: 'controlTerminal';
+      payload: Record<string, unknown>;
+    }
+  | {
+      kind: 'voiceRoutine';
+      payload: Record<string, unknown>;
     }
   | {
       kind: 'clarify';
@@ -561,6 +598,56 @@ function parseSpokenFastCommand(
     )
   ) {
     return { kind: 'fullReport' };
+  }
+
+  // 6. Broker, Prop Guardian, Chart/Pine Terminal & Routines Fast-Paths (0 API quota)
+  if (/\b(morning\s+(?:trading\s+)?routine|start\s+(?:my\s+)?trading\s+day)\b/i.test(lower)) {
+    return { kind: 'voiceRoutine', payload: { action: 'RUN', routineName: 'morning_routine' } };
+  }
+  if (/\b(emergency\s+risk\s+off|panic\s+stop|lock\s+down\s+risk)\b/i.test(lower)) {
+    return { kind: 'voiceRoutine', payload: { action: 'RUN', routineName: 'risk_off' } };
+  }
+  if (/\b(end\s+of\s+day|eod\s+wrap|trading\s+wrap)\b/i.test(lower)) {
+    return { kind: 'voiceRoutine', payload: { action: 'RUN', routineName: 'end_of_day' } };
+  }
+  if (/\b(list|show|my)\s+(?:voice\s+)?routines?\b/i.test(lower)) {
+    return { kind: 'voiceRoutine', payload: { action: 'LIST', routineName: '' } };
+  }
+  if (/\b(broker\s+status|live\s+balance|live\s+equity|broker\s+equity|broker\s+positions?|check\s+broker|mt5\s+positions?)\b/i.test(lower)) {
+    return { kind: 'brokerAction', payload: { action: 'CHECK_STATUS' } };
+  }
+  if (/\b(move|set|put)\b.*\b(breakeven|break\s*even)\b/i.test(lower)) {
+    return { kind: 'brokerAction', payload: { action: 'MOVE_BREAKEVEN' } };
+  }
+  if (/\bclose\s+all\s+live\s+(positions?|trades?)\b/i.test(lower)) {
+    return { kind: 'brokerAction', payload: { action: 'CLOSE_ALL' } };
+  }
+  if (/\b(prop\s*(?:firm)?\s*guardian|drawdown\s+status|daily\s+loss\s+limit|reset\s+tilt)\b/i.test(lower)) {
+    const act = /\breset\s+tilt\b/i.test(lower)
+      ? 'RESET_TILT'
+      : /\bopen\b/i.test(lower)
+      ? 'OPEN_GUARDIAN'
+      : 'CHECK_STATUS';
+    return { kind: 'propGuardian', payload: { action: act } };
+  }
+  if (/\b(switch|use|open|show)\b.*\b(pro\s+radar|radar\s+chart)\b/i.test(lower)) {
+    return { kind: 'controlTerminal', payload: { action: 'SWITCH_CHART_MODE', chartMode: 'radar' } };
+  }
+  if (/\b(switch|use|open|show)\b.*\b(tradingview\s+(?:chart|feed|mode)|trading\s+view\s+chart)\b/i.test(lower)) {
+    return { kind: 'controlTerminal', payload: { action: 'SWITCH_CHART_MODE', chartMode: 'tradingview' } };
+  }
+  if (/\b(open|show|run)\s+(?:the\s+)?backtest(?:er)?\b/i.test(lower)) {
+    return { kind: 'controlTerminal', payload: { action: 'OPEN_BACKTEST' } };
+  }
+  if (/\b(open|launch|run)\s+(?:chart\s+analyzer|screenshot\s+ai|vision\s+ai)\b/i.test(lower)) {
+    return { kind: 'controlTerminal', payload: { action: 'OPEN_CHART_ANALYZER' } };
+  }
+  if (/\b(open|show)\s+pine\s+studio\b/i.test(lower)) {
+    return { kind: 'controlTerminal', payload: { action: 'OPEN_PINE_STUDIO' } };
+  }
+  if (/\b(add|load|apply|turn\s+on)\s+(?:pine\s+(?:script\s+)?)?(supertrend|ema\s*cross|ema|bollinger|rsi|macd)\b/i.test(lower)) {
+    const pq = lower.match(/\b(supertrend|ema|bollinger|rsi|macd)\b/i)?.[1] || 'supertrend';
+    return { kind: 'controlTerminal', payload: { action: 'ADD_PINE_PRESET', presetQuery: pq } };
   }
 
   return null;
@@ -905,6 +992,12 @@ export const JarvisAssistant: React.FC = () => {
   const [wakeRetryNonce, setWakeRetryNonce] = useState(0);
   const [availableVoices, setAvailableVoices] = useState<SpeechSynthesisVoice[]>([]);
   const calendarEventsRef = useRef<CalendarNewsEvent[]>([]);
+  const liveBrokerStatusRef = useRef<BrokerStatusResponse | null>(null);
+  const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
+  const pendingConfirmationRef = useRef<PendingConfirmation | null>(null);
+  pendingConfirmationRef.current = pendingConfirmation;
+  const lastActionSpokenFeedbackRef = useRef<string[]>([]);
+  const seenCopilotAlertKeysRef = useRef<Set<string>>(new Set());
 
   const initialGreetingRef = useRef<string>(buildWelcomeGreeting(userNames.fullName, userNames.firstName));
   const [messages, setMessages] = useState<JarvisMessage[]>([
@@ -2009,6 +2102,14 @@ export const JarvisAssistant: React.FC = () => {
         closedNetPnl,
         activeTrackedSignals: activeSignals,
         liveQuotes: liveQuotesSummary,
+        liveBroker: liveBrokerStatusRef.current
+          ? {
+              activeBridge: liveBrokerStatusRef.current.activeBridge,
+              accountSummary: liveBrokerStatusRef.current.accountSummary,
+              openTradesCount: liveBrokerStatusRef.current.openTrades.length,
+              openTrades: liveBrokerStatusRef.current.openTrades.slice(0, 6),
+            }
+          : null,
       },
       mullahMemory: {
         briefingMode: mullahMemory.briefingMode,
@@ -2017,6 +2118,11 @@ export const JarvisAssistant: React.FC = () => {
         voiceGender: mullahMemory.voiceGender,
         cloudVoiceName: mullahMemory.cloudVoiceName,
         notes: (mullahMemory.notes || []).slice(0, 10).map((n) => n.text),
+        routines: (mullahMemory.routines || []).slice(0, 10).map((r) => ({
+          name: r.name,
+          triggerPhrase: r.triggerPhrase,
+          stepsDescription: r.stepsDescription,
+        })),
       },
     };
   }, [
@@ -2522,6 +2628,316 @@ export const JarvisAssistant: React.FC = () => {
               : prev.notes,
           }));
           executedLabels.push(noteText ? `Remembered: ${noteText.slice(0, 24)}` : 'Preferences Saved');
+        } else if (action.type === 'brokerAction') {
+          const bAct = String(p.action || 'CHECK_STATUS').toUpperCase().trim();
+          const sym = p.symbol ? String(p.symbol).toUpperCase().trim() : undefined;
+
+          if (bAct === 'CHECK_STATUS') {
+            const st = await fetchBrokerStatus();
+            if (st) liveBrokerStatusRef.current = st;
+            if (!st) {
+              executedLabels.push('Broker Status Offline');
+              lastActionSpokenFeedbackRef.current.push(
+                'Unable to reach the live broker bridge right now. Make sure you are signed in and try again.'
+              );
+            } else if (st.accountSummary) {
+              const s = st.accountSummary;
+              executedLabels.push(`Broker: ${s.environment} · ${s.currency} ${Math.round(s.equity).toLocaleString()}`);
+              lastActionSpokenFeedbackRef.current.push(
+                `Your ${s.environment} account balance is ${Math.round(s.balance).toLocaleString()} ${s.currency}, equity is ${Math.round(s.equity).toLocaleString()}, unrealized P&L is ${Math.round(s.unrealizedPnl).toLocaleString()}, with ${st.openTrades.length} open live trade${st.openTrades.length === 1 ? '' : 's'}.`
+              );
+            } else if (st.mt5DesktopActive) {
+              executedLabels.push(`MT5 EA Active · ${st.openTrades.length} trades`);
+              lastActionSpokenFeedbackRef.current.push(
+                `Your desktop MT5 Expert Advisor bridge is active with ${st.openTrades.length} live position${st.openTrades.length === 1 ? '' : 's'}.`
+              );
+            } else {
+              executedLabels.push('Broker Bridge: Paper Mode');
+              lastActionSpokenFeedbackRef.current.push(
+                'No live OANDA, MetaApi, or desktop MT5 broker bridge is currently connected, so you are running in Paper Mode.'
+              );
+            }
+          } else if (bAct === 'MOVE_BREAKEVEN' || bAct === 'MODIFY_SL_TP') {
+            const res = await modifyBrokerTrade({
+              tradeId: p.tradeId ? String(p.tradeId) : 'ALL',
+              symbol: sym,
+              sl: p.sl !== undefined ? Number(p.sl) : undefined,
+              tp: p.tp !== undefined ? Number(p.tp) : undefined,
+              moveToBreakeven: bAct === 'MOVE_BREAKEVEN',
+            });
+            executedLabels.push(res.success ? `Broker Modified (${res.modifiedCount || 0})` : `Broker: ${res.error || 'No changes'}`);
+            lastActionSpokenFeedbackRef.current.push(
+              res.message || res.error || (res.success ? 'Updated stop loss protection on your live trades.' : 'No live broker trades were modified.')
+            );
+          } else if (bAct === 'CLOSE_POSITION' && p.tradeId) {
+            const res = await closeBrokerTrade(String(p.tradeId), sym);
+            executedLabels.push(res.success ? `Closed Live Trade #${p.tradeId}` : `Close Failed`);
+            lastActionSpokenFeedbackRef.current.push(
+              res.message || res.error || (res.success ? `Closed live broker trade ${p.tradeId}.` : 'Could not close that live broker trade.')
+            );
+          } else if (bAct === 'EXECUTE_ORDER' || bAct === 'CLOSE_ALL') {
+            const isCloseAll = bAct === 'CLOSE_ALL';
+            const dir = String(p.direction || 'BUY').toUpperCase().includes('SELL') ? 'SELL' : 'BUY';
+            const lots = Number(p.lots || 0.05);
+            const tradeSym = sym || 'XAU/USD';
+            const summary = isCloseAll
+              ? `Close ALL open live broker positions${sym ? ` on ${sym}` : ''}`
+              : `Live broker ${dir} ${lots} lots on ${tradeSym}${p.sl ? ` (SL ${p.sl}` : ''}${p.tp ? `, TP ${p.tp})` : p.sl ? ')' : ''}`;
+            const conf: PendingConfirmation = {
+              id: nextJarvisUid('conf'),
+              kind: isCloseAll ? 'broker_close_all' : 'broker_execute',
+              summary,
+              expiresAt: Date.now() + 45000,
+              payload: isCloseAll ? { symbol: sym } : { symbol: tradeSym, direction: dir, lots, sl: p.sl, tp: p.tp },
+            };
+            pendingConfirmationRef.current = conf;
+            setPendingConfirmation(conf);
+            autoFollowUpPendingRef.current = true;
+            executedLabels.push('Awaiting Live Broker Confirmation');
+            lastActionSpokenFeedbackRef.current.push(
+              `Confirmation required: ${summary}. Say confirm or yes to execute on your connected broker, or say cancel.`
+            );
+          }
+        } else if (action.type === 'propGuardian') {
+          const pAct = String(p.action || 'CHECK_STATUS').toUpperCase().trim();
+          const cfg = loadPropConfig();
+          const updated = { ...cfg };
+          let mutated = false;
+
+          if (pAct === 'TOGGLE_LOCKOUT') {
+            updated.hardLockoutEnabled =
+              p.hardLockoutEnabled !== undefined ? Boolean(p.hardLockoutEnabled) : !cfg.hardLockoutEnabled;
+            mutated = true;
+          } else if (pAct === 'RESET_TILT') {
+            updated.tiltLockExpiresAt = null;
+            updated.consecutiveLosses = 0;
+            mutated = true;
+          } else if (pAct === 'UPDATE_LIMITS') {
+            if (p.maxDailyLossPercent !== undefined && Number(p.maxDailyLossPercent) > 0) {
+              updated.maxDailyLossPercent = Number(p.maxDailyLossPercent);
+              mutated = true;
+            }
+            if (p.maxTotalLossPercent !== undefined && Number(p.maxTotalLossPercent) > 0) {
+              updated.maxTotalLossPercent = Number(p.maxTotalLossPercent);
+              mutated = true;
+            }
+            if (p.riskPerTradeLimitPercent !== undefined && Number(p.riskPerTradeLimitPercent) > 0) {
+              updated.riskPerTradeLimitPercent = Number(p.riskPerTradeLimitPercent);
+              mutated = true;
+            }
+          }
+
+          if (mutated) {
+            savePropConfig(updated);
+            window.dispatchEvent(new CustomEvent(PROP_GUARD_EVENT));
+          }
+          if (pAct === 'OPEN_GUARDIAN' || mutated) {
+            try {
+              sessionStorage.setItem('njia_jarvis_pending_focus', JSON.stringify({ bottomTab: 'prop-guard' }));
+            } catch {}
+            setActiveTab('stocks');
+            setTimeout(() => {
+              window.dispatchEvent(new CustomEvent('njia-jarvis-focus-asset', { detail: { bottomTab: 'prop-guard' } }));
+            }, 60);
+          }
+          const st = evaluatePropTradeBlock(updated);
+          executedLabels.push(st.blocked ? 'Prop Guardian: LOCKED' : 'Prop Guardian: Clear');
+          lastActionSpokenFeedbackRef.current.push(
+            st.blocked
+              ? `Prop Guardian alert: trading is locked. ${st.reason || ''}`
+              : `Prop Firm Guardian is ${updated.hardLockoutEnabled ? 'armed' : 'in monitor mode'}. Today's P&L is ${st.dailyPnL >= 0 ? 'plus' : 'minus'} ${Math.abs(st.dailyPnL)} dollars, with ${Math.max(0, st.dailyLossBufferRemaining)} dollars left in your daily loss buffer.`
+          );
+        } else if (action.type === 'controlTerminal') {
+          const cAct = String(p.action || 'SWITCH_CHART_MODE').toUpperCase().trim();
+          const termDetail: Record<string, unknown> = { scrollToWorkbench: true };
+          let label = 'Terminal Updated';
+          let feedback = 'Updated your trading terminal.';
+
+          if (cAct === 'SWITCH_CHART_MODE') {
+            const cm = p.chartMode === 'radar' ? 'radar' : 'tradingview';
+            termDetail.chartMode = cm;
+            label = `Chart -> ${cm === 'radar' ? 'Pro Radar' : 'TradingView'}`;
+            feedback = `Switched the chart terminal to ${cm === 'radar' ? 'Pro Radar mode' : 'TradingView Live Feed'}.`;
+          } else if (cAct === 'ADD_PINE_PRESET') {
+            const pq = String(p.presetQuery || 'supertrend');
+            termDetail.pineAction = 'ADD_PRESET';
+            termDetail.presetQuery = pq;
+            label = `Pine Script -> ${pq.toUpperCase()}`;
+            feedback = `Added the ${pq} Pine Script indicator onto Pro Radar.`;
+          } else if (cAct === 'ENABLE_PINE_SCRIPTS') {
+            termDetail.pineAction = 'ENABLE_ALL';
+            label = 'Pine Scripts Enabled';
+            feedback = 'Enabled Pine Script chart overlays on Pro Radar.';
+          } else if (cAct === 'DISABLE_PINE_SCRIPTS') {
+            termDetail.pineAction = 'DISABLE_ALL';
+            label = 'Pine Scripts Disabled';
+            feedback = 'Disabled Pine Script overlays and returned to TradingView Live Feed.';
+          } else if (cAct === 'TOGGLE_PINE_SCRIPTS') {
+            termDetail.pineAction = 'TOGGLE_ALL';
+            label = 'Toggled Pine Scripts';
+            feedback = 'Toggled active Pine Script overlays.';
+          } else if (cAct === 'OPEN_PINE_STUDIO') {
+            termDetail.pineAction = 'OPEN_STUDIO';
+            label = 'Pine Script Studio';
+            feedback = 'Opened Pine Script AI Builder Studio.';
+          } else if (cAct === 'OPEN_BACKTEST') {
+            termDetail.bottomTab = 'backtest';
+            label = 'Strategy Backtester';
+            feedback = 'Opened the strategy backtesting engine.';
+          } else if (cAct === 'OPEN_CHART_ANALYZER') {
+            termDetail.openChartAnalyzer = true;
+            termDetail.scrollToWorkbench = false;
+            label = 'AI Chart Vision';
+            feedback = 'Opened AI Chart Screenshot Analyzer.';
+          } else if (cAct === 'OPEN_ORDERFLOW') {
+            termDetail.bottomTab = 'orderflow';
+            label = 'Order Flow Desk';
+            feedback = 'Opened the Order Flow and Liquidity desk.';
+          } else if (cAct === 'OPEN_SCORECARD') {
+            termDetail.bottomTab = 'scorecard';
+            label = 'Signal Scorecard';
+            feedback = 'Opened Signal Scorecard.';
+          } else if (cAct === 'OPEN_JOURNAL') {
+            termDetail.bottomTab = 'journal';
+            label = 'Trading Journal';
+            feedback = 'Opened your Trading Journal.';
+          }
+
+          if (p.symbol || p.timeframe) {
+            const focusDetail = {
+              ...(p.symbol ? { symbol: String(p.symbol) } : {}),
+              ...(p.timeframe ? { timeframe: String(p.timeframe) } : {}),
+            };
+            try {
+              sessionStorage.setItem('njia_jarvis_pending_focus', JSON.stringify(focusDetail));
+            } catch {}
+            setTimeout(() => {
+              window.dispatchEvent(new CustomEvent('njia-jarvis-focus-asset', { detail: focusDetail }));
+            }, 50);
+          }
+
+          try {
+            sessionStorage.setItem('njia_jarvis_pending_terminal', JSON.stringify(termDetail));
+          } catch {}
+          setActiveTab('stocks');
+          setTimeout(() => {
+            window.dispatchEvent(new CustomEvent('njia-jarvis-terminal-control', { detail: termDetail }));
+          }, 80);
+          executedLabels.push(label);
+          lastActionSpokenFeedbackRef.current.push(feedback);
+        } else if (action.type === 'voiceRoutine') {
+          const rAct = String(p.action || 'RUN').toUpperCase().trim();
+          const rNameRaw = String(p.routineName || 'morning_routine').trim();
+          const rNorm = rNameRaw.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+
+          if (rAct === 'LIST') {
+            const customNames = (mullahMemoryRef.current.routines || []).map((r) => r.name);
+            const allNames = ['Morning Trading Routine', 'Emergency Risk Off', 'End of Day Wrap', ...customNames];
+            executedLabels.push(`${allNames.length} Routines`);
+            lastActionSpokenFeedbackRef.current.push(`Available voice routines: ${allNames.join(', ')}.`);
+          } else if (rAct === 'CREATE') {
+            const stepsDesc = String(p.stepsDescription || '').trim();
+            if (stepsDesc) {
+              const newRoutine: MullahVoiceRoutine = {
+                id: nextJarvisUid('rtn'),
+                name: rNameRaw,
+                triggerPhrase: rNameRaw.toLowerCase(),
+                stepsDescription: stepsDesc,
+                createdAt: new Date().toISOString(),
+              };
+              updateMullahMemory((prev) => ({
+                ...prev,
+                routines: [newRoutine, ...(prev.routines || []).filter((r) => r.name.toLowerCase() !== rNameRaw.toLowerCase())].slice(0, 15),
+              }));
+              executedLabels.push(`Saved Routine: ${rNameRaw}`);
+              lastActionSpokenFeedbackRef.current.push(`Saved voice routine ${rNameRaw}. Say ${rNameRaw} anytime to run it.`);
+            }
+          } else if (rAct === 'DELETE') {
+            updateMullahMemory((prev) => ({
+              ...prev,
+              routines: (prev.routines || []).filter((r) => r.name.toLowerCase() !== rNameRaw.toLowerCase()),
+            }));
+            executedLabels.push(`Removed Routine: ${rNameRaw}`);
+            lastActionSpokenFeedbackRef.current.push(`Removed custom routine ${rNameRaw}.`);
+          } else if (rNorm.includes('morning')) {
+            const favCh = mullahMemoryRef.current.favoriteChannel || 'bloomberg';
+            const tvPayload = { action: 'SWITCH_CHANNEL', channel: favCh };
+            try {
+              sessionStorage.setItem('njia_pending_livetv_control', JSON.stringify([tvPayload]));
+            } catch {}
+            if (activeTabRef.current === 'livetv') {
+              window.dispatchEvent(new CustomEvent('njia-livetv-control', { detail: tvPayload }));
+            }
+
+            try {
+              const evs = await fetchSharedCalendarEvents();
+              if (Array.isArray(evs)) calendarEventsRef.current = evs;
+            } catch {}
+            const brokerRes = await fetchBrokerStatus().catch(() => null);
+            if (brokerRes) liveBrokerStatusRef.current = brokerRes;
+
+            const goldQ = lookupTradingViewQuote(liveTvQuotesRef.current, 'XAU/USD');
+            const eurQ = lookupTradingViewQuote(liveTvQuotesRef.current, 'EUR/USD');
+            const openPaper = loadOpenPaperPositions();
+            const propSt = evaluatePropTradeBlock(loadPropConfig());
+            const nextRed = calendarEventsRef.current.find((e) => e.impact === 'HIGH' && e.isUpcoming);
+
+            const parts = [
+              `Morning routine complete. Gold is at ${goldQ?.price ? goldQ.price.toFixed(2) : 'live check'}, Euro Dollar at ${eurQ?.price ? eurQ.price.toFixed(5) : 'live check'}.`,
+              `You have ${openPaper.length} open paper position${openPaper.length === 1 ? '' : 's'} and net worth of ${Math.round(netWorth).toLocaleString()} ${currency}.`,
+              brokerRes?.accountSummary
+                ? `Connected ${brokerRes.accountSummary.environment} equity is ${Math.round(brokerRes.accountSummary.equity).toLocaleString()} ${brokerRes.accountSummary.currency}.`
+                : '',
+              nextRed ? `Next high-impact news is ${nextRed.currency} ${nextRed.title} at ${nextRed.time}.` : 'No immediate red-folder news spike detected.',
+              propSt.blocked ? 'Warning: Prop Firm Guardian lockout is active.' : `Prop Firm daily loss buffer has ${Math.max(0, propSt.dailyLossBufferRemaining)} dollars remaining.`,
+            ].filter(Boolean);
+            executedLabels.push('Morning Trading Routine', `TV -> ${favCh}`);
+            lastActionSpokenFeedbackRef.current.push(parts.join(' '));
+          } else if (rNorm.includes('risk_off') || rNorm.includes('risk') || rNorm.includes('panic')) {
+            window.dispatchEvent(new CustomEvent('njia-bot-control', { detail: { target: 'ALL', action: 'STOP' } }));
+            const closedPaper = closePaperPositionsByQuery('ALL', liveTvQuotesRef.current);
+            const cfg = loadPropConfig();
+            savePropConfig({ ...cfg, hardLockoutEnabled: true });
+            window.dispatchEvent(new CustomEvent(PROP_GUARD_EVENT));
+            try {
+              sessionStorage.setItem('njia_jarvis_pending_focus', JSON.stringify({ bottomTab: 'prop-guard' }));
+            } catch {}
+            setActiveTab('stocks');
+            setTimeout(() => {
+              window.dispatchEvent(new CustomEvent('njia-jarvis-focus-asset', { detail: { bottomTab: 'prop-guard' } }));
+            }, 60);
+            executedLabels.push('Bots Stopped', `Paper Closed (${closedPaper.closedCount})`, 'Prop Lock Armed');
+            lastActionSpokenFeedbackRef.current.push(
+              `Emergency risk off executed. Stopped all automated bots, closed ${closedPaper.closedCount} paper position${closedPaper.closedCount === 1 ? '' : 's'}, and armed Prop Firm Guardian hard lockout.`
+            );
+          } else if (rNorm.includes('end_of_day') || rNorm.includes('eod')) {
+            try {
+              sessionStorage.setItem('njia_jarvis_pending_focus', JSON.stringify({ bottomTab: 'journal' }));
+            } catch {}
+            setActiveTab('stocks');
+            setTimeout(() => {
+              window.dispatchEvent(new CustomEvent('njia-jarvis-focus-asset', { detail: { bottomTab: 'journal' } }));
+            }, 60);
+            const propSt = evaluatePropTradeBlock(loadPropConfig());
+            const unpaidCount = bills.filter((b) => b.status !== 'paid').length;
+            executedLabels.push('EOD Wrap -> Journal');
+            lastActionSpokenFeedbackRef.current.push(
+              `End of day wrap opened your journal. Today's Prop daily P&L sits at ${propSt.dailyPnL} dollars, net worth is ${Math.round(netWorth).toLocaleString()} ${currency}, and you have ${unpaidCount} upcoming unpaid bill${unpaidCount === 1 ? '' : 's'}.`
+            );
+          } else {
+            const matchedCustom = (mullahMemoryRef.current.routines || []).find(
+              (r) =>
+                r.name.toLowerCase() === rNameRaw.toLowerCase() ||
+                r.triggerPhrase.toLowerCase().includes(rNameRaw.toLowerCase())
+            );
+            if (matchedCustom) {
+              executedLabels.push(`Routine: ${matchedCustom.name}`);
+              lastActionSpokenFeedbackRef.current.push(`Running ${matchedCustom.name}: ${matchedCustom.stepsDescription}`);
+            } else {
+              executedLabels.push(`Routine Not Found: ${rNameRaw}`);
+              lastActionSpokenFeedbackRef.current.push(`No routine named ${rNameRaw} was found. Say Morning Routine, Emergency Risk Off, or End of Day Wrap.`);
+            }
+          }
         }
       }
 
@@ -2537,6 +2953,7 @@ export const JarvisAssistant: React.FC = () => {
       addSavingsGoal,
       addWallet,
       bills,
+      currency,
       debts,
       deleteExpense,
       deleteIncome,
@@ -2545,6 +2962,7 @@ export const JarvisAssistant: React.FC = () => {
       expenses,
       incomes,
       markBillPaid,
+      netWorth,
       recordDebtPayment,
       refreshApp,
       savingsGoals,
@@ -2594,6 +3012,109 @@ export const JarvisAssistant: React.FC = () => {
     window.addEventListener(MULLAH_PROACTIVE_ALERT_EVENT, onProactiveAlert);
     return () => window.removeEventListener(MULLAH_PROACTIVE_ALERT_EVENT, onProactiveAlert);
   }, [proactiveAlertsEnabled, speakText]);
+
+  // Background Co-Pilot Monitor: refreshes live broker telemetry, red news 15m warnings & Prop Guardian proximity alerts
+  useEffect(() => {
+    let lastCalendarFetchAt = 0;
+
+    const runCopilotSweep = async () => {
+      const now = Date.now();
+      if (now - lastCalendarFetchAt > 5 * 60 * 1000) {
+        lastCalendarFetchAt = now;
+        fetchSharedCalendarEvents()
+          .then((evs) => {
+            if (Array.isArray(evs)) calendarEventsRef.current = evs;
+          })
+          .catch(() => {});
+      }
+
+      fetchBrokerStatus()
+        .then((st) => {
+          if (st) liveBrokerStatusRef.current = st;
+        })
+        .catch(() => {});
+
+      if (!proactiveAlertsEnabled) return;
+
+      // 1. High-Impact Red-Folder Economic News (~1m to 16m away)
+      let imminentRed: CalendarNewsEvent | undefined;
+      let imminentMinutes = 0;
+      for (const ev of calendarEventsRef.current) {
+        if (ev.impact !== 'HIGH') continue;
+        const ts = ev.isoDate ? new Date(ev.isoDate).getTime() : ev.date ? new Date(ev.date).getTime() : NaN;
+        if (!Number.isFinite(ts)) continue;
+        const mins = Math.round((ts - now) / 60000);
+        if (mins >= 1 && mins <= 16) {
+          imminentRed = ev;
+          imminentMinutes = mins;
+          break;
+        }
+      }
+      if (imminentRed) {
+        const key = `news:${imminentRed.id || imminentRed.title}`;
+        if (!seenCopilotAlertKeysRef.current.has(key)) {
+          seenCopilotAlertKeysRef.current.add(key);
+          const conf: PendingConfirmation = {
+            id: nextJarvisUid('conf-news'),
+            kind: 'copilot_risk_off',
+            summary: `Pause bots & close paper trades before ${imminentRed.currency} ${imminentRed.title}`,
+            expiresAt: Date.now() + 90000,
+            payload: { reason: imminentRed.title },
+          };
+          pendingConfirmationRef.current = conf;
+          setPendingConfirmation(conf);
+          window.dispatchEvent(
+            new CustomEvent(MULLAH_PROACTIVE_ALERT_EVENT, {
+              detail: {
+                text: `Co-Pilot Alert: High-impact ${imminentRed.currency} ${imminentRed.title} releases in ${imminentMinutes} minutes. Want me to pause bots and close open paper risk?`,
+              },
+            })
+          );
+          return;
+        }
+      }
+
+      // 2. Prop Firm Guardian 75%+ Drawdown Proximity Warning
+      const cfg = loadPropConfig();
+      const st = evaluatePropTradeBlock(cfg);
+      const maxDailyCash = (cfg.dailyStartingEquity * cfg.maxDailyLossPercent) / 100;
+      if (maxDailyCash > 0 && st.dailyPnL < 0) {
+        const usedRatio = Math.abs(st.dailyPnL) / maxDailyCash;
+        if (usedRatio >= 0.75 && !st.isDailyBreached && !seenCopilotAlertKeysRef.current.has('prop:75')) {
+          seenCopilotAlertKeysRef.current.add('prop:75');
+          const pctUsed = Math.round(usedRatio * 100);
+          const conf: PendingConfirmation = {
+            id: nextJarvisUid('conf-prop'),
+            kind: 'copilot_risk_off',
+            summary: `Pause bots & lock Prop Guardian (${pctUsed}% daily loss used)`,
+            expiresAt: Date.now() + 90000,
+            payload: { reason: 'prop_75' },
+          };
+          pendingConfirmationRef.current = conf;
+          setPendingConfirmation(conf);
+          window.dispatchEvent(
+            new CustomEvent(MULLAH_PROACTIVE_ALERT_EVENT, {
+              detail: {
+                text: `Risk Co-Pilot: You have used ${pctUsed}% of today's Prop Firm daily loss limit, with ${Math.max(0, st.dailyLossBufferRemaining)} dollars remaining. Want me to pause trading bots now?`,
+              },
+            })
+          );
+        }
+      }
+    };
+
+    const initTimer = setTimeout(() => {
+      void runCopilotSweep();
+    }, 6500);
+    const interval = setInterval(() => {
+      void runCopilotSweep();
+    }, 45000);
+
+    return () => {
+      clearTimeout(initTimer);
+      clearInterval(interval);
+    };
+  }, [proactiveAlertsEnabled]);
 
   // Gapless 24kHz PCM Chunk Playback Scheduler for Live Audio WebSocket
   const enqueueLivePcmChunk = useCallback((base64Pcm: string) => {
@@ -2853,6 +3374,7 @@ export const JarvisAssistant: React.FC = () => {
       try {
         stopSpeaking();
         setVoiceError(null);
+        lastActionSpokenFeedbackRef.current = [];
 
         const userMsg: JarvisMessage = {
           id: nextJarvisUid('usr'),
@@ -2863,6 +3385,93 @@ export const JarvisAssistant: React.FC = () => {
 
         const nextHistory = [...messagesRef.current, userMsg];
         setMessages(nextHistory);
+
+        // 0. Pending Live Broker or Co-Pilot Confirmation Gate
+        const activePending = pendingConfirmationRef.current;
+        if (activePending && activePending.expiresAt > Date.now()) {
+          const cleanConf = normalizedCmd.replace(/^(?:hey|hello|hi|ok|okay)\s+(?:mullah|jarvis)\s*/i, '').trim();
+          const isAffirmative = /^(?:yes|yeah|yep|confirm|confirmed|do it|go ahead|execute|proceed|sure|pause bots|close all|approved?)$/i.test(
+            cleanConf
+          );
+          const isNegative = /^(?:no|nope|cancel|abort|never mind|nevermind|stop|decline|don'?t)$/i.test(cleanConf);
+
+          if (isAffirmative || isNegative) {
+            pendingConfirmationRef.current = null;
+            setPendingConfirmation(null);
+            let confReply = 'Cancelled.';
+            let confLabels: string[] = ['Cancelled'];
+
+            if (isAffirmative) {
+              if (activePending.kind === 'broker_execute') {
+                const execRes = await executeBrokerOrder({
+                  symbol: String(activePending.payload.symbol || 'XAU/USD'),
+                  direction: String(activePending.payload.direction || 'BUY') as 'BUY' | 'SELL',
+                  lots: Number(activePending.payload.lots || 0.05),
+                  sl: activePending.payload.sl ? Number(activePending.payload.sl) : undefined,
+                  tp: activePending.payload.tp ? Number(activePending.payload.tp) : undefined,
+                });
+                confLabels = [execRes.success ? `Live Filled (${execRes.bridge || 'broker'})` : 'Broker Rejected'];
+                confReply = execRes.success
+                  ? `${execRes.message || 'Live broker order executed.'}${execRes.fillPrice ? ` Fill price ${execRes.fillPrice}.` : ''}`
+                  : execRes.error || 'Broker rejected the order.';
+              } else if (activePending.kind === 'broker_close_all') {
+                const closeRes = await closeAllBrokerTrades(
+                  activePending.payload.symbol ? String(activePending.payload.symbol) : undefined
+                );
+                confLabels = [closeRes.success ? `Closed ${closeRes.closedCount || 0} Live` : 'Close Failed'];
+                confReply = closeRes.message || closeRes.error || 'Live close request finished.';
+              } else if (activePending.kind === 'copilot_risk_off') {
+                const labels = await executeJarvisActions([
+                  { type: 'voiceRoutine', payload: { action: 'RUN', routineName: 'risk_off' } },
+                ]);
+                confLabels = labels;
+                confReply = lastActionSpokenFeedbackRef.current.join(' ') || 'Paused all bots and locked Prop Guardian.';
+              }
+            }
+
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: nextJarvisUid('jrv-conf'),
+                role: 'assistant',
+                text: confReply,
+                timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+                actionsExecuted: confLabels,
+              },
+            ]);
+            await speakText(confReply, shouldAutoListenAfter);
+            return;
+          }
+        } else if (activePending && activePending.expiresAt <= Date.now()) {
+          pendingConfirmationRef.current = null;
+          setPendingConfirmation(null);
+        }
+
+        // 0b. Custom Saved Voice Routine Trigger Match
+        const savedRoutine = (mullahMemoryRef.current.routines || []).find(
+          (r) =>
+            normalizedCmd === r.name.toLowerCase() ||
+            normalizedCmd === r.triggerPhrase.toLowerCase() ||
+            normalizedCmd === `run ${r.name.toLowerCase()}`
+        );
+        if (savedRoutine) {
+          const matchedText = `${savedRoutine.stepsDescription}`;
+          const actionsExecuted = await executeJarvisActions([
+            { type: 'voiceRoutine', payload: { action: 'RUN', routineName: savedRoutine.name } },
+          ]);
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: nextJarvisUid('jrv-rtn'),
+              role: 'assistant',
+              text: `Running custom routine ${savedRoutine.name}: ${matchedText}`,
+              timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+              actionsExecuted,
+            },
+          ]);
+          await speakText(`Running routine ${savedRoutine.name}. ${matchedText}`, shouldAutoListenAfter);
+          return;
+        }
 
       // ZERO-QUOTA INSTANT FAST-PATH: Handle Greetings, Identity, Live TV, Navigation, Clear Market Scans, Quick Expense/Income, Bots & Currency locally in <5ms
       const localFast = parseSpokenFastCommand(trimmed);
@@ -2930,6 +3539,14 @@ export const JarvisAssistant: React.FC = () => {
         } else if (localFast.kind === 'fullReport') {
           localActions = [{ type: 'navigate', payload: { tab: 'dashboard' } }];
           replyText = buildFullAppBriefing();
+        } else if (
+          localFast.kind === 'brokerAction' ||
+          localFast.kind === 'propGuardian' ||
+          localFast.kind === 'controlTerminal' ||
+          localFast.kind === 'voiceRoutine'
+        ) {
+          localActions = [{ type: localFast.kind, payload: localFast.payload }];
+          replyText = 'Executed command.';
         } else if (localFast.kind === 'scan') {
           const spot = resolveTradingViewPrice(liveTvQuotesRef.current, localFast.symbol, 0);
           const q = lookupTradingViewQuote(liveTvQuotesRef.current, localFast.symbol);
@@ -2955,6 +3572,9 @@ export const JarvisAssistant: React.FC = () => {
 
         if (localActions.length > 0 || directRespondOnly) {
           const actionsExecuted = localActions.length > 0 ? await executeJarvisActions(localActions) : [];
+          if (lastActionSpokenFeedbackRef.current.length > 0) {
+            replyText = lastActionSpokenFeedbackRef.current.join(' ');
+          }
           setMessages((prev) => [
             ...prev,
             {
@@ -3043,7 +3663,12 @@ export const JarvisAssistant: React.FC = () => {
             ? await executeJarvisActions(data.actions)
             : [];
 
-        const replyText = String(data.reply || 'Acknowledged.');
+        let replyText = String(data.reply || 'Acknowledged.');
+        if (lastActionSpokenFeedbackRef.current.length > 0 && pendingConfirmationRef.current) {
+          replyText = lastActionSpokenFeedbackRef.current.join(' ');
+        } else if (lastActionSpokenFeedbackRef.current.length > 0 && replyText.length < 35) {
+          replyText = `${replyText} ${lastActionSpokenFeedbackRef.current.join(' ')}`.trim();
+        }
         const assistantMsg: JarvisMessage = {
           id: nextJarvisUid('jrv'),
           role: 'assistant',
@@ -3541,7 +4166,11 @@ export const JarvisAssistant: React.FC = () => {
     if (jarvisState === 'listening') {
       stopListening();
     } else if (jarvisState === 'speaking') {
+      // Single-tap barge-in interruption: cut Mullah speech immediately and open the mic
       stopSpeaking();
+      setTimeout(() => {
+        startListeningRef.current();
+      }, 45);
     } else {
       startListening();
     }
@@ -4015,8 +4644,8 @@ export const JarvisAssistant: React.FC = () => {
               </div>
               <div className="text-[10px] font-mono text-slate-400">
                 {wakeWordEnabled && wakeMicState === 'active'
-                  ? 'Ask me anything at all — general chat, news, ideas, or "Scan Gold 15M"'
-                  : 'Talk or type about anything — general Q&A, coding, ideas, finance, or live markets'}
+                  ? 'Full control: live broker, Prop Guardian, Pine scripts, routines, or open AI chat'
+                  : 'Talk or type anything — broker control, charts, routines, or everyday questions'}
               </div>
             </div>
 
@@ -4063,7 +4692,89 @@ export const JarvisAssistant: React.FC = () => {
                 {liveStreamMode ? 'End Live Stream' : 'Finish Speaking'}
               </button>
             )}
+
+            {/* Quick Jarvis Action Bar */}
+            <div className="w-full pt-1 flex items-center justify-center gap-1.5 flex-wrap">
+              <button
+                type="button"
+                onClick={() => {
+                  hasUserGestureRef.current = true;
+                  void sendSpokenCommand('morning routine', 'text');
+                }}
+                disabled={jarvisState === 'thinking'}
+                className="px-2.5 py-1 rounded-lg bg-[#0b182c] hover:bg-[#112440] border border-[#1d3456] text-[10px] font-medium text-slate-200 hover:text-[#0df2c9] transition-colors cursor-pointer disabled:opacity-40"
+              >
+                Morning Routine
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  hasUserGestureRef.current = true;
+                  void sendSpokenCommand('broker status', 'text');
+                }}
+                disabled={jarvisState === 'thinking'}
+                className="px-2.5 py-1 rounded-lg bg-[#0b182c] hover:bg-[#112440] border border-[#1d3456] text-[10px] font-medium text-slate-200 hover:text-[#0df2c9] transition-colors cursor-pointer disabled:opacity-40"
+              >
+                Broker Status
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  hasUserGestureRef.current = true;
+                  stopListening();
+                  setLiveStreamMode((prev) => {
+                    const next = !prev;
+                    if (next) {
+                      setTimeout(() => {
+                        void startLiveAudioSession();
+                      }, 40);
+                    }
+                    return next;
+                  });
+                }}
+                className={`px-2.5 py-1 rounded-lg border text-[10px] font-medium transition-colors cursor-pointer ${
+                  liveStreamMode
+                    ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200'
+                    : 'bg-[#0b182c] hover:bg-[#112440] border-[#1d3456] text-slate-200 hover:text-cyan-200'
+                }`}
+              >
+                {liveStreamMode ? 'Live Duplex: ON' : 'Live Duplex'}
+              </button>
+            </div>
           </div>
+
+          {pendingConfirmation && (
+            <div className="px-3.5 py-2.5 bg-amber-950/55 border-b border-amber-400/45 flex items-center justify-between gap-2 text-[11px]">
+              <div className="min-w-0 flex-1">
+                <div className="font-mono font-bold text-amber-200 text-[10px] uppercase tracking-wider">
+                  Confirmation Required
+                </div>
+                <div className="text-amber-100 truncate">{pendingConfirmation.summary}</div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    hasUserGestureRef.current = true;
+                    void sendSpokenCommand('confirm', 'text');
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-500/25 border border-emerald-400/60 text-emerald-100 font-semibold hover:bg-emerald-500/35 cursor-pointer"
+                >
+                  Confirm
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    hasUserGestureRef.current = true;
+                    void sendSpokenCommand('cancel', 'text');
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-[#0b182c] border border-slate-600 text-slate-300 hover:text-white cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Live Spoken Transcript Feed */}
           <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5">

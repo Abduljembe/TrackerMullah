@@ -9,6 +9,14 @@ export interface MullahMemoryNote {
   createdAt: string;
 }
 
+export interface MullahVoiceRoutine {
+  id: string;
+  name: string;
+  triggerPhrase: string;
+  stepsDescription: string;
+  createdAt: string;
+}
+
 export interface MullahMemoryProfile {
   voiceRate: number;
   voiceName: string;
@@ -20,6 +28,7 @@ export interface MullahMemoryProfile {
   wakeWordEnabled: boolean;
   autoConversation: boolean;
   notes: MullahMemoryNote[];
+  routines: MullahVoiceRoutine[];
   updatedAt: string;
 }
 
@@ -64,6 +73,7 @@ export const DEFAULT_MULLAH_MEMORY: MullahMemoryProfile = {
   wakeWordEnabled: true,
   autoConversation: true,
   notes: [],
+  routines: [],
   updatedAt: new Date(0).toISOString(),
 };
 
@@ -98,6 +108,7 @@ export function loadLocalMullahMemory(uid?: string | null): MullahMemoryProfile 
       wakeWordEnabled: typeof parsed.wakeWordEnabled === 'boolean' ? parsed.wakeWordEnabled : true,
       autoConversation: typeof parsed.autoConversation === 'boolean' ? parsed.autoConversation : true,
       notes: Array.isArray(parsed.notes) ? parsed.notes.slice(0, 30) : [],
+      routines: Array.isArray(parsed.routines) ? parsed.routines.slice(0, 15) : [],
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
     };
   } catch {
@@ -109,6 +120,7 @@ export function saveLocalMullahMemory(profile: MullahMemoryProfile, uid?: string
   const normalized: MullahMemoryProfile = {
     ...profile,
     notes: (profile.notes || []).slice(0, 30),
+    routines: (profile.routines || []).slice(0, 15),
     updatedAt: new Date().toISOString(),
   };
   try {
@@ -161,6 +173,23 @@ export async function hydrateMullahMemoryFromCloud(uid: string): Promise<MullahM
         ? cloud.cloudVoiceName
         : local.cloudVoiceName || getDefaultCloudVoiceForGender(resolvedGender);
 
+    const seenRoutineIds = new Set<string>();
+    const mergedRoutines: MullahVoiceRoutine[] = [];
+    for (const r of [...(local.routines || []), ...(Array.isArray(cloud.routines) ? cloud.routines : [])]) {
+      if (!r?.name || !r?.stepsDescription) continue;
+      const key = r.id || r.name.toLowerCase();
+      if (seenRoutineIds.has(key)) continue;
+      seenRoutineIds.add(key);
+      mergedRoutines.push({
+        id: String(r.id || `routine-${Date.now()}-${mergedRoutines.length}`),
+        name: String(r.name).slice(0, 60),
+        triggerPhrase: String(r.triggerPhrase || r.name).slice(0, 80),
+        stepsDescription: String(r.stepsDescription).slice(0, 350),
+        createdAt: String(r.createdAt || new Date().toISOString()),
+      });
+      if (mergedRoutines.length >= 15) break;
+    }
+
     const merged: MullahMemoryProfile = {
       voiceRate: useCloudPrimary && typeof cloud.voiceRate === 'number' ? cloud.voiceRate : local.voiceRate,
       voiceName: useCloudPrimary && typeof cloud.voiceName === 'string' ? cloud.voiceName : local.voiceName,
@@ -180,6 +209,7 @@ export async function hydrateMullahMemoryFromCloud(uid: string): Promise<MullahM
           ? cloud.autoConversation
           : local.autoConversation,
       notes: mergedNotes,
+      routines: mergedRoutines,
       updatedAt: new Date().toISOString(),
     };
 

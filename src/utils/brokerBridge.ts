@@ -88,16 +88,44 @@ export async function executeBrokerOrder(params: {
   }
 }
 
-export async function closeBrokerTrade(tradeId: string): Promise<{ success: boolean; error?: string }> {
+export async function closeBrokerTrade(
+  tradeId: string,
+  symbol?: string
+): Promise<{ success: boolean; bridge?: string; closedCount?: number; pnl?: number; message?: string; error?: string }> {
   try {
     const resp = await apiFetch('/api/broker/close', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tradeId }),
+      body: JSON.stringify({ tradeId, ...(symbol ? { symbol } : {}) }),
     });
     return await resp.json();
   } catch {
     return { success: false, error: 'Network error closing broker trade' };
+  }
+}
+
+export async function closeAllBrokerTrades(
+  symbol?: string
+): Promise<{ success: boolean; bridge?: string; closedCount?: number; pnl?: number; message?: string; error?: string }> {
+  return closeBrokerTrade('ALL', symbol);
+}
+
+export async function modifyBrokerTrade(params: {
+  tradeId?: string;
+  symbol?: string;
+  sl?: number;
+  tp?: number;
+  moveToBreakeven?: boolean;
+}): Promise<{ success: boolean; bridge?: string; modifiedCount?: number; message?: string; error?: string }> {
+  try {
+    const resp = await apiFetch('/api/broker/modify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    return await resp.json();
+  } catch {
+    return { success: false, error: 'Network error modifying broker trade' };
   }
 }
 
