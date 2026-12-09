@@ -1538,16 +1538,34 @@ export const JarvisAssistant: React.FC = () => {
       if (pendingWelcomeAudioRef.current || pendingSpeechRef.current) {
         flushPendingSpeechOnGesture();
       }
-      if (wakeWordEnabledRef.current && wakeMicStateRef.current === 'needs_gesture') {
+      if (
+        wakeWordEnabledRef.current &&
+        (wakeMicStateRef.current === 'needs_gesture' || wakeMicStateRef.current === 'paused')
+      ) {
+        wakeCooldownUntilRef.current = 0;
+        setWakeRetryNonce((n) => n + 1);
+      }
+    };
+    const onVisibilityChange = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        wakeWordEnabledRef.current &&
+        jarvisStateRef.current === 'idle' &&
+        wakeMicStateRef.current !== 'active' &&
+        wakeMicStateRef.current !== 'denied' &&
+        wakeMicStateRef.current !== 'unsupported'
+      ) {
         wakeCooldownUntilRef.current = 0;
         setWakeRetryNonce((n) => n + 1);
       }
     };
     window.addEventListener('pointerdown', onFirstUserGesture, { passive: true });
     window.addEventListener('keydown', onFirstUserGesture, { passive: true });
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       window.removeEventListener('pointerdown', onFirstUserGesture);
       window.removeEventListener('keydown', onFirstUserGesture);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [flushPendingSpeechOnGesture]);
 
@@ -3326,8 +3344,42 @@ export const JarvisAssistant: React.FC = () => {
 
     let cancelled = false;
     let restartTimer: ReturnType<typeof setTimeout> | null = null;
+    let interimFireTimer: ReturnType<typeof setTimeout> | null = null;
     const WAKE_RE =
-      /(?:^|\b)(?:(?:hey|hello|hi|yo|greetings|ok|okay|dear)\s+)?(?:mullah|mulla|mula|moolah|molah|mulah|muller|maula|malah)\b[,:.!?\s]*(.*)$/i;
+      /(?:^|\b)(?:(?:hey|hello|hi|yo|greetings|ok|okay|dear)\s+)?(?:mullah|mulla|mula|moolah|moola|molah|mulah|muller|mueller|mollah|mullar|moller|maula|malah|miller|mila|marla)\b[,:.!?\s]*(.*)$/i;
+
+    const triggerWakeCommand = (rec: { abort?: () => void }, matchedFull: string, matchedRemainder: string) => {
+      if (cancelled || jarvisStateRef.current !== 'idle' || isProcessingCommandRef.current) return;
+      const normCheck = matchedFull.toLowerCase().replace(/\s+/g, ' ');
+      if (
+        Date.now() - lastSpeakEndedAtRef.current < 7000 &&
+        lastSpokenRef.current.textLower &&
+        normCheck.length >= 18 &&
+        lastSpokenRef.current.textLower.includes(normCheck)
+      ) {
+        return;
+      }
+
+      cancelled = true;
+      if (interimFireTimer) {
+        clearTimeout(interimFireTimer);
+        interimFireTimer = null;
+      }
+      if (restartTimer) clearTimeout(restartTimer);
+      try {
+        rec.abort?.();
+      } catch {}
+      if (wakeRecognitionRef.current === rec) {
+        wakeRecognitionRef.current = null;
+      }
+      setIsOpen(true);
+
+      if (matchedRemainder.length > 2) {
+        sendSpokenCommand(matchedRemainder, 'voice');
+      } else {
+        sendSpokenCommand('hello mullah', 'voice');
+      }
+    };
 
     const startWakeListener = () => {
       if (
@@ -3353,7 +3405,7 @@ export const JarvisAssistant: React.FC = () => {
         const rec = new SpeechRec();
         rec.lang = 'en-US';
         rec.continuous = true;
-        rec.interimResults = false;
+        rec.interimResults = true;
         rec.maxAlternatives = 3;
         wakeRecognitionRef.current = rec;
         let lastErrorKind = '';
@@ -3395,34 +3447,17 @@ export const JarvisAssistant: React.FC = () => {
 
           if (!found) return;
 
-          // Ignore loudspeaker bleed if Mullah just finished a long report
-          const normCheck = matchedFull.toLowerCase().replace(/\s+/g, ' ');
-          if (
-            Date.now() - lastSpeakEndedAtRef.current < 7000 &&
-            lastSpokenRef.current.textLower &&
-            normCheck.length >= 18 &&
-            lastSpokenRef.current.textLower.includes(normCheck)
-          ) {
+          if (latestResult.isFinal) {
+            triggerWakeCommand(rec, matchedFull, matchedRemainder);
             return;
           }
 
-          cancelled = true;
-          if (restartTimer) clearTimeout(restartTimer);
-          try {
-            rec.abort();
-          } catch {}
-          if (wakeRecognitionRef.current === rec) {
-            wakeRecognitionRef.current = null;
-          }
-          setIsOpen(true);
-
-          // If user gave a full command after "Hello Mullah ...", execute immediately;
-          // otherwise greet by name and automatically open active listening for their command.
-          if (matchedRemainder.length > 2) {
-            sendSpokenCommand(matchedRemainder);
-          } else {
-            sendSpokenCommand('hello mullah');
-          }
+          // Interim match: debounce briefly (~480ms) so trailing words after "Hello Mullah ..." are captured without waiting 2s
+          if (interimFireTimer) clearTimeout(interimFireTimer);
+          interimFireTimer = setTimeout(() => {
+            interimFireTimer = null;
+            triggerWakeCommand(rec, matchedFull, matchedRemainder);
+          }, 480);
         };
 
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -3430,16 +3465,39 @@ export const JarvisAssistant: React.FC = () => {
           lastErrorKind = String(event?.error || '').toLowerCase();
           if (lastErrorKind === 'not-allowed' || lastErrorKind === 'service-not-allowed') {
             cancelled = true;
+            if (interimFireTimer) {
+              clearTimeout(interimFireTimer);
+              interimFireTimer = null;
+            }
             if (wakeRecognitionRef.current === rec) {
               wakeRecognitionRef.current = null;
             }
-            setWakeMicState(hasUserGestureRef.current ? 'denied' : 'needs_gesture');
+            if (!hasUserGestureRef.current) {
+              setWakeMicState('needs_gesture');
+            } else if (navigator.permissions?.query) {
+              navigator.permissions
+                .query({ name: 'microphone' as PermissionName })
+                .then((perm) => {
+                  if (!cancelled) {
+                    setWakeMicState(perm.state === 'denied' ? 'denied' : 'needs_gesture');
+                  }
+                })
+                .catch(() => {
+                  if (!cancelled) setWakeMicState('denied');
+                });
+            } else {
+              setWakeMicState('denied');
+            }
           } else if (lastErrorKind === 'network' || lastErrorKind === 'audio-capture') {
             wakeCooldownUntilRef.current = Date.now() + 2500;
           }
         };
 
         rec.onend = () => {
+          if (interimFireTimer) {
+            clearTimeout(interimFireTimer);
+            interimFireTimer = null;
+          }
           if (wakeRecognitionRef.current === rec) {
             wakeRecognitionRef.current = null;
           }
@@ -3451,7 +3509,7 @@ export const JarvisAssistant: React.FC = () => {
             jarvisStateRef.current === 'idle' &&
             !autoFollowUpPendingRef.current
           ) {
-            const delay = lastErrorKind === 'network' || lastErrorKind === 'audio-capture' ? 2200 : 520;
+            const delay = lastErrorKind === 'network' || lastErrorKind === 'audio-capture' ? 2200 : 450;
             restartTimer = setTimeout(startWakeListener, delay);
           }
         };
@@ -3466,6 +3524,7 @@ export const JarvisAssistant: React.FC = () => {
 
     return () => {
       cancelled = true;
+      if (interimFireTimer) clearTimeout(interimFireTimer);
       if (restartTimer) clearTimeout(restartTimer);
       try {
         wakeRecognitionRef.current?.abort?.();
