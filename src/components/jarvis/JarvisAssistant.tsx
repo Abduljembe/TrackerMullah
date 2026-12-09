@@ -135,7 +135,7 @@ const INCOME_CATEGORIES = new Set<IncomeItem['category']>([
   'Other',
 ]);
 
-// Safe JSON parser preventing "Unexpected token '<', <!doctype..." errors when HTML is returned transiently
+// Safe JSON parser handling HTML restarts and plain-text gateway/proxy errors without exposing cryptic JSON parse failures
 async function parseJsonSafely<T = Record<string, unknown>>(res: Response): Promise<T> {
   const raw = await res.text();
   const trimmed = raw.trim();
@@ -146,7 +146,26 @@ async function parseJsonSafely<T = Record<string, unknown>>(res: Response): Prom
   try {
     return JSON.parse(trimmed) as T;
   } catch {
-    throw new Error('Received an unexpected non-JSON server response. Please try again.');
+    const lower = trimmed.toLowerCase();
+    if (res.status === 429 || lower.includes('too many requests') || lower.includes('rate limit')) {
+      throw new Error('Voice capacity rate limit reached temporarily. Please wait a few seconds and try again.');
+    }
+    if (res.status === 413 || lower.includes('entity too large') || lower.includes('payload')) {
+      throw new Error('Voice snapshot exceeded request size limit. Please try a shorter command.');
+    }
+    if (res.status === 504 || lower.includes('timeout') || lower.includes('timed out')) {
+      throw new Error('Voice request timed out waiting for the cloud server. Please try again.');
+    }
+    if (
+      res.status >= 500 ||
+      lower.includes('function_invocation_failed') ||
+      lower.includes('server error') ||
+      lower.includes('bad gateway') ||
+      lower.includes('service unavailable')
+    ) {
+      throw new Error('Cloud voice server reset momentarily. Please try again.');
+    }
+    throw new Error(`Voice link received a temporary non-JSON response (${res.status || 'network'}). Please try again.`);
   }
 }
 
@@ -164,11 +183,13 @@ async function fetchJsonWithRetry<T = Record<string, unknown>>(
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       const res = await fetch(url, { ...init, signal: controller.signal });
       clearTimeout(timer);
-      const data = await parseJsonSafely<T>(res);
-      if (attempt < maxAttempts - 1 && (res.status === 502 || res.status === 503 || res.status === 504)) {
+      const isTransientStatus = res.status === 502 || res.status === 503 || res.status === 504;
+      if (attempt < maxAttempts - 1 && isTransientStatus) {
+        await res.text().catch(() => '');
         await new Promise((r) => setTimeout(r, 850));
         continue;
       }
+      const data = await parseJsonSafely<T>(res);
       return { res, data };
     } catch (err) {
       lastErr = err;
@@ -257,6 +278,10 @@ function parseSpokenFastCommand(
       kind: 'voicePersona';
       gender: MullahVoiceGender;
     }
+  | {
+      kind: 'clarify';
+      reply: string;
+    }
   | null {
   const clean = rawText.trim();
   const wakePrefixMatch = clean.match(
@@ -284,6 +309,12 @@ function parseSpokenFastCommand(
   }
   if (/\b(?:switch|change|use|speak|sound|set|make)\b.*\b(?:man|male|guy|gentleman|boy)\b(?:\s+voice)?/i.test(lower)) {
     return { kind: 'voicePersona', gender: 'man' };
+  }
+  if (/^(?:open|open\s+it|show|show\s+me|go\s+to|launch|switch\s+to)$/i.test(lower)) {
+    return {
+      kind: 'clarify',
+      reply: 'What would you like me to open? You can say open Live TV, trading radar, gold scalper, bot studio, or dashboard.',
+    };
   }
 
   // Never intercept analytical / open-ended questions — let Gemini AI answer those
@@ -2839,6 +2870,9 @@ export const JarvisAssistant: React.FC = () => {
             localFast.gender === 'woman'
               ? `Switched to the natural woman voice${nameTag}. How does my voice sound now?`
               : `Switched to the natural man voice${nameTag}. How does my voice sound now?`;
+          directRespondOnly = true;
+        } else if (localFast.kind === 'clarify') {
+          replyText = firstName ? `${localFast.reply.replace(/\?/, `${nameTag}?`)}` : localFast.reply;
           directRespondOnly = true;
         } else if (localFast.kind === 'liveTv') {
           localActions = localFast.actions;

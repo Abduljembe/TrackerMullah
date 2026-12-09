@@ -23,5 +23,14 @@ export default function handler(req: Request, res: Response) {
     (req as Request & { originalUrl?: string }).originalUrl = normalized;
   }
 
-  return app(req, res);
+  try {
+    return app(req, res);
+  } catch (err) {
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: err instanceof Error && err.message ? err.message : 'Serverless handler error. Please try again.',
+      });
+    }
+    return undefined;
+  }
 }

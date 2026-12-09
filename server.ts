@@ -7114,12 +7114,20 @@ function isTransientUpstreamError(err: unknown): boolean {
     msg.includes('RESOURCE_EXHAUSTED') ||
     msg.includes('overloaded') ||
     msg.includes('ECONNRESET') ||
-    msg.includes('ETIMEDOUT')
+    msg.includes('ETIMEDOUT') ||
+    msg.includes('GEMINI_UPSTREAM_TIMEOUT') ||
+    msg.includes('fetch failed')
   );
 }
 
 function formatReadableGeminiError(err: unknown): { status: number; message: string } {
   const raw = err instanceof Error ? err.message : String(err || 'Unknown Gemini error');
+  if (raw.includes('GEMINI_UPSTREAM_TIMEOUT')) {
+    return {
+      status: 504,
+      message: 'Cloud AI took too long to respond. Please try again.',
+    };
+  }
   if (raw.includes('403') || raw.includes('PERMISSION_DENIED')) {
     return {
       status: 403,
@@ -7160,16 +7168,33 @@ function isRateLimitError(err: unknown): boolean {
   return msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED');
 }
 
+async function runWithRejectTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  if (!(timeoutMs > 0)) return promise;
+  let timer: NodeJS.Timeout | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(label)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function generateWithResilientModels<T>(
   candidates: string[],
-  invoke: (model: string, client: GoogleGenAI) => Promise<T>
+  invoke: (model: string, client: GoogleGenAI) => Promise<T>,
+  options?: { maxPasses?: number; perCallTimeoutMs?: number }
 ): Promise<{ result: T; modelUsed: string }> {
   const clients = getAiClients();
   if (clients.length === 0) {
     throw new Error('GEMINI_KEY_MISSING');
   }
   let lastErr: unknown;
-  const maxPasses = 3;
+  const maxPasses = options?.maxPasses ?? (process.env.VERCEL ? 1 : 2);
+  const perCallTimeoutMs = options?.perCallTimeoutMs ?? (process.env.VERCEL ? 6500 : 15000);
   const passBackoffsMs = [750, 1650];
 
   for (let pass = 0; pass < maxPasses; pass++) {
@@ -7177,7 +7202,11 @@ async function generateWithResilientModels<T>(
     for (const client of clients) {
       for (const model of candidates) {
         try {
-          const result = await invoke(model, client);
+          const result = await runWithRejectTimeout(
+            invoke(model, client),
+            perCallTimeoutMs,
+            'GEMINI_UPSTREAM_TIMEOUT'
+          );
           return { result, modelUsed: model };
         } catch (err) {
           lastErr = err;
@@ -7187,7 +7216,7 @@ async function generateWithResilientModels<T>(
           if (!isRateLimitError(err)) {
             sawNonRateLimitTransient = true;
           }
-          // Failover immediately to the next candidate model or backup key on 503/429
+          // Failover immediately to the next candidate model or backup key on 503/429/timeout
         }
       }
     }
@@ -7346,6 +7375,14 @@ async function handleFallbackJarvisChat(
         : 'You are currently browsing as a Guest Explorer. How may I help you today?',
       actions,
       toolsUsed,
+    };
+  }
+
+  if (/^(?:open|open\s+it|show|show\s+me|go\s+to|launch|switch\s+to)$/i.test(lower)) {
+    return {
+      reply: `What would you like me to open${nameTag}? You can say open Live TV, trading radar, gold scalper, bot studio, or dashboard.`,
+      actions,
+      toolsUsed: ['assistant_clarify'],
     };
   }
 
@@ -7694,7 +7731,11 @@ app.post('/api/jarvis/chat', async (req, res) => {
                   : {}),
                 tools: [{ functionDeclarations: JARVIS_TOOLS }],
               },
-            })
+            }),
+          {
+            maxPasses: process.env.VERCEL ? 1 : 2,
+            perCallTimeoutMs: process.env.VERCEL ? 6500 : 12000,
+          }
         );
         activeModel = modelUsed;
 
@@ -8183,6 +8224,25 @@ app.post('/api/jarvis/live-token', async (req, res) => {
 // Ensure unmatched /api/* routes ALWAYS return JSON (both Node & Vercel serverless)
 app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+// Guarantee Express middleware errors (e.g. body-parser syntax/413) on /api/* ALWAYS return JSON
+app.use('/api', (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  if (res.headersSent) return;
+  const errObj = err as { status?: unknown; statusCode?: unknown; type?: unknown };
+  const status =
+    typeof errObj?.status === 'number'
+      ? errObj.status
+      : typeof errObj?.statusCode === 'number'
+      ? errObj.statusCode
+      : 500;
+  const message =
+    status === 413 || errObj?.type === 'entity.too.large'
+      ? 'Request payload exceeded limit. Please shorten your request.'
+      : err instanceof Error && err.message
+      ? err.message
+      : 'Unexpected server error. Please try again.';
+  res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
 });
 
 // Build Mullah Voice System Prompt
