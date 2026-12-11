@@ -267,11 +267,42 @@ function sanitizeBidAskForPrice(
   const validAsk = typeof ask === 'number' && Number.isFinite(ask) && ask > 0 ? ask : undefined;
   if (!validBid || !validAsk || !(price > 0)) return {};
   if (validAsk < validBid) return {};
-  const maxSkew = price * 0.004;
+  const spread = validAsk - validBid;
+  const maxSkew = Math.max(spread * 2.5, price * 0.00035);
   if (Math.abs(validBid - price) > maxSkew || Math.abs(validAsk - price) > maxSkew) {
     return {};
   }
   return { bid: validBid, ask: validAsk };
+}
+
+function resolveCoherentTvQuotePrice(
+  rawSym: string,
+  lpPrice: number | undefined,
+  hasWsBid: boolean,
+  hasWsAsk: boolean,
+  rawBid: number | undefined,
+  rawAsk: number | undefined,
+  prevLivePrice: number | undefined
+): number | undefined {
+  const digits = rawSym.includes('JPY') || rawSym.includes('XAU') || rawSym.includes('XAG')
+    ? 3
+    : /(SPX|DJI|NDX|DAX|UKX|NI225|HSI|SX5E|PX1)/.test(rawSym)
+    ? 2
+    : 5;
+  const midFallback =
+    rawBid && rawAsk && rawAsk >= rawBid ? Number(((rawBid + rawAsk) / 2).toFixed(digits)) : undefined;
+
+  if (hasWsBid && hasWsAsk && midFallback) {
+    const spread = (rawAsk as number) - (rawBid as number);
+    const maxLead = Math.max(spread * 2.5, midFallback * 0.00035);
+    // If bid/ask ticked fresh while lp is absent OR lp lags/skews away from the live bid/ask spread, track midFallback
+    if (lpPrice === undefined || Math.abs(lpPrice - midFallback) > maxLead) {
+      return midFallback;
+    }
+    return lpPrice;
+  }
+
+  return lpPrice ?? prevLivePrice ?? midFallback;
 }
 
 function broadcastTvQuotesToSse() {
@@ -303,7 +334,7 @@ function broadcastTvQuotesToSse() {
         tvSseClients.delete(client);
       }
     }
-  }, 60);
+  }, 30);
 }
 
 function applyTvQuoteAliases(target: Record<string, TradingViewQuote>, rawSym: string, q: TradingViewQuote) {
@@ -535,14 +566,15 @@ function startTradingViewWebSocketStream() {
               const rawAsk = hasWsAsk ? v.ask : prev?.ask;
               const lpPrice = typeof v.lp === 'number' && v.lp > 0 ? v.lp : undefined;
               const prevLivePrice = prev && !prev.isFallback && prev.price > 0 ? prev.price : undefined;
-              const digits = rawSym.includes('JPY') || rawSym.includes('XAU') || rawSym.includes('XAG')
-                ? 3
-                : /(SPX|DJI|NDX|DAX|UKX|NI225|HSI|SX5E|PX1)/.test(rawSym)
-                ? 2
-                : 5;
-              const midFallback =
-                rawBid && rawAsk ? Number(((rawBid + rawAsk) / 2).toFixed(digits)) : undefined;
-              const price = lpPrice ?? (hasWsBid && hasWsAsk ? midFallback : undefined) ?? prevLivePrice ?? midFallback;
+              const price = resolveCoherentTvQuotePrice(
+                rawSym,
+                lpPrice,
+                hasWsBid,
+                hasWsAsk,
+                rawBid,
+                rawAsk,
+                prevLivePrice
+              );
               if (typeof price !== 'number' || price <= 0) continue;
 
               if (hasWsBid || hasWsAsk) {
@@ -550,16 +582,30 @@ function startTradingViewWebSocketStream() {
               }
               const { bid: bidVal, ask: askVal } = sanitizeBidAskForPrice(price, rawBid, rawAsk);
 
+              let nextCh = typeof v.ch === 'number' ? v.ch : (prev && !prev.isFallback ? prev.changeValue : 0);
+              let nextChp = typeof v.chp === 'number' ? Math.round(v.chp * 100) / 100 : (prev && !prev.isFallback ? prev.changePercent : 0);
+              if (typeof v.ch !== 'number' && typeof v.chp !== 'number' && prev && !prev.isFallback && prev.price > 0) {
+                const prevClose = prev.changeValue !== 0
+                  ? prev.price - prev.changeValue
+                  : prev.changePercent !== 0
+                  ? prev.price / (1 + prev.changePercent / 100)
+                  : 0;
+                if (prevClose > 0 && Math.abs(prevClose - price) / prevClose < 0.25) {
+                  nextCh = Number((price - prevClose).toFixed(price < 10 ? 5 : 3));
+                  nextChp = Math.round(((price - prevClose) / prevClose) * 10000) / 100;
+                }
+              }
+
               const merged: TradingViewQuote = {
                 ...(prev || {}),
                 symbol: rawSym,
                 price,
                 bid: bidVal,
                 ask: askVal,
-                changePercent: typeof v.chp === 'number' ? Math.round(v.chp * 100) / 100 : (prev && !prev.isFallback ? prev.changePercent : 0),
-                changeValue: typeof v.ch === 'number' ? v.ch : (prev && !prev.isFallback ? prev.changeValue : 0),
-                high: typeof v.high_price === 'number' ? v.high_price : (prev && !prev.isFallback ? prev.high : price),
-                low: typeof v.low_price === 'number' ? v.low_price : (prev && !prev.isFallback ? prev.low : price),
+                changePercent: nextChp,
+                changeValue: nextCh,
+                high: typeof v.high_price === 'number' ? v.high_price : (prev && !prev.isFallback ? Math.max(prev.high || price, price) : price),
+                low: typeof v.low_price === 'number' ? v.low_price : (prev && !prev.isFallback ? Math.min(prev.low || price, price) : price),
                 open: typeof v.open_price === 'number' ? v.open_price : (prev && !prev.isFallback ? prev.open : price),
                 time: timeIso,
                 isFallback: false,
@@ -617,7 +663,33 @@ function startTradingViewWebSocketStream() {
   connect();
 }
 
-async function fetchTradingViewWsSnapshot(symbols: string[], timeoutMs = 3200): Promise<Record<string, TradingViewQuote>> {
+const CORE_PRIORITY_TV_WS_SYMBOLS = [
+  'OANDA:XAUUSD',
+  'FX:EURUSD',
+  'FX:GBPUSD',
+  'FX:USDJPY',
+  'OANDA:XAGUSD',
+  'NASDAQ:NDX',
+  'SP:SPX',
+  'DJ:DJI',
+  'TVC:DXY',
+  'BINANCE:BTCUSDT',
+  'BINANCE:ETHUSDT',
+];
+
+function resolvePriorityWsSymbols(focusSymbol?: string): string[] {
+  const focusTv = focusSymbol ? resolveTradingViewChartSymbol(focusSymbol) : null;
+  if (focusTv) {
+    return Array.from(new Set([focusTv, ...CORE_PRIORITY_TV_WS_SYMBOLS]));
+  }
+  return CORE_PRIORITY_TV_WS_SYMBOLS;
+}
+
+async function fetchTradingViewWsSnapshot(
+  symbols: string[],
+  timeoutMs = 3200,
+  fastExitSymbol?: string
+): Promise<Record<string, TradingViewQuote>> {
   const result: Record<string, TradingViewQuote> = {};
   if (typeof WebSocket === 'undefined' || symbols.length === 0) return result;
   return new Promise((resolve) => {
@@ -672,13 +744,15 @@ async function fetchTradingViewWsSnapshot(symbols: string[], timeoutMs = 3200): 
               const bidVal = hasWsBid ? v.bid : prev?.bid;
               const askVal = hasWsAsk ? v.ask : prev?.ask;
               const lpPrice = typeof v.lp === 'number' && v.lp > 0 ? v.lp : undefined;
-              const digits = rawSym.includes('JPY') || rawSym.includes('XAU') || rawSym.includes('XAG')
-                ? 3
-                : /(SPX|DJI|NDX|DAX|UKX|NI225|HSI|SX5E|PX1)/.test(rawSym)
-                ? 2
-                : 5;
-              const midFallback = bidVal && askVal ? Number(((bidVal + askVal) / 2).toFixed(digits)) : undefined;
-              const price = lpPrice ?? (hasWsBid && hasWsAsk ? midFallback : undefined) ?? prev?.price ?? midFallback;
+              const price = resolveCoherentTvQuotePrice(
+                rawSym,
+                lpPrice,
+                hasWsBid,
+                hasWsAsk,
+                bidVal,
+                askVal,
+                prev?.price
+              );
               if (typeof price === 'number' && price > 0) {
                 const cleanSpread = sanitizeBidAskForPrice(price, bidVal, askVal);
                 const merged: TradingViewQuote = {
@@ -696,10 +770,26 @@ async function fetchTradingViewWsSnapshot(symbols: string[], timeoutMs = 3200): 
                   isFallback: false,
                 };
                 applyTvQuoteAliases(result, rawSym, merged);
+                if (
+                  fastExitSymbol &&
+                  rawSym === fastExitSymbol &&
+                  merged.price > 0 &&
+                  merged.bid &&
+                  merged.ask &&
+                  symbols.length <= 15
+                ) {
+                  // Got both live price & bid/ask for the active symbol
+                  clearTimeout(timer);
+                  finish();
+                  return;
+                }
               }
             } else if (msg.m === 'quote_completed') {
               completedCount++;
-              if (completedCount >= Math.min(symbols.length, 40) && result['OANDA:XAUUSD'] && result['FX:EURUSD']) {
+              if (
+                (fastExitSymbol && result[fastExitSymbol]?.price && completedCount >= Math.min(symbols.length, 6)) ||
+                (completedCount >= Math.min(symbols.length, 40) && result['OANDA:XAUUSD'] && result['FX:EURUSD'])
+              ) {
                 clearTimeout(timer);
                 finish();
               }
@@ -966,11 +1056,13 @@ function injectDerivQuotes(target: Record<string, TradingViewQuote>, timeIso: st
 
 export async function fetchLiveTradingViewQuotes(
   forceRefresh = false,
-  fastWsOnly = false
+  fastWsOnly = false,
+  focusSymbol?: string
 ): Promise<Record<string, TradingViewQuote>> {
   startTradingViewWebSocketStream();
   startDerivServerStreamBridge();
   const now = Date.now();
+  const focusTvSym = focusSymbol ? resolveTradingViewChartSymbol(focusSymbol) || undefined : undefined;
   const hasCachedLiveGold = Boolean(tvQuotesCache['OANDA:XAUUSD'] && !tvQuotesCache['OANDA:XAUUSD'].isFallback);
   const hasScannerTechnicals = Boolean(
     tvQuotesCache['OANDA:XAUUSD']?.timeframeSignals &&
@@ -979,19 +1071,41 @@ export async function fetchLiveTradingViewQuotes(
   );
   const wsFresh = tvWsConnected && now - tvWsLastTickAt < 15000 && hasCachedLiveGold && hasScannerTechnicals;
 
-  // Fast serverless tick overlay: reuse <15s scanner indicators and fetch fresh TradingView WS ticks in ~250ms
+  // Fast serverless tick overlay: reuse <15s scanner indicators and fetch fresh TradingView WS ticks in ~200-450ms
   if ((fastWsOnly || (!tvWsConnected && !forceRefresh)) && hasCachedLiveGold && hasScannerTechnicals && now - lastTvQuotesFetch < 15000) {
-    if (!tvWsConnected && now - lastTvQuotesFetch >= 500) {
-      const wsTicks = await fetchTradingViewWsSnapshot(TV_WS_SYMBOLS, 950);
+    if (!tvWsConnected && now - lastTvQuotesFetch >= 300) {
+      const wsTargets = resolvePriorityWsSymbols(focusSymbol);
+      const wsTicks = await fetchTradingViewWsSnapshot(wsTargets, 750, focusTvSym);
       if (Object.keys(wsTicks).length > 0) {
         const mergedCache: Record<string, TradingViewQuote> = { ...tvQuotesCache };
         for (const [symKey, wsQ] of Object.entries(wsTicks)) {
           if (!wsQ || !(wsQ.price > 0)) continue;
           const prev = mergedCache[symKey];
+          let nextCh = wsQ.changeValue;
+          let nextChp = wsQ.changePercent;
+          if (nextCh === 0 && nextChp === 0 && prev && !prev.isFallback && prev.price > 0) {
+            const prevClose = prev.changeValue !== 0
+              ? prev.price - prev.changeValue
+              : prev.changePercent !== 0
+              ? prev.price / (1 + prev.changePercent / 100)
+              : 0;
+            if (prevClose > 0 && Math.abs(prevClose - wsQ.price) / prevClose < 0.25) {
+              nextCh = Number((wsQ.price - prevClose).toFixed(wsQ.price < 10 ? 5 : 3));
+              nextChp = Math.round(((wsQ.price - prevClose) / prevClose) * 10000) / 100;
+            } else {
+              nextCh = prev.changeValue;
+              nextChp = prev.changePercent;
+            }
+          }
+          const cleanSpread = sanitizeBidAskForPrice(wsQ.price, wsQ.bid, wsQ.ask);
           const combined: TradingViewQuote = {
             ...(prev || {}),
             ...wsQ,
             symbol: prev?.symbol || wsQ.symbol,
+            bid: cleanSpread.bid,
+            ask: cleanSpread.ask,
+            changeValue: nextCh,
+            changePercent: nextChp,
             isFallback: false,
             timeframeSignals: prev?.timeframeSignals,
             recommendAll: prev?.recommendAll,
@@ -1113,7 +1227,13 @@ export async function fetchLiveTradingViewQuotes(
       scanPost('https://scanner.tradingview.com/crypto/scan', cryptoTickers, tvColumns),
       scanPost('https://scanner.tradingview.com/futures/scan', futuresTickers, tvColumns),
       scanPost('https://scanner.tradingview.com/bonds/scan', bondTickers, tvColumns),
-      !tvWsConnected ? fetchTradingViewWsSnapshot(TV_WS_SYMBOLS, 1100) : Promise.resolve({} as Record<string, TradingViewQuote>),
+      !tvWsConnected || forceRefresh
+        ? fetchTradingViewWsSnapshot(
+            forceRefresh && focusTvSym ? resolvePriorityWsSymbols(focusSymbol) : TV_WS_SYMBOLS,
+            forceRefresh ? 1200 : 1100,
+            focusTvSym
+          )
+        : Promise.resolve({} as Record<string, TradingViewQuote>),
     ]);
 
     const updated: Record<string, TradingViewQuote> = {};
@@ -1137,11 +1257,12 @@ export async function fetchLiveTradingViewQuotes(
         const existing = updated[rawSym];
         const isLiveSym = isServerMarketOpen(rawSym.split(':')[1] || rawSym);
         const hasFreshWsTick =
+          !forceRefresh &&
           isLiveSym &&
           existing &&
           !existing.isFallback &&
           tvWsLastTickBySymbol[rawSym] &&
-          Date.now() - tvWsLastTickBySymbol[rawSym] < 15000;
+          Date.now() - tvWsLastTickBySymbol[rawSym] < 6000;
 
         liveTvCount++;
 
@@ -1185,21 +1306,21 @@ export async function fetchLiveTradingViewQuotes(
 
         const bidAskOffset = tfOffset + tfColumns.length;
         const stockBaseIdx = baseTvColumns.length;
+        const scannerBid = typeof item.d[bidAskOffset] === 'number' && Number(item.d[bidAskOffset]) > 0 ? Number(item.d[bidAskOffset]) : undefined;
+        const scannerAsk = typeof item.d[bidAskOffset + 1] === 'number' && Number(item.d[bidAskOffset + 1]) > 0 ? Number(item.d[bidAskOffset + 1]) : undefined;
         const hasFreshWsBidAsk =
           hasFreshWsTick &&
           tvWsLastBidAskBySymbol[rawSym] &&
-          Date.now() - tvWsLastBidAskBySymbol[rawSym] < 15000;
-        const resolvedPrice = hasFreshWsTick ? existing.price : scannerPrice;
-        const candidateBid = hasFreshWsBidAsk
-          ? existing?.bid
-          : (typeof item.d[bidAskOffset] === 'number' && Number(item.d[bidAskOffset]) > 0 ? Number(item.d[bidAskOffset]) : existing?.bid);
-        const candidateAsk = hasFreshWsBidAsk
-          ? existing?.ask
-          : (typeof item.d[bidAskOffset + 1] === 'number' && Number(item.d[bidAskOffset + 1]) > 0 ? Number(item.d[bidAskOffset + 1]) : existing?.ask);
+          Date.now() - tvWsLastBidAskBySymbol[rawSym] < 6000 &&
+          Boolean(existing?.bid && existing?.ask);
+        const keepExistingWsPair = Boolean(hasFreshWsTick && hasFreshWsBidAsk);
+        const resolvedPrice = keepExistingWsPair ? existing.price : scannerPrice;
+        const candidateBid = keepExistingWsPair ? existing.bid : scannerBid;
+        const candidateAsk = keepExistingWsPair ? existing.ask : scannerAsk;
         const cleanBidAsk = sanitizeBidAskForPrice(resolvedPrice, candidateBid, candidateAsk);
         const scannerChp = typeof item.d[1] === 'number' && Number.isFinite(Number(item.d[1])) ? Math.round(Number(item.d[1]) * 100) / 100 : 0;
         const scannerCh = typeof item.d[2] === 'number' && Number.isFinite(Number(item.d[2])) ? Number(item.d[2]) : 0;
-        const useWsChange = hasFreshWsTick && (existing.changePercent !== 0 || existing.changeValue !== 0 || scannerCh === 0);
+        const useWsChange = keepExistingWsPair && (existing.changePercent !== 0 || existing.changeValue !== 0 || scannerCh === 0);
 
         const q: TradingViewQuote = {
           symbol: rawSym,
@@ -1208,10 +1329,10 @@ export async function fetchLiveTradingViewQuotes(
           ask: cleanBidAsk.ask,
           changePercent: useWsChange ? existing.changePercent : scannerChp,
           changeValue: useWsChange ? existing.changeValue : scannerCh,
-          high: hasFreshWsTick && existing.high > 0 ? Math.max(existing.high, Number(item.d[3]) || existing.high) : Number(item.d[3]) || scannerPrice,
-          low: hasFreshWsTick && existing.low > 0 ? Math.min(existing.low, Number(item.d[4]) || existing.low) : Number(item.d[4]) || scannerPrice,
-          open: hasFreshWsTick && existing.open > 0 ? existing.open : Number(item.d[5]) || scannerPrice,
-          time: hasFreshWsTick ? existing.time : timeIso,
+          high: keepExistingWsPair && existing.high > 0 ? Math.max(existing.high, Number(item.d[3]) || existing.high) : Number(item.d[3]) || scannerPrice,
+          low: keepExistingWsPair && existing.low > 0 ? Math.min(existing.low, Number(item.d[4]) || existing.low) : Number(item.d[4]) || scannerPrice,
+          open: keepExistingWsPair && existing.open > 0 ? existing.open : Number(item.d[5]) || scannerPrice,
+          time: keepExistingWsPair ? existing.time : timeIso,
           isFallback: false,
           recommendAll: timeframeSignals['1D'].recommendAll,
           recommendMa: timeframeSignals['1D'].recommendMa,
@@ -1265,10 +1386,31 @@ export async function fetchLiveTradingViewQuotes(
       for (const [k, v] of Object.entries(wsSnapshot)) {
         if (!v || !(v.price > 0)) continue;
         const prevUpdated = updated[k];
+        let nextCh = v.changeValue;
+        let nextChp = v.changePercent;
+        if (nextCh === 0 && nextChp === 0 && prevUpdated && !prevUpdated.isFallback && prevUpdated.price > 0) {
+          const prevClose = prevUpdated.changeValue !== 0
+            ? prevUpdated.price - prevUpdated.changeValue
+            : prevUpdated.changePercent !== 0
+            ? prevUpdated.price / (1 + prevUpdated.changePercent / 100)
+            : 0;
+          if (prevClose > 0 && Math.abs(prevClose - v.price) / prevClose < 0.25) {
+            nextCh = Number((v.price - prevClose).toFixed(v.price < 10 ? 5 : 3));
+            nextChp = Math.round(((v.price - prevClose) / prevClose) * 10000) / 100;
+          } else {
+            nextCh = prevUpdated.changeValue;
+            nextChp = prevUpdated.changePercent;
+          }
+        }
+        const cleanSpread = sanitizeBidAskForPrice(v.price, v.bid, v.ask);
         const mergedSnap: TradingViewQuote = {
           ...(prevUpdated || {}),
           ...v,
           symbol: prevUpdated?.symbol || v.symbol,
+          bid: cleanSpread.bid,
+          ask: cleanSpread.ask,
+          changeValue: nextCh,
+          changePercent: nextChp,
           isFallback: false,
           timeframeSignals: prevUpdated?.timeframeSignals,
           recommendAll: prevUpdated?.recommendAll,
@@ -1570,13 +1712,17 @@ export async function fetchLiveTradingViewQuotes(
         const latestWs = tvQuotesCache[symKey];
         if (latestWs && !latestWs.isFallback && tickAt > now) {
           const prevUpdated = updated[symKey];
+          const resolvedPrice = latestWs.price > 0 ? latestWs.price : (prevUpdated?.price || 0);
+          const candidateBid = latestWs.bid ?? prevUpdated?.bid;
+          const candidateAsk = latestWs.ask ?? prevUpdated?.ask;
+          const cleanSpread = sanitizeBidAskForPrice(resolvedPrice, candidateBid, candidateAsk);
           const mergedLatest: TradingViewQuote = {
             ...latestWs,
             ...(prevUpdated || {}),
             symbol: prevUpdated?.symbol || latestWs.symbol,
-            price: latestWs.price > 0 ? latestWs.price : (prevUpdated?.price || 0),
-            bid: latestWs.bid ?? prevUpdated?.bid,
-            ask: latestWs.ask ?? prevUpdated?.ask,
+            price: resolvedPrice,
+            bid: cleanSpread.bid,
+            ask: cleanSpread.ask,
             changePercent: latestWs.changePercent !== 0 ? latestWs.changePercent : (prevUpdated?.changePercent ?? 0),
             changeValue: latestWs.changeValue !== 0 ? latestWs.changeValue : (prevUpdated?.changeValue ?? 0),
             high: Math.max(latestWs.high || 0, prevUpdated?.high || 0) || latestWs.price,
@@ -1604,7 +1750,13 @@ app.get('/api/tradingview/prices', async (req, res) => {
   try {
     const force = req.query.force === '1' || req.query.refresh === '1';
     const fast = req.query.fast === '1';
-    const rawQuotes = await fetchLiveTradingViewQuotes(force, fast);
+    const focusParam =
+      typeof req.query.focus === 'string'
+        ? req.query.focus
+        : typeof req.query.symbol === 'string'
+        ? req.query.symbol
+        : undefined;
+    const rawQuotes = await fetchLiveTradingViewQuotes(force, fast, focusParam);
     const quotes = req.query.aliases === '1' ? rawQuotes : buildCanonicalWireQuotes(rawQuotes);
     return res.json({
       success: true,
@@ -1671,7 +1823,7 @@ app.get('/api/tradingview/price', async (req, res) => {
   const sym = String(req.query.symbol || 'XAUUSD').toUpperCase();
   const clean = sym.replace('/', '');
   const force = req.query.force === '1' || req.query.refresh === '1';
-  const quotes = await fetchLiveTradingViewQuotes(force);
+  const quotes = await fetchLiveTradingViewQuotes(force, false, sym);
   const quote = quotes[clean] || quotes[sym] || quotes[`OANDA:${clean}`] || quotes[`FX:${clean}`] || quotes[`FX_IDC:${clean}`] || quotes[`NASDAQ:${clean}`] || quotes[`SP:${clean}`] || quotes[`NSEKE:${clean}`];
 
   if (quote) {
@@ -3105,7 +3257,8 @@ async function dispatchAllowedExternalAlert(params: {
   return { telegramSent, discordSent };
 }
 
-// 24/7 background server loop: monitors open server positions against real-time quotes
+// 24/7 background server loop: monitors open server positions against real-time quotes (standalone Node only)
+if (!process.env.VERCEL) {
 setInterval(async () => {
   if (!botState.isRunning || botState.circuitBreakerTripped) return;
   daemonLastRunAt = new Date().toISOString();
@@ -3206,6 +3359,7 @@ setInterval(async () => {
     // Ignore transient feed hiccup inside background daemon
   }
 }, 5000);
+}
 
 app.get('/api/ea/daemon-status', (_req, res) => {
   return res.json({
@@ -4245,7 +4399,24 @@ function mapTimeframeToTvResolution(rawTf: string): { resolution: string; count:
   return { resolution: '15', count: 120, isIntraday: true };
 }
 
-function formatTvCandleRow(t: number, o: number, h: number, l: number, c: number, v: number, isIntraday: boolean) {
+function resolveInstrumentDecimals(rawSymOrTicker: string, refPrice: number): number {
+  const up = rawSymOrTicker.toUpperCase();
+  if (up.includes('XAU') || up.includes('XAG') || up.includes('XPT') || up.includes('XPD') || up.includes('JPY')) {
+    return 3;
+  }
+  return refPrice < 10 ? 5 : refPrice < 50 ? 3 : 2;
+}
+
+function formatTvCandleRow(
+  t: number,
+  o: number,
+  h: number,
+  l: number,
+  c: number,
+  v: number,
+  isIntraday: boolean,
+  tvSymbol = ''
+) {
   const d = new Date(t * 1000);
   const timeLabel = isIntraday
     ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
@@ -4253,7 +4424,7 @@ function formatTvCandleRow(t: number, o: number, h: number, l: number, c: number
   const fullDate = isIntraday
     ? `${d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} ${timeLabel}`
     : d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
-  const dec = o < 10 ? 5 : o < 50 ? 3 : 2;
+  const dec = resolveInstrumentDecimals(tvSymbol, o);
   return {
     time: t,
     timeLabel,
@@ -4352,7 +4523,7 @@ async function fetchTradingViewWsCandles(
                 const c = Number(v[4]);
                 const vol = Number(v[5] ?? 0);
                 if (!Number.isFinite(t) || !(o > 0) || !(h > 0) || !(l > 0) || !(c > 0)) continue;
-                collected.push(formatTvCandleRow(t, o, h, l, c, vol, isIntraday));
+                collected.push(formatTvCandleRow(t, o, h, l, c, vol, isIntraday, tvSymbol));
               }
             } else if (msg.m === 'series_completed' && collected.length > 0) {
               clearTimeout(timer);
@@ -4542,7 +4713,7 @@ async function fetchServerOhlcvHistory(rawTicker: string, rawTf: string, force =
           if (liveQuote && !liveQuote.isFallback && liveQuote.price > 0) {
             const last = tvCandles[tvCandles.length - 1];
             const lp = liveQuote.price;
-            const dec = lp < 10 ? 5 : lp < 50 ? 3 : 2;
+            const dec = resolveInstrumentDecimals(tvSymbol || cleanNoSlash, lp);
             tvCandles[tvCandles.length - 1] = {
               ...last,
               close: Number(lp.toFixed(dec)),
@@ -7365,8 +7536,14 @@ function isTransientUpstreamError(err: unknown): boolean {
   );
 }
 
-function formatReadableGeminiError(err: unknown): { status: number; message: string } {
+function formatReadableGeminiError(err: unknown, contextLabel = 'Mullah voice'): { status: number; message: string } {
   const raw = err instanceof Error ? err.message : String(err || 'Unknown Gemini error');
+  if (raw.includes('GEMINI_KEY_MISSING')) {
+    return {
+      status: 503,
+      message: `Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets to use ${contextLabel}.`,
+    };
+  }
   if (raw.includes('GEMINI_UPSTREAM_TIMEOUT')) {
     return {
       status: 504,
@@ -7388,18 +7565,18 @@ function formatReadableGeminiError(err: unknown): { status: number; message: str
   if (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED')) {
     return {
       status: 429,
-      message: 'Voice capacity rate limit reached temporarily. Please wait a few seconds and tap to speak again.',
+      message: `${contextLabel} capacity rate limit reached temporarily. Please wait a few seconds and try again.`,
     };
   }
   if (raw.includes('503') || raw.includes('UNAVAILABLE') || raw.includes('high demand')) {
     return {
       status: 503,
-      message: 'Gemini servers are experiencing a brief demand spike. Tap the core again in a moment.',
+      message: 'Gemini servers are experiencing a brief demand spike. Please try again in a moment.',
     };
   }
   return {
     status: 500,
-    message: 'Unable to reach Mullah voice servers right now. Please try again shortly.',
+    message: `Unable to reach ${contextLabel} servers right now. Please try again shortly.`,
   };
 }
 
@@ -8327,6 +8504,73 @@ app.post('/api/jarvis/transcribe', async (req, res) => {
   }
 });
 
+function cleanPineCodeBlock(rawCode: string): string {
+  return String(rawCode || '')
+    .replace(/^```(?:pine|pinescript)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+}
+
+function parsePineGenerationPayload(
+  rawText: string,
+  fallbackMode: unknown
+): { name?: string; type?: string; overlay?: boolean; explanation?: string; pineCode: string } | null {
+  const cleaned = rawText
+    .replace(/^```(?:json|pine|pinescript)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  if (!cleaned) return null;
+
+  try {
+    const obj = JSON.parse(cleaned) as Record<string, unknown>;
+    if (obj && typeof obj === 'object' && typeof obj.pineCode === 'string' && obj.pineCode.trim()) {
+      return {
+        name: typeof obj.name === 'string' ? obj.name : undefined,
+        type: typeof obj.type === 'string' ? obj.type : undefined,
+        overlay: typeof obj.overlay === 'boolean' ? obj.overlay : undefined,
+        explanation: typeof obj.explanation === 'string' ? obj.explanation : undefined,
+        pineCode: cleanPineCodeBlock(obj.pineCode),
+      };
+    }
+  } catch {
+    // Fallback below if model included surrounding prose or raw Pine code
+  }
+
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    try {
+      const obj = JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as Record<string, unknown>;
+      if (obj && typeof obj === 'object' && typeof obj.pineCode === 'string' && obj.pineCode.trim()) {
+        return {
+          name: typeof obj.name === 'string' ? obj.name : undefined,
+          type: typeof obj.type === 'string' ? obj.type : undefined,
+          overlay: typeof obj.overlay === 'boolean' ? obj.overlay : undefined,
+          explanation: typeof obj.explanation === 'string' ? obj.explanation : undefined,
+          pineCode: cleanPineCodeBlock(obj.pineCode),
+        };
+      }
+    } catch {
+      // Ignore partial JSON
+    }
+  }
+
+  if (cleaned.includes('//@version=') || /\b(?:indicator|strategy)\s*\(/i.test(cleaned)) {
+    const isStrategy = fallbackMode === 'strategy' || /\bstrategy\s*\(/i.test(cleaned);
+    const isSubPane = /\boverlay\s*=\s*false\b/i.test(cleaned);
+    return {
+      name: 'AI Pine Script',
+      type: isStrategy ? 'strategy' : 'indicator',
+      overlay: !isSubPane,
+      explanation: 'Generated Pine Script v5 source code.',
+      pineCode: cleanPineCodeBlock(cleaned),
+    };
+  }
+
+  return null;
+}
+
 // AI Pine Script v5 Indicator & Strategy Generator
 app.post('/api/pine/generate', async (req, res) => {
   if (getGeminiApiKeys().length === 0) {
@@ -8337,7 +8581,18 @@ app.post('/api/pine/generate', async (req, res) => {
   }
 
   try {
-    const { prompt, mode = 'auto', ticker, timeframe, currentCode } = req.body || {};
+    let bodyObj: Record<string, unknown> = {};
+    if (typeof req.body === 'string') {
+      try {
+        bodyObj = JSON.parse(req.body) as Record<string, unknown>;
+      } catch {
+        return res.status(400).json({ error: 'Invalid JSON request body.' });
+      }
+    } else if (req.body && typeof req.body === 'object') {
+      bodyObj = req.body as Record<string, unknown>;
+    }
+
+    const { prompt, mode = 'auto', ticker, timeframe, currentCode } = bodyObj;
     if (!prompt || typeof prompt !== 'string' || prompt.trim().length < 4) {
       return res.status(400).json({ error: 'Please describe the indicator or strategy you want AI to build.' });
     }
@@ -8375,14 +8630,18 @@ CRITICAL SYNTAX RULES — ONLY USE THESE SUPPORTED CONSTRUCTS so it compiles and
       ? `Modify or build upon this existing Pine Script based on my request:\n\nRequest: ${prompt.trim()}\n\nCurrent Pine Script:\n\`\`\`pine\n${currentCode.slice(0, 6000)}\n\`\`\``
       : `Build a Pine Script v5 ${mode === 'auto' ? 'indicator or strategy' : mode} for this request:\n\n${prompt.trim()}`;
 
+    const pineModelOrder = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
     const { result: response } = await generateWithResilientModels(
-      ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
+      pineModelOrder,
       (model, client) =>
         client.models.generateContent({
           model,
           contents: userPrompt,
           config: {
             systemInstruction,
+            ...(model === 'gemini-4-hydrogen'
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.OBJECT,
@@ -8396,7 +8655,11 @@ CRITICAL SYNTAX RULES — ONLY USE THESE SUPPORTED CONSTRUCTS so it compiles and
               required: ['name', 'type', 'overlay', 'explanation', 'pineCode'],
             },
           },
-        })
+        }),
+      {
+        maxPasses: 1,
+        perCallTimeoutMs: process.env.VERCEL ? 7000 : 12000,
+      }
     );
 
     const rawText = (response.text || '').trim();
@@ -8404,15 +8667,12 @@ CRITICAL SYNTAX RULES — ONLY USE THESE SUPPORTED CONSTRUCTS so it compiles and
       return res.status(502).json({ error: 'AI returned an empty response while generating Pine Script.' });
     }
 
-    const parsed = JSON.parse(rawText);
-    let pineCode = String(parsed.pineCode || '')
-      .replace(/^```(?:pine|pinescript)?\s*/i, '')
-      .replace(/\s*```$/i, '')
-      .trim();
-
-    if (!pineCode) {
-      return res.status(502).json({ error: 'Generated Pine Script code was empty.' });
+    const parsed = parsePineGenerationPayload(rawText, mode);
+    if (!parsed || !parsed.pineCode) {
+      return res.status(502).json({ error: 'AI returned an unreadable Pine Script format. Please try again.' });
     }
+
+    let pineCode = parsed.pineCode;
 
     // Validate generated Pine Script against our interpreter and auto-repair once if needed
     const sampleBars = Array.from({ length: 40 }, (_, idx) => ({
@@ -8425,18 +8685,27 @@ CRITICAL SYNTAX RULES — ONLY USE THESE SUPPORTED CONSTRUCTS so it compiles and
       close: 100 + Math.sin(idx * 0.3 + 0.2) * 2,
       volume: 1000,
     }));
-    const check = compileAndRunPineScript(pineCode, sampleBars);
-    if (!check.ok && check.errors.length > 0) {
+    let check: ReturnType<typeof compileAndRunPineScript> | null = null;
+    try {
+      check = compileAndRunPineScript(pineCode, sampleBars);
+    } catch {
+      check = null;
+    }
+
+    if (check && !check.ok && check.errors.length > 0) {
       const errorList = check.errors.map((e) => `Line ${e.line}: ${e.message}`).join('; ');
       try {
         const { result: repairedResp } = await generateWithResilientModels(
-          ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
+          ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
           (model, client) =>
             client.models.generateContent({
               model,
               contents: `Fix the syntax error(s) in this Pine Script v5 so it compiles cleanly.\nErrors: ${errorList}\n\nOriginal request: ${prompt.trim()}\n\nCode:\n${pineCode}`,
               config: {
                 systemInstruction,
+                ...(model === 'gemini-4-hydrogen'
+                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                  : {}),
                 responseMimeType: 'application/json',
                 responseSchema: {
                   type: Type.OBJECT,
@@ -8446,13 +8715,14 @@ CRITICAL SYNTAX RULES — ONLY USE THESE SUPPORTED CONSTRUCTS so it compiles and
                   required: ['pineCode'],
                 },
               },
-            })
+            }),
+          {
+            maxPasses: 1,
+            perCallTimeoutMs: process.env.VERCEL ? 5000 : 9000,
+          }
         );
-        const repairedParsed = JSON.parse((repairedResp.text || '{}').trim());
-        const repairedCode = String(repairedParsed.pineCode || '')
-          .replace(/^```(?:pine|pinescript)?\s*/i, '')
-          .replace(/\s*```$/i, '')
-          .trim();
+        const repairedParsed = parsePineGenerationPayload((repairedResp.text || '').trim(), mode);
+        const repairedCode = repairedParsed?.pineCode || '';
         if (repairedCode) {
           const recheck = compileAndRunPineScript(repairedCode, sampleBars);
           if (recheck.ok) {
@@ -8472,7 +8742,7 @@ CRITICAL SYNTAX RULES — ONLY USE THESE SUPPORTED CONSTRUCTS so it compiles and
       pineCode,
     });
   } catch (err: unknown) {
-    const { status, message } = formatReadableGeminiError(err);
+    const { status, message } = formatReadableGeminiError(err, 'Pine Script AI');
     console.info(`/api/pine/generate notice (${status}): ${message}`);
     return res.status(status).json({ error: message });
   }

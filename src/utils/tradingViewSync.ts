@@ -235,6 +235,7 @@ let inflightPromise: Promise<Record<string, LiveTvQuote>> | null = null;
 let sharedEventSource: EventSource | null = null;
 let lastSseMessageAt = 0;
 let sseDisabledByServerless = false;
+let activeFocusSymbol = '';
 const subscribers = new Set<(quotes: Record<string, LiveTvQuote>) => void>();
 
 function registerClientAliases(
@@ -297,7 +298,8 @@ function registerClientAliases(
 
 function mergeQuotesSafely(
   prev: Record<string, LiveTvQuote>,
-  incoming: Record<string, LiveTvQuote>
+  incoming: Record<string, LiveTvQuote>,
+  forceOverwrite = false
 ): Record<string, LiveTvQuote> {
   const next: Record<string, LiveTvQuote> = { ...prev };
   for (const [k, q] of Object.entries(incoming)) {
@@ -305,10 +307,10 @@ function mergeQuotesSafely(
     const existing = next[k] || next[q.symbol || k];
     if (existing && !existing.isFallback && q.isFallback) continue;
     if (existing?.isLiveDerivTechnicals && !q.isLiveDerivTechnicals) continue;
-    if (existing && !existing.isFallback && !q.isFallback && existing.time && q.time) {
+    if (!forceOverwrite && existing && !existing.isFallback && !q.isFallback && existing.time && q.time) {
       const existingTs = Date.parse(existing.time);
       const incomingTs = Date.parse(q.time);
-      if (Number.isFinite(existingTs) && Number.isFinite(incomingTs) && incomingTs + 500 < existingTs) {
+      if (Number.isFinite(existingTs) && Number.isFinite(incomingTs) && incomingTs + 3000 < existingTs) {
         if (q.timeframeSignals && !existing.timeframeSignals) {
           const enriched: LiveTvQuote = {
             ...q,
@@ -399,9 +401,9 @@ function ensureSharedStream() {
 
 let lastDirectTvFetch = 0;
 
-async function fetchDirectBrowserTradingViewQuotes(): Promise<Record<string, LiveTvQuote>> {
+async function fetchDirectBrowserTradingViewQuotes(force = false): Promise<Record<string, LiveTvQuote>> {
   const now = Date.now();
-  if (now - lastDirectTvFetch < 4000) return {};
+  if (!force && now - lastDirectTvFetch < 4000) return {};
   lastDirectTvFetch = now;
 
   const baseCols = [
@@ -499,8 +501,18 @@ async function fetchDirectBrowserTradingViewQuotes(): Promise<Record<string, Liv
           };
         });
 
-        const bid = typeof d[19] === 'number' && d[19] > 0 && Math.abs(d[19] - price) <= price * 0.004 ? d[19] : undefined;
-        const ask = typeof d[20] === 'number' && d[20] > 0 && (!bid || d[20] >= bid) && Math.abs(d[20] - price) <= price * 0.004 ? d[20] : undefined;
+        const rawBid = typeof d[19] === 'number' && d[19] > 0 ? d[19] : undefined;
+        const rawAsk = typeof d[20] === 'number' && d[20] > 0 ? d[20] : undefined;
+        let bid: number | undefined;
+        let ask: number | undefined;
+        if (rawBid && rawAsk && rawAsk >= rawBid) {
+          const spread = rawAsk - rawBid;
+          const maxSkew = Math.max(spread * 2.5, price * 0.00035);
+          if (Math.abs(rawBid - price) <= maxSkew && Math.abs(rawAsk - price) <= maxSkew) {
+            bid = rawBid;
+            ask = rawAsk;
+          }
+        }
 
         out[rawSym] = {
           symbol: rawSym,
@@ -536,28 +548,44 @@ async function fetchDirectBrowserTradingViewQuotes(): Promise<Record<string, Liv
   return out;
 }
 
-async function fetchSharedQuotes(force = false, fast = false): Promise<Record<string, LiveTvQuote>> {
+async function fetchSharedQuotes(
+  force = false,
+  fast = false,
+  focusSymbol?: string
+): Promise<Record<string, LiveTvQuote>> {
   const now = Date.now();
+  const resolvedFocus = (focusSymbol || activeFocusSymbol || '').trim();
+  if (resolvedFocus) {
+    activeFocusSymbol = resolvedFocus;
+  }
   const hasLiveGold = Boolean(sharedQuotesCache['OANDA:XAUUSD'] && !sharedQuotesCache['OANDA:XAUUSD'].isFallback);
   if (!force && hasLiveGold && now - lastSharedFetch < 250 && Object.keys(sharedQuotesCache).length > 0) {
     return sharedQuotesCache;
   }
   if (!force && inflightPromise) return inflightPromise;
 
-  const url = force
-    ? '/api/tradingview/prices?force=1'
-    : fast && hasLiveGold
-    ? '/api/tradingview/prices?fast=1'
-    : '/api/tradingview/prices';
+  const params = new URLSearchParams();
+  if (force) {
+    params.set('force', '1');
+    params.set('_t', String(now));
+  } else if (fast && hasLiveGold) {
+    params.set('fast', '1');
+  }
+  if (resolvedFocus) {
+    params.set('focus', resolvedFocus);
+  }
+  const qs = params.toString();
+  const url = qs ? `/api/tradingview/prices?${qs}` : '/api/tradingview/prices';
 
-  inflightPromise = fetch(url, {
+  const requestPromise = fetch(url, {
+    cache: force ? 'no-store' : 'default',
     signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(8000) : undefined,
   })
     .then(async (res) => {
       if (res.ok) {
         const data = await res.json();
         if (data?.quotes && typeof data.quotes === 'object' && Object.keys(data.quotes).length > 0) {
-          sharedQuotesCache = mergeQuotesSafely(sharedQuotesCache, data.quotes);
+          sharedQuotesCache = mergeQuotesSafely(sharedQuotesCache, data.quotes, force);
           lastSharedFetch = Date.now();
           notifySubscribers();
         }
@@ -569,9 +597,9 @@ async function fetchSharedQuotes(force = false, fast = false): Promise<Record<st
           !sharedQuotesCache['FX:EURUSD'].isFallback
       );
       if (!hasLiveCore) {
-        const directQuotes = await fetchDirectBrowserTradingViewQuotes();
+        const directQuotes = await fetchDirectBrowserTradingViewQuotes(force);
         if (Object.keys(directQuotes).length > 0) {
-          sharedQuotesCache = mergeQuotesSafely(sharedQuotesCache, directQuotes);
+          sharedQuotesCache = mergeQuotesSafely(sharedQuotesCache, directQuotes, force);
           lastSharedFetch = Date.now();
           notifySubscribers();
         }
@@ -579,31 +607,41 @@ async function fetchSharedQuotes(force = false, fast = false): Promise<Record<st
       return sharedQuotesCache;
     })
     .catch(async () => {
-      const directQuotes = await fetchDirectBrowserTradingViewQuotes();
+      const directQuotes = await fetchDirectBrowserTradingViewQuotes(force);
       if (Object.keys(directQuotes).length > 0) {
-        sharedQuotesCache = mergeQuotesSafely(sharedQuotesCache, directQuotes);
+        sharedQuotesCache = mergeQuotesSafely(sharedQuotesCache, directQuotes, force);
         lastSharedFetch = Date.now();
         notifySubscribers();
       }
       return sharedQuotesCache;
     })
     .finally(() => {
-      inflightPromise = null;
+      if (inflightPromise === requestPromise) {
+        inflightPromise = null;
+      }
     });
 
-  return inflightPromise;
+  inflightPromise = requestPromise;
+  return requestPromise;
 }
 
 /**
  * Force-refresh live TradingView prices across the entire application and reconnect SSE if needed.
  */
-export async function forceRefreshTradingViewQuotes(): Promise<Record<string, LiveTvQuote>> {
-  if (sharedEventSource && sharedEventSource.readyState === EventSource.CLOSED) {
+export async function forceRefreshTradingViewQuotes(focusSymbol?: string): Promise<Record<string, LiveTvQuote>> {
+  if (focusSymbol) {
+    activeFocusSymbol = focusSymbol;
+  }
+  const sseLooksStale =
+    sharedEventSource &&
+    (sharedEventSource.readyState !== EventSource.OPEN ||
+      (lastSseMessageAt > 0 && Date.now() - lastSseMessageAt > 2500));
+  if (sseLooksStale && sharedEventSource) {
     try { sharedEventSource.close(); } catch {}
     sharedEventSource = null;
   }
   ensureSharedStream();
-  return fetchSharedQuotes(true);
+  return fetchSharedQuotes(true, false, activeFocusSymbol);
 }
 
 /**
@@ -724,11 +762,17 @@ export function extractMacroCorrelationContext(quotes: Record<string, LiveTvQuot
 /**
  * Shared React hook to subscribe any desk or panel to live TradingView quotes.
  */
-export function useTradingViewQuotes(pollMs: number = 1500): Record<string, LiveTvQuote> {
+export function useTradingViewQuotes(
+  pollMs: number = 1500,
+  focusSymbol?: string
+): Record<string, LiveTvQuote> {
   const [quotes, setQuotes] = useState<Record<string, LiveTvQuote>>(sharedQuotesCache);
 
   useEffect(() => {
     let active = true;
+    if (focusSymbol) {
+      activeFocusSymbol = focusSymbol;
+    }
     const listener = (next: Record<string, LiveTvQuote>) => {
       if (active) setQuotes(next);
     };
@@ -737,20 +781,27 @@ export function useTradingViewQuotes(pollMs: number = 1500): Record<string, Live
 
     if (Object.keys(sharedQuotesCache).length > 0) {
       setQuotes({ ...sharedQuotesCache });
-      if (Date.now() - lastSseMessageAt > Math.max(pollMs, 1000)) {
-        fetchSharedQuotes();
+      if (sseDisabledByServerless || Date.now() - lastSseMessageAt > Math.max(pollMs, 600)) {
+        fetchSharedQuotes(false, true, focusSymbol);
       }
     } else {
-      fetchSharedQuotes();
+      fetchSharedQuotes(false, false, focusSymbol);
     }
 
-    // Fast poll when SSE hasn't delivered a tick recently OR when in serverless mode
-    const effectiveInterval = sseDisabledByServerless ? Math.min(pollMs, 950) : Math.min(pollMs, 1200);
+    // Fast poll when SSE hasn't delivered a tick recently OR when running in serverless mode
+    const effectiveInterval = sseDisabledByServerless ? Math.min(pollMs, 500) : Math.min(pollMs, 1000);
     const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (!sseDisabledByServerless && sharedEventSource && lastSseMessageAt > 0 && Date.now() - lastSseMessageAt > 8000) {
+        // Recover silently hung EventSource
+        try { sharedEventSource.close(); } catch {}
+        sharedEventSource = null;
+        ensureSharedStream();
+      }
       const hasLiveGold = Boolean(sharedQuotesCache['OANDA:XAUUSD'] && !sharedQuotesCache['OANDA:XAUUSD'].isFallback);
-      const sseStale = sseDisabledByServerless || Date.now() - lastSseMessageAt > Math.max(effectiveInterval, 900);
-      if (!hasLiveGold || sseStale) {
-        fetchSharedQuotes(!hasLiveGold, hasLiveGold);
+      const sseStale = sseDisabledByServerless || Date.now() - lastSseMessageAt > Math.max(effectiveInterval, 700);
+      if ((!hasLiveGold || sseStale) && !inflightPromise) {
+        fetchSharedQuotes(!hasLiveGold, hasLiveGold, activeFocusSymbol || focusSymbol);
       }
     }, effectiveInterval);
 
@@ -759,7 +810,7 @@ export function useTradingViewQuotes(pollMs: number = 1500): Record<string, Live
       subscribers.delete(listener);
       clearInterval(timer);
     };
-  }, [pollMs]);
+  }, [pollMs, focusSymbol]);
 
   return quotes;
 }

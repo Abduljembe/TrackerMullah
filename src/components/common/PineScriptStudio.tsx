@@ -243,6 +243,27 @@ export const PineScriptStudio: React.FC<PineScriptStudioProps> = ({
     showNotice(`Injected "${finalTitle}" onto ${ticker} chart`);
   };
 
+  const parsePineResponseSafely = async (resp: Response): Promise<Record<string, unknown>> => {
+    const raw = await resp.text();
+    const trimmed = raw.trim();
+    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+    if (!trimmed || trimmed.startsWith('<') || contentType.includes('text/html')) {
+      throw new Error(`Pine Script AI server reset momentarily (${resp.status || 'network'}). Please try again.`);
+    }
+    try {
+      return JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      const lower = trimmed.toLowerCase();
+      if (resp.status === 504 || lower.includes('timeout') || lower.includes('timed out')) {
+        throw new Error('Pine Script AI request timed out. Please try again.');
+      }
+      if (resp.status >= 500 || lower.includes('function_invocation_failed') || lower.includes('server error')) {
+        throw new Error('Pine Script AI encountered a temporary server error. Please try again.');
+      }
+      throw new Error(`Pine Script AI received an unexpected response (${resp.status}). Please try again.`);
+    }
+  };
+
   const handleAiGenerate = async (autoInject: boolean) => {
     if (!aiPrompt.trim() || aiPrompt.trim().length < 4) {
       setAiError('Describe what indicator or strategy you want AI to build.');
@@ -251,24 +272,66 @@ export const PineScriptStudio: React.FC<PineScriptStudioProps> = ({
     setIsGenerating(true);
     setAiError(null);
     try {
-      const resp = await fetch('/api/pine/generate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          prompt: aiPrompt.trim(),
-          mode: aiMode,
-          ticker,
-          timeframe,
-          currentCode: modifyCurrentWithAi ? code : undefined,
-        }),
+      const payload = JSON.stringify({
+        prompt: aiPrompt.trim(),
+        mode: aiMode,
+        ticker,
+        timeframe,
+        currentCode: modifyCurrentWithAi ? code : undefined,
       });
 
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        throw new Error(data?.error || `AI request failed (${resp.status})`);
+      let resp: Response | null = null;
+      let data: Record<string, unknown> = {};
+      const maxAttempts = 2;
+
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 24000);
+        try {
+          resp = await fetch('/api/pine/generate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: payload,
+            signal: controller.signal,
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+
+        const isTransientRetryable =
+          resp.status === 500 || resp.status === 502 || resp.status === 503 || resp.status === 504;
+        if (attempt < maxAttempts - 1 && isTransientRetryable) {
+          // Only retry automatically if response wasn't an explicit missing-key configuration 503
+          const peekText = await resp.text().catch(() => '');
+          let peekJson: Record<string, unknown> = {};
+          try {
+            peekJson = peekText ? (JSON.parse(peekText) as Record<string, unknown>) : {};
+          } catch {
+            peekJson = {};
+          }
+          if (peekJson?.code === 'GEMINI_KEY_MISSING') {
+            data = peekJson;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 700));
+          continue;
+        }
+
+        data = await parsePineResponseSafely(resp);
+        break;
+      }
+
+      if (!resp || !resp.ok) {
+        const msg = typeof data?.error === 'string' && data.error.trim()
+          ? data.error
+          : `AI request failed (${resp?.status || 'network'})`;
+        throw new Error(msg);
       }
 
       const generatedCode = String(data.pineCode || '').trim();
+      if (!generatedCode) {
+        throw new Error('AI returned empty Pine Script code. Please try again.');
+      }
       const generatedName = String(data.name || 'AI Pine Script');
       const generatedExplanation = String(data.explanation || '');
 
@@ -304,7 +367,11 @@ export const PineScriptStudio: React.FC<PineScriptStudioProps> = ({
         showNotice(`AI generated "${generatedName}" — review or click Inject on Chart`);
       }
     } catch (err) {
-      setAiError(err instanceof Error ? err.message : 'Failed to generate Pine Script.');
+      if (err instanceof Error && err.name === 'AbortError') {
+        setAiError('Pine Script AI timed out waiting for the server. Please try again.');
+      } else {
+        setAiError(err instanceof Error ? err.message : 'Failed to generate Pine Script.');
+      }
     } finally {
       setIsGenerating(false);
     }

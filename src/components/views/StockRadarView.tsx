@@ -1746,6 +1746,11 @@ export const StockRadarView: React.FC = () => {
   const [hasRealHistoryCandles, setHasRealHistoryCandles] = useState<boolean>(false);
   const [candlesProvider, setCandlesProvider] = useState<string>('loading');
   const [htfCandlesMap, setHtfCandlesMap] = useState<Record<string, Candle[]>>({});
+  const [isSyncingQuotes, setIsSyncingQuotes] = useState<boolean>(false);
+  const [syncStatusLabel, setSyncStatusLabel] = useState<'idle' | 'syncing' | 'synced'>('idle');
+  const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshActiveCandlesRef = useRef<(() => Promise<void>) | null>(null);
+  const refreshHtfCandlesRef = useRef<(() => Promise<void>) | null>(null);
   const [scorecardVersion, setScorecardVersion] = useState<number>(0);
   const [actionableOnly, setActionableOnly] = useState<boolean>(false);
   const [autoBestTfPerPair, setAutoBestTfPerPair] = useState<boolean>(() => {
@@ -1763,11 +1768,12 @@ export const StockRadarView: React.FC = () => {
     return () => {
       window.removeEventListener(SCORECARD_EVENT, onScoreUpdate);
       window.removeEventListener('storage', onScoreUpdate);
+      if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
     };
   }, []);
 
-  // Real-time TradingView WebSocket / SSE feed quotes (SSE pushes 220ms deltas; 2.5s poll safety net)
-  const liveTvQuotes = useTradingViewQuotes(1000);
+  // Real-time TradingView WebSocket / SSE feed quotes (SSE 30ms deltas in Node; 500ms focus poll on serverless)
+  const liveTvQuotes = useTradingViewQuotes(750, selectedStock.ticker);
   const macroContext = useMemo(() => extractMacroCorrelationContext(liveTvQuotes), [liveTvQuotes]);
   const currencyStrengths = useMemo(
     () => computeCurrencyStrengthFromQuotes(liveTvQuotes, timeframe),
@@ -2771,55 +2777,73 @@ Summary: ${sig.summary}`;
     price: currentTvQuote?.price && currentTvQuote.price > 0 ? currentTvQuote.price : selectedStock.currentPrice,
   };
 
-  const applyLivePriceToCandleArray = useCallback((rawCandles: Candle[], price: number, tfVal: Timeframe | string): Candle[] => {
-    if (!rawCandles || rawCandles.length === 0 || !(price > 0)) return rawCandles;
-    const copy = [...rawCandles];
-    const lastIdx = copy.length - 1;
-    const last = copy[lastIdx];
-    const tfSec = getTimeframeSeconds(tfVal);
-    const nowSec = Math.floor(Date.now() / 1000);
-    const bucketTime = tfSec <= 86400 ? nowSec - (nowSec % tfSec) : last.time;
-    const dec = price < 10 ? 5 : price < 50 ? 3 : 2;
-    const roundedPrice = Number(price.toFixed(dec));
+  const applyLivePriceToCandleArray = useCallback(
+    (rawCandles: Candle[], price: number, tfVal: Timeframe | string, tickerStr?: string): Candle[] => {
+      if (!rawCandles || rawCandles.length === 0 || !(price > 0)) return rawCandles;
+      const copy = [...rawCandles];
+      const lastIdx = copy.length - 1;
+      const last = copy[lastIdx];
+      const tfSec = getTimeframeSeconds(tfVal);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const bucketTime = tfSec <= 86400 ? nowSec - (nowSec % tfSec) : last.time;
+      const upperTicker = (tickerStr || '').toUpperCase();
+      const dec =
+        upperTicker.includes('XAU/KES') || upperTicker.includes('XAUKES')
+          ? 2
+          : upperTicker.includes('JPY') ||
+            upperTicker.includes('XAU') ||
+            upperTicker.includes('XAG') ||
+            upperTicker.includes('XPT') ||
+            upperTicker.includes('XPD') ||
+            upperTicker === 'DXY'
+          ? 3
+          : price < 10
+          ? 5
+          : price < 50
+          ? 3
+          : 2;
+      const roundedPrice = Number(price.toFixed(dec));
 
-    if (tfSec <= 86400 && bucketTime > last.time) {
-      const d = new Date(bucketTime * 1000);
-      const isIntraday = tfSec < 86400;
-      const timeLabel = isIntraday
-        ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
-        : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
-      const fullDate = isIntraday
-        ? `${d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} ${timeLabel}`
-        : d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
-      copy.push({
-        time: bucketTime,
-        timeLabel,
-        fullDate,
-        open: roundedPrice,
-        high: roundedPrice,
-        low: roundedPrice,
+      if (tfSec <= 86400 && bucketTime > last.time) {
+        const d = new Date(bucketTime * 1000);
+        const isIntraday = tfSec < 86400;
+        const timeLabel = isIntraday
+          ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
+          : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+        const fullDate = isIntraday
+          ? `${d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} ${timeLabel}`
+          : d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+        copy.push({
+          time: bucketTime,
+          timeLabel,
+          fullDate,
+          open: roundedPrice,
+          high: roundedPrice,
+          low: roundedPrice,
+          close: roundedPrice,
+          volume: 0,
+        });
+        return enrichCandlesWithIndicators(copy, tfSec);
+      }
+
+      if (
+        last.close === roundedPrice &&
+        last.high >= roundedPrice &&
+        last.low <= roundedPrice
+      ) {
+        return rawCandles;
+      }
+
+      copy[lastIdx] = {
+        ...last,
         close: roundedPrice,
-        volume: 0,
-      });
+        high: Number(Math.max(last.high, roundedPrice).toFixed(dec)),
+        low: Number(Math.min(last.low, roundedPrice).toFixed(dec)),
+      };
       return enrichCandlesWithIndicators(copy, tfSec);
-    }
-
-    if (
-      last.close === roundedPrice &&
-      last.high >= roundedPrice &&
-      last.low <= roundedPrice
-    ) {
-      return rawCandles;
-    }
-
-    copy[lastIdx] = {
-      ...last,
-      close: roundedPrice,
-      high: Number(Math.max(last.high, roundedPrice).toFixed(dec)),
-      low: Number(Math.min(last.low, roundedPrice).toFixed(dec)),
-    };
-    return enrichCandlesWithIndicators(copy, tfSec);
-  }, []);
+    },
+    []
+  );
 
   // Hydrate Pro Radar OHLCV bars directly from real-time TradingView WebSocket + periodic re-sync
   useEffect(() => {
@@ -2836,9 +2860,10 @@ Summary: ${sig.summary}`;
     setHasRealHistoryCandles(false);
     setCandlesProvider('loading');
 
-    const loadHistory = (forceSync = false) => {
-      fetch(
-        `/api/stocks/history?ticker=${encodeURIComponent(selectedStock.ticker)}&timeframe=${encodeURIComponent(timeframe)}${forceSync ? '&force=1' : ''}`
+    const loadHistory = (forceSync = false): Promise<void> => {
+      return fetch(
+        `/api/stocks/history?ticker=${encodeURIComponent(selectedStock.ticker)}&timeframe=${encodeURIComponent(timeframe)}${forceSync ? `&force=1&_t=${Date.now()}` : ''}`,
+        { cache: forceSync ? 'no-store' : 'default' }
       )
         .then((r) => (r.ok ? r.json() : null))
         .then((data) => {
@@ -2848,7 +2873,7 @@ Summary: ${sig.summary}`;
             const liveRef = currentTvPriceRef.current;
             const aligned =
               liveRef.ticker === selectedStock.ticker && liveRef.price > 0
-                ? applyLivePriceToCandleArray(enriched, liveRef.price, timeframe)
+                ? applyLivePriceToCandleArray(enriched, liveRef.price, timeframe, selectedStock.ticker)
                 : enriched;
             setLiveCandles(aligned);
             setHasRealHistoryCandles(true);
@@ -2858,6 +2883,7 @@ Summary: ${sig.summary}`;
         .catch(() => {});
     };
 
+    refreshActiveCandlesRef.current = () => loadHistory(true);
     loadHistory(true);
 
     const refreshInterval =
@@ -2867,6 +2893,7 @@ Summary: ${sig.summary}`;
 
     return () => {
       active = false;
+      refreshActiveCandlesRef.current = null;
       if (refreshInterval) clearInterval(refreshInterval);
     };
   }, [selectedStock.ticker, timeframe, activeStockSession.isOpen, isLiveStreaming, applyLivePriceToCandleArray]);
@@ -2877,12 +2904,13 @@ Summary: ${sig.summary}`;
     setHtfCandlesMap({});
     const framesToFetch = ['15m', '1H', '4H', '1D'];
 
-    const loadHtfCandles = (forceSync = false) => {
-      Promise.all(
+    const loadHtfCandles = (forceSync = false): Promise<void> => {
+      return Promise.all(
         framesToFetch.map(async (tfKey) => {
           try {
             const res = await fetch(
-              `/api/stocks/history?ticker=${encodeURIComponent(selectedStock.ticker)}&timeframe=${encodeURIComponent(tfKey)}${forceSync ? '&force=1' : ''}`
+              `/api/stocks/history?ticker=${encodeURIComponent(selectedStock.ticker)}&timeframe=${encodeURIComponent(tfKey)}${forceSync ? `&force=1&_t=${Date.now()}` : ''}`,
+              { cache: forceSync ? 'no-store' : 'default' }
             );
             if (!res.ok) return [tfKey, null] as const;
             const json = await res.json();
@@ -2891,7 +2919,7 @@ Summary: ${sig.summary}`;
               const liveRef = currentTvPriceRef.current;
               const aligned =
                 liveRef.ticker === selectedStock.ticker && liveRef.price > 0
-                  ? applyLivePriceToCandleArray(enriched, liveRef.price, tfKey)
+                  ? applyLivePriceToCandleArray(enriched, liveRef.price, tfKey, selectedStock.ticker)
                   : enriched;
               return [tfKey, aligned] as const;
             }
@@ -2912,6 +2940,7 @@ Summary: ${sig.summary}`;
       });
     };
 
+    refreshHtfCandlesRef.current = () => loadHtfCandles(true);
     loadHtfCandles(true);
     const htfTimer =
       activeStockSession.isOpen && isLiveStreaming
@@ -2920,9 +2949,34 @@ Summary: ${sig.summary}`;
 
     return () => {
       active = false;
+      refreshHtfCandlesRef.current = null;
       if (htfTimer) clearInterval(htfTimer);
     };
   }, [selectedStock.ticker, activeStockSession.isOpen, isLiveStreaming, applyLivePriceToCandleArray]);
+
+  const handleManualSync = useCallback(async () => {
+    if (isSyncingQuotes) return;
+    setIsSyncingQuotes(true);
+    setSyncStatusLabel('syncing');
+    if (syncTimerRef.current) {
+      clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = null;
+    }
+    try {
+      await Promise.allSettled([
+        forceRefreshTradingViewQuotes(selectedStock.ticker),
+        refreshActiveCandlesRef.current ? refreshActiveCandlesRef.current() : Promise.resolve(),
+        refreshHtfCandlesRef.current ? refreshHtfCandlesRef.current() : Promise.resolve(),
+      ]);
+      setSyncStatusLabel('synced');
+      syncTimerRef.current = setTimeout(() => {
+        setSyncStatusLabel('idle');
+        syncTimerRef.current = null;
+      }, 1800);
+    } finally {
+      setIsSyncingQuotes(false);
+    }
+  }, [isSyncingQuotes, selectedStock.ticker]);
 
   // Sync Pro Radar active candle & HTF bars cleanly to every real-time TradingView tick
   useEffect(() => {
@@ -2963,12 +3017,12 @@ Summary: ${sig.summary}`;
           }
         } catch {}
 
-        setLiveCandles((prevCandles) => applyLivePriceToCandleArray(prevCandles, tvPrice, timeframe));
+        setLiveCandles((prevCandles) => applyLivePriceToCandleArray(prevCandles, tvPrice, timeframe, selectedStock.ticker));
         setHtfCandlesMap((prevMap) => {
           if (!prevMap || Object.keys(prevMap).length === 0) return prevMap;
           const updatedMap: Record<string, Candle[]> = {};
           for (const [tfKey, bars] of Object.entries(prevMap)) {
-            updatedMap[tfKey] = applyLivePriceToCandleArray(bars, tvPrice, tfKey);
+            updatedMap[tfKey] = applyLivePriceToCandleArray(bars, tvPrice, tfKey, selectedStock.ticker);
           }
           return updatedMap;
         });
@@ -2977,7 +3031,7 @@ Summary: ${sig.summary}`;
       }
     } else {
       lastTvPriceRef.current = { ticker: selectedStock.ticker, price: tvPrice };
-      setLiveCandles((prevCandles) => applyLivePriceToCandleArray(prevCandles, tvPrice, timeframe));
+      setLiveCandles((prevCandles) => applyLivePriceToCandleArray(prevCandles, tvPrice, timeframe, selectedStock.ticker));
     }
   }, [currentTvQuote?.price, currentTvQuote?.time, selectedStock.ticker, timeframe, isLiveStreaming, activeStockSession.isOpen, applyLivePriceToCandleArray]);
 
@@ -3109,12 +3163,12 @@ Summary: ${sig.summary}`;
         }, 40);
       } else if (key === 'R') {
         e.preventDefault();
-        forceRefreshTradingViewQuotes();
+        handleManualSync();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [currentDisplayPrice, selectedStock.currentPrice]);
+  }, [currentDisplayPrice, selectedStock.currentPrice, handleManualSync]);
 
   const formatTickerPriceVal = (p: number, tickerStr: string, marketStr: StockProfile['market']) => {
     if (marketStr === 'FOREX') {
@@ -4539,12 +4593,21 @@ Summary: ${sig.summary}`;
                   </span>
                   <button
                     type="button"
-                    onClick={() => forceRefreshTradingViewQuotes()}
-                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#0c1628] hover:bg-[#13223d] border border-[#1d3152] text-[9px] font-mono text-slate-300 hover:text-[#0df2c9] transition-colors cursor-pointer"
-                    title="Force immediate TradingView quote sync (Shift+R)"
+                    onClick={handleManualSync}
+                    disabled={isSyncingQuotes}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[9px] font-mono transition-colors cursor-pointer ${
+                      syncStatusLabel === 'synced'
+                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                        : isSyncingQuotes
+                        ? 'bg-[#13223d] border-[#0df2c9]/50 text-[#0df2c9]'
+                        : 'bg-[#0c1628] hover:bg-[#13223d] border-[#1d3152] text-slate-300 hover:text-[#0df2c9]'
+                    }`}
+                    title="Force immediate TradingView quote & candle sync (Shift+R)"
                   >
-                    <RefreshCw className="w-2.5 h-2.5" />
-                    <span>Sync</span>
+                    <RefreshCw className={`w-2.5 h-2.5 ${isSyncingQuotes ? 'animate-spin text-[#0df2c9]' : ''}`} />
+                    <span>
+                      {isSyncingQuotes ? 'Syncing...' : syncStatusLabel === 'synced' ? 'Synced' : 'Sync'}
+                    </span>
                   </button>
                 </div>
                 <div className="flex items-baseline gap-3 mt-1">
