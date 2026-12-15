@@ -26,9 +26,36 @@ service cloud.firestore {
         && (!('watchlist' in cfg) || (cfg.watchlist is list && cfg.watchlist.size() <= 20));
     }
 
+    function isValidGoldScalperParams(p) {
+      return p is map
+        && p.keys().hasOnly([
+          'goldSymbol', 'fastEMA', 'slowEMA', 'rsiPeriod', 'buyRSI', 'sellRSI',
+          'atrPeriod', 'stopLossATR', 'takeProfitATR', 'basketProfitPercent',
+          'requireAllTradesProfitable', 'useTrailingStop', 'trailingATR',
+          'useBreakEven', 'breakEvenTriggerR', 'riskPercent', 'portfolioRiskCapPercent',
+          'maxDailyLossPercent', 'maxTotalPositions', 'maxPositionsPerSymbol',
+          'maxEntriesPerSignal', 'maxSpreadPoints', 'cooldownSeconds', 'sessionMode',
+          'entryMode', 'useNewsGuard', 'cycleLockUntilFlat', 'basketCloseMode',
+          'instantAllGreenMinDollars', 'minAdxTrend', 'requireHtfTrend',
+          'maxConsecutiveLosses', 'circuitBreakerMinutes', 'commissionPerLotDollars',
+          'slippagePoints', 'lotSizingMode', 'baseLotSize', 'profitStepDollars',
+          'maxLotSize', 'basketProfitPerLotDollars', 'useBasketTrailing',
+          'basketTrailKeepPercent', 'maxEmaExtensionATR', 'maxCycleHoldMinutes',
+          'closeOnHtfFlip', 'magicNumber'
+        ])
+        && (!('goldSymbol' in p) || (p.goldSymbol is string && p.goldSymbol.size() > 0 && p.goldSymbol.size() <= 16))
+        && (!('fastEMA' in p) || (p.fastEMA is number && p.fastEMA >= 1 && p.fastEMA <= 100))
+        && (!('slowEMA' in p) || (p.slowEMA is number && p.slowEMA >= 2 && p.slowEMA <= 300))
+        && (!('magicNumber' in p) || (p.magicNumber is number && p.magicNumber >= 0 && p.magicNumber <= 99999999));
+    }
+
     function isValidTradingState(data, userId) {
       return data.keys().hasAll(['uid', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'paperBalance', 'paperPositions', 'closedTrades', 'trackedSignals', 'customBots', 'pineScripts', 'chartDrawings', 'pineBridgeConfig', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'paperBalance', 'paperPositions', 'closedTrades', 'trackedSignals',
+          'customBots', 'pineScripts', 'chartDrawings', 'pineBridgeConfig',
+          'goldScalperParams', 'goldScalperTrades', 'goldScalperPositions', 'updatedAt'
+        ])
         && data.uid is string
         && data.uid.size() > 0
         && data.uid.size() <= 128
@@ -43,7 +70,10 @@ service cloud.firestore {
         && (!('customBots' in data) || (data.customBots is list && data.customBots.size() <= 40))
         && (!('pineScripts' in data) || (data.pineScripts is list && data.pineScripts.size() <= 30))
         && (!('chartDrawings' in data) || (data.chartDrawings is list && data.chartDrawings.size() <= 120))
-        && (!('pineBridgeConfig' in data) || isValidPineBridgeConfig(data.pineBridgeConfig));
+        && (!('pineBridgeConfig' in data) || isValidPineBridgeConfig(data.pineBridgeConfig))
+        && (!('goldScalperParams' in data) || isValidGoldScalperParams(data.goldScalperParams))
+        && (!('goldScalperTrades' in data) || (data.goldScalperTrades is list && data.goldScalperTrades.size() <= 150))
+        && (!('goldScalperPositions' in data) || (data.goldScalperPositions is list && data.goldScalperPositions.size() <= 30));
     }
 
     // Test collection for initial connectivity validation

@@ -37,6 +37,7 @@ import {
   calculateGoldLotSize,
   evaluateGoldPositionTick,
   runGoldHistoricalBacktest,
+  optimizeGoldStrategyParams,
   type GoldOhlcBar,
   type GoldPosition,
 } from '../src/utils/goldScalperEngine.ts';
@@ -1139,6 +1140,210 @@ test('goldScalperEngine enforces Cycle Lock, Instant All-Green USD close, ADX ch
     htfAlignment: 'BULLISH',
   });
   assert.equal(waitCross.blockedBy, 'NO_CROSSOVER');
+});
+
+test('goldScalperEngine starts at 0.01 lot and steps +0.01 as profit grows while respecting risk caps', () => {
+  // Profit = $0 -> starts at 0.01 base lot, needs $25 for next +0.01 step
+  const step0 = calculateGoldLotSize({
+    equity: 1000,
+    riskPercent: 0.5,
+    portfolioRiskCapPercent: 5,
+    openRiskDollars: 0,
+    stopDistDollars: 4,
+    lotSizingMode: 'PROFIT_STEP_001',
+    baseLotSize: 0.01,
+    profitStepDollars: 25,
+    realizedProfitDollars: 0,
+    maxLot: 1.0,
+  });
+  assert.equal(step0.lot, 0.01);
+  assert.equal(step0.nextStepProfitRemaining, 25);
+
+  // Profit = $25 -> increases to 0.02 lot
+  const step1 = calculateGoldLotSize({
+    equity: 1025,
+    riskPercent: 0.5,
+    portfolioRiskCapPercent: 5,
+    openRiskDollars: 0,
+    stopDistDollars: 4,
+    lotSizingMode: 'PROFIT_STEP_001',
+    baseLotSize: 0.01,
+    profitStepDollars: 25,
+    realizedProfitDollars: 25,
+    maxLot: 1.0,
+  });
+  assert.equal(step1.lot, 0.02);
+  assert.equal(step1.nextStepProfitRemaining, 25);
+
+  // Profit = $60 -> 2 completed steps => 0.03 lot, $15 away from 0.04
+  const step2 = calculateGoldLotSize({
+    equity: 1060,
+    riskPercent: 0.5,
+    portfolioRiskCapPercent: 5,
+    openRiskDollars: 0,
+    stopDistDollars: 4,
+    lotSizingMode: 'PROFIT_STEP_001',
+    baseLotSize: 0.01,
+    profitStepDollars: 25,
+    realizedProfitDollars: 60,
+    maxLot: 1.0,
+  });
+  assert.equal(step2.lot, 0.03);
+  assert.equal(step2.nextStepProfitRemaining, 15);
+
+  // Respects maxLot ceiling even at high realized profits
+  const cappedMax = calculateGoldLotSize({
+    equity: 5000,
+    riskPercent: 0.5,
+    portfolioRiskCapPercent: 10,
+    openRiskDollars: 0,
+    stopDistDollars: 4,
+    lotSizingMode: 'PROFIT_STEP_001',
+    baseLotSize: 0.01,
+    profitStepDollars: 25,
+    realizedProfitDollars: 500,
+    maxLot: 0.15,
+  });
+  assert.equal(cappedMax.lot, 0.15);
+
+  // Respects portfolio remaining risk budget if nearly exhausted
+  const cappedRisk = calculateGoldLotSize({
+    equity: 1000,
+    riskPercent: 0.5,
+    portfolioRiskCapPercent: 5, // $50 max open risk
+    openRiskDollars: 48,        // only $2 remaining (< $4 loss for 0.01 lot)
+    stopDistDollars: 4,
+    lotSizingMode: 'PROFIT_STEP_001',
+    baseLotSize: 0.01,
+    profitStepDollars: 25,
+    realizedProfitDollars: 100,
+    maxLot: 1.0,
+  });
+  assert.equal(cappedRisk.lot, 0);
+});
+
+test('goldScalperEngine supports lot-scaled commission-aware target, high-water basket trailing, anti-chase EMA guard, cycle escapes, and optimizer', () => {
+  const mkPos = (ticket: number, volume: number, profit: number, type: 'BUY' | 'SELL' = 'BUY'): GoldPosition => ({
+    ticket,
+    symbol: 'XAUUSD',
+    type,
+    volume,
+    openPrice: 3650,
+    currentPrice: 3652,
+    sl: 3645,
+    tp: 3660,
+    trailingSl: 3645,
+    profit,
+    openTime: '14:00:00',
+  });
+
+  // 1. Lot-scaled target + commission check: 4 x 0.10 = 0.40 lots -> $10.00 net target; $0.50 gross on 0.10 lot is -$0.10 net after $0.60 fee
+  const feeCheck = evaluateBasketClose(
+    [mkPos(1, 0.1, 4.0), mkPos(2, 0.1, 4.0), mkPos(3, 0.1, 4.0), mkPos(4, 0.1, 0.5)],
+    10000,
+    { ...DEFAULT_GOLD_STRATEGY_PARAMS, basketProfitPerLotDollars: 25, commissionPerLotDollars: 6, instantAllGreenMinDollars: 2 }
+  );
+  assert.equal(feeCheck.targetDollars, 10);
+  assert.equal(feeCheck.estimatedCommission, 2.4);
+  assert.equal(feeCheck.allGreen, false);
+  assert.equal(feeCheck.shouldClose, false);
+
+  // 2. High-water basket profit trailing: arms at $2.00 net, holds at $5.00 peak (floor $3.75), closes on pullback to $3.70 net
+  const microParams = {
+    ...DEFAULT_GOLD_STRATEGY_PARAMS,
+    basketProfitPerLotDollars: 25,
+    commissionPerLotDollars: 6,
+    instantAllGreenMinDollars: 2.0,
+    useBasketTrailing: true,
+    basketTrailKeepPercent: 75,
+  };
+  // 4 x 0.01 = 0.04 lots ($0.24 total fee). Peak gross $5.24 = $5.00 net -> floor $3.75
+  const surgeHold = evaluateBasketClose(
+    [mkPos(1, 0.01, 1.31), mkPos(2, 0.01, 1.31), mkPos(3, 0.01, 1.31), mkPos(4, 0.01, 1.31)],
+    10000,
+    microParams,
+    { peakNetProfit: 2.2, cycleAgeMinutes: 2, htfAlignment: 'BULLISH' }
+  );
+  assert.equal(surgeHold.shouldClose, false);
+  assert.equal(surgeHold.trailArmed, true);
+  assert.equal(surgeHold.peakNetProfit, 5);
+  assert.equal(surgeHold.trailFloorDollars, 3.75);
+
+  const pullbackLock = evaluateBasketClose(
+    [mkPos(1, 0.01, 0.98), mkPos(2, 0.01, 0.98), mkPos(3, 0.01, 0.98), mkPos(4, 0.01, 0.98)], // $3.92 - $0.24 = $3.68 <= $3.75
+    10000,
+    microParams,
+    { peakNetProfit: 5.0, cycleAgeMinutes: 3, htfAlignment: 'BULLISH' }
+  );
+  assert.equal(pullbackLock.shouldClose, true);
+  assert.ok(pullbackLock.reason.includes('Trail Locked'));
+
+  // 3. Stagnant-cycle time exit & M5 trend-flip escape
+  const timeoutExit = evaluateBasketClose(
+    [mkPos(1, 0.01, -0.5), mkPos(2, 0.01, -0.5)],
+    10000,
+    { ...microParams, maxCycleHoldMinutes: 20 },
+    { peakNetProfit: 0, cycleAgeMinutes: 21, htfAlignment: 'BULLISH' }
+  );
+  assert.equal(timeoutExit.shouldClose, true);
+  assert.ok(timeoutExit.reason.includes('Timeout'));
+
+  const flipEscape = evaluateBasketClose(
+    [mkPos(1, 0.01, 0.35), mkPos(2, 0.01, 0.35)], // +$0.58 net > 0 while M5 flipped BEARISH
+    10000,
+    { ...microParams, closeOnHtfFlip: true },
+    { peakNetProfit: 0, cycleAgeMinutes: 2, htfAlignment: 'BEARISH' }
+  );
+  assert.equal(flipEscape.shouldClose, true);
+  assert.ok(flipEscape.reason.includes('Trend-Flip'));
+
+  // 4. Anti-Chase EMA extension guard blocks extended continuation entries
+  const extendedEval = evaluateGoldEntrySignal({
+    indicators: {
+      fastEmaNow: 3650,
+      fastEmaPrev: 3649,
+      slowEmaNow: 3646,
+      slowEmaPrev: 3645.5,
+      rsiNow: 60,
+      rsiPrev: 58,
+      atrNow: 2.0,
+      adxNow: 26,
+      currentPrice: 3654.0, // 2.0x ATR above EMA8 (> 1.4x limit)
+      crossover: 'NONE',
+      alignment: 'BULLISH',
+      barsCount: 60,
+      source: 'OHLCV',
+    },
+    params: { ...DEFAULT_GOLD_STRATEGY_PARAMS, maxEmaExtensionATR: 1.4 },
+    isMarketOpen: true,
+    spreadPoints: 20,
+    secondsSinceLastEntry: 30,
+    openPositionsCount: 0,
+    openRiskDollars: 0,
+    accountEquity: 10000,
+    dailyNetPnl: 0,
+    utcHour: 14,
+    htfAlignment: 'BULLISH',
+  });
+  assert.equal(extendedEval.blockedBy, 'EMA_EXTENDED');
+
+  // 5. 1-Click Strategy Auto-Tuner finds valid optimized parameters across bars
+  const optBars: GoldOhlcBar[] = [];
+  let px = 3650;
+  for (let i = 0; i < 110; i++) {
+    const delta = i < 30 ? -1.0 : i < 70 ? 2.2 : -1.9;
+    optBars.push({
+      open: px,
+      high: Math.max(px, px + delta) + 1.0,
+      low: Math.min(px, px + delta) - 1.0,
+      close: px + delta,
+      timeLabel: `Opt-${i}`,
+    });
+    px += delta;
+  }
+  const opt = optimizeGoldStrategyParams(optBars, DEFAULT_GOLD_STRATEGY_PARAMS, 10000);
+  assert.ok(opt.testedCount >= 70);
+  assert.ok(Number.isFinite(opt.bestResult.profitFactor));
 });
 
 

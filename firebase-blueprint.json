@@ -38,6 +38,9 @@
         "pineScripts": { "type": "array" },
         "chartDrawings": { "type": "array" },
         "pineBridgeConfig": { "type": "object" },
+        "goldScalperParams": { "type": "object" },
+        "goldScalperTrades": { "type": "array" },
+        "goldScalperPositions": { "type": "array" },
         "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["uid", "updatedAt"]

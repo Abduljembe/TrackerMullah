@@ -65,6 +65,64 @@
   box-shadow: 0 0 25px -5px rgba(99, 102, 241, 0.15);
 }
 
+/* Jarvis Holographic Bot HUD utilities */
+@keyframes jarvis-spin-slow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes jarvis-spin-reverse {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes jarvis-wave-pulse {
+  0%, 100% {
+    transform: scaleY(0.35);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+.jarvis-spin-slow {
+  animation: jarvis-spin-slow 24s linear infinite;
+}
+
+.jarvis-spin-reverse {
+  animation: jarvis-spin-reverse 18s linear infinite;
+}
+
+.jarvis-hud-panel {
+  background: linear-gradient(180deg, rgba(6, 20, 42, 0.94) 0%, rgba(3, 10, 22, 0.98) 100%);
+  border: 1px solid rgba(0, 212, 255, 0.34);
+  box-shadow:
+    inset 0 0 24px rgba(0, 195, 255, 0.08),
+    0 0 28px -12px rgba(0, 212, 255, 0.22);
+}
+
+.jarvis-chamfer {
+  clip-path: polygon(10px 0, calc(100% - 10px) 0, 100% 50%, calc(100% - 10px) 100%, 10px 100%, 0 50%);
+}
+
+.jarvis-scanline-bg {
+  background-image:
+    radial-gradient(circle at 50% 45%, rgba(0, 212, 255, 0.16) 0%, rgba(4, 15, 34, 0.4) 48%, rgba(2, 8, 18, 0.95) 100%),
+    linear-gradient(to right, rgba(0, 212, 255, 0.06) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(0, 212, 255, 0.06) 1px, transparent 1px);
+  background-size: 100% 100%, 28px 28px, 28px 28px;
+}
+
 @media print {
   aside,
   header,

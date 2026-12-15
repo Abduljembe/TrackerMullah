@@ -36,6 +36,8 @@ import {
   fetchServerDerivCandlesOnDemand,
   startServerDerivWebSocketStream,
 } from './server/services/derivFeedService.ts';
+import { GoldScalperServerDaemon } from './server/services/goldDaemonService.ts';
+import { buildGoldOrderLevels } from './src/utils/goldScalperEngine.ts';
 
 dotenv.config();
 
@@ -3411,6 +3413,247 @@ app.get('/api/ea/daemon-status', (_req, res) => {
     closedTrades: daemonClosedTrades.slice(0, 30),
     dailyStats: botState.dailyStats,
     signalLeaderboardSummary: serverSignalGrader.getLeaderboard().summary,
+  });
+});
+
+// ============================================================================
+// 24/7 GOLD SCALPER SERVER DAEMON & SUB-SECOND XAU/USD STREAM
+// ============================================================================
+let cachedGoldNewsPause: { paused: boolean; title?: string; updatedAt: number } = {
+  paused: false,
+  updatedAt: 0,
+};
+
+const goldSseClients = new Set<express.Response>();
+
+function broadcastGoldTickToSse(payload: { price: number; bid: number; ask: number; spreadPoints: number; source: string }) {
+  if (goldSseClients.size === 0) return;
+  const msg = `data: ${JSON.stringify({ ...payload, time: new Date().toISOString() })}\n\n`;
+  for (const client of goldSseClients) {
+    try {
+      client.write(msg);
+    } catch {
+      goldSseClients.delete(client);
+    }
+  }
+}
+
+const goldScalperDaemon = new GoldScalperServerDaemon({
+  getLiveGoldQuote: async () => {
+    const quotes = Object.keys(tvQuotesCache).length > 0 ? tvQuotesCache : await fetchLiveTradingViewQuotes();
+    const q = quotes['OANDA:XAUUSD'] || quotes['XAUUSD'] || quotes['XAU/USD'];
+    if (!q || !(q.price > 0)) return null;
+    const bid = typeof q.bid === 'number' && q.bid > 0 ? q.bid : q.price - 0.1;
+    const ask = typeof q.ask === 'number' && q.ask >= bid ? q.ask : q.price + 0.1;
+    return { bid, ask, price: q.price, isFallback: Boolean(q.isFallback) };
+  },
+  getGoldOhlcvBars: async (timeframe) => {
+    const res = await fetchServerOhlcvHistory('XAU/USD', timeframe, false);
+    const arr = Array.isArray(res?.candles) ? res.candles : [];
+    return arr
+      .map((c: any) => ({
+        time: typeof c.time === 'number' ? c.time : undefined,
+        timeLabel: typeof c.timeLabel === 'string' ? c.timeLabel : undefined,
+        open: Number(c.open),
+        high: Number(c.high),
+        low: Number(c.low),
+        close: Number(c.close),
+        volume: Number(c.volume || 0),
+      }))
+      .filter((b: any) => Number.isFinite(b.close) && b.close > 0);
+  },
+  isGoldMarketOpen: () => isServerMarketOpen('XAUUSD'),
+  isHighNewsPause: () => {
+    const now = Date.now();
+    if (now - cachedGoldNewsPause.updatedAt > 60_000) {
+      cachedGoldNewsPause.updatedAt = now;
+      getServerNewsHazardForSymbol('XAUUSD', 30)
+        .then((hz) => {
+          cachedGoldNewsPause = {
+            paused: hz.isHazardWindow && hz.severity === 'HIGH_PAUSE',
+            title: hz.title,
+            updatedAt: Date.now(),
+          };
+        })
+        .catch(() => {});
+    }
+    return { paused: cachedGoldNewsPause.paused, title: cachedGoldNewsPause.title };
+  },
+  getLastMt5ContactTime: () => lastMt5ContactTime,
+  getRealMt5Positions: () => realMt5Positions,
+  enqueueMt5Order: (order) => {
+    mt5QueuedOrders.push(order);
+  },
+  onClosedTrade: (trade, brokerLabel) => {
+    daemonClosedTrades.unshift({
+      id: trade.id,
+      ticket: trade.ticket,
+      symbol: trade.symbol,
+      type: trade.type,
+      lots: trade.volume,
+      openPrice: trade.openPrice,
+      closePrice: trade.closePrice,
+      pnl: trade.profit,
+      reason: trade.profit >= 0 ? 'TP_HIT' : 'SL_HIT',
+      closedAt: new Date().toISOString(),
+    });
+    if (daemonClosedTrades.length > 100) daemonClosedTrades.length = 100;
+
+    if (daemonAlertsConfig.telegramToken || daemonAlertsConfig.discordWebhook) {
+      dispatchAllowedExternalAlert({
+        ...daemonAlertsConfig,
+        message: `*GOLD SCALPER (${brokerLabel}) ${trade.exitReason}*\nXAUUSD ${trade.type} ${trade.volume.toFixed(2)} lots\nClose: \`$${trade.closePrice.toFixed(3)}\` | Net: *${trade.profit >= 0 ? '+' : ''}$${trade.profit.toFixed(2)}*`,
+      }).catch(() => {});
+    }
+    sendWebPushToAll({
+      title: `Gold Scalper ${trade.exitReason} (${brokerLabel})`,
+      body: `${trade.type} ${trade.volume.toFixed(2)} lots closed @ $${trade.closePrice.toFixed(3)} (${trade.profit >= 0 ? '+' : ''}$${trade.profit.toFixed(2)})`,
+      tag: `gold-daemon-${trade.ticket}`,
+    }).catch(() => {});
+  },
+  onLiveGoldTick: (bid, ask) => {
+    const mid = Number(((bid + ask) / 2).toFixed(3));
+    const prev = tvQuotesCache['OANDA:XAUUSD'] || tvQuotesCache['XAUUSD'];
+    if (prev) {
+      const updated: TradingViewQuote = {
+        ...prev,
+        symbol: 'OANDA:XAUUSD',
+        price: mid,
+        bid,
+        ask,
+        time: new Date().toISOString(),
+        isFallback: false,
+      };
+      applyTvQuoteAliases(tvQuotesCache, 'OANDA:XAUUSD', updated);
+      queueTvQuoteForSse('OANDA:XAUUSD', updated);
+      broadcastTvQuotesToSse();
+    }
+    const spreadPts = Math.max(1, Math.round((ask - bid) * 100));
+    broadcastGoldTickToSse({ price: mid, bid, ask, spreadPoints: spreadPts, source: 'OANDA_STREAM' });
+  },
+});
+
+app.get('/api/gold/stream', async (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.setTimeout?.(0);
+  res.flushHeaders?.();
+
+  const sendCurrentSnapshot = async () => {
+    const q = tvQuotesCache['OANDA:XAUUSD'] || tvQuotesCache['XAUUSD'] || (await fetchLiveTradingViewQuotes())['OANDA:XAUUSD'];
+    if (q && q.price > 0) {
+      const bid = typeof q.bid === 'number' && q.bid > 0 ? q.bid : q.price - 0.1;
+      const ask = typeof q.ask === 'number' && q.ask >= bid ? q.ask : q.price + 0.1;
+      res.write(`data: ${JSON.stringify({
+        price: Number(q.price.toFixed(3)),
+        bid: Number(bid.toFixed(3)),
+        ask: Number(ask.toFixed(3)),
+        spreadPoints: Math.max(1, Math.round((ask - bid) * 100)),
+        source: q.isFallback ? 'FALLBACK' : 'LIVE_FEED',
+        time: q.time || new Date().toISOString(),
+      })}\n\n`);
+    }
+  };
+
+  if (process.env.VERCEL) {
+    await sendCurrentSnapshot().catch(() => {});
+    res.end();
+    return;
+  }
+
+  goldSseClients.add(res);
+  await sendCurrentSnapshot().catch(() => {});
+  const pulseTimer = setInterval(() => {
+    const q = tvQuotesCache['OANDA:XAUUSD'] || tvQuotesCache['XAUUSD'];
+    if (q && q.price > 0) {
+      const bid = typeof q.bid === 'number' && q.bid > 0 ? q.bid : q.price - 0.1;
+      const ask = typeof q.ask === 'number' && q.ask >= bid ? q.ask : q.price + 0.1;
+      try {
+        res.write(`data: ${JSON.stringify({
+          price: Number(q.price.toFixed(3)),
+          bid: Number(bid.toFixed(3)),
+          ask: Number(ask.toFixed(3)),
+          spreadPoints: Math.max(1, Math.round((ask - bid) * 100)),
+          source: tvWsConnected ? 'TV_WS' : 'LIVE_FEED',
+          time: new Date().toISOString(),
+        })}\n\n`);
+      } catch {}
+    } else {
+      try { res.write(': keepalive\n\n'); } catch {}
+    }
+  }, 500);
+
+  req.on('close', () => {
+    clearInterval(pulseTimer);
+    goldSseClients.delete(res);
+  });
+});
+
+app.get('/api/ea/gold-daemon/status', (_req, res) => {
+  return res.json(goldScalperDaemon.getStatusSnapshot());
+});
+
+app.post('/api/ea/gold-daemon/config', requireApiAuth, (req, res) => {
+  const { action, params } = req.body || {};
+  const allowedAction =
+    action === 'START' || action === 'STOP' || action === 'CLOSE_ALL' || action === 'RESET_BREAKER'
+      ? action
+      : undefined;
+  const snapshot = goldScalperDaemon.configure({ action: allowedAction, params });
+  return res.json(snapshot);
+});
+
+app.post('/api/ea/gold-daemon/order', requireApiAuth, async (req, res) => {
+  const { type, lots, sl, tp } = req.body || {};
+  const side = String(type || '').toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
+  const safeLots = Math.max(0.01, Math.min(10, Number(lots) || 0.01));
+  let resolvedSl = Number(sl) > 0 && Number.isFinite(Number(sl)) ? Number(sl) : 0;
+  let resolvedTp = Number(tp) > 0 && Number.isFinite(Number(tp)) ? Number(tp) : 0;
+
+  if (resolvedSl === 0 || resolvedTp === 0) {
+    const q = tvQuotesCache['OANDA:XAUUSD'] || tvQuotesCache['XAUUSD'];
+    const p = q?.price || 3620;
+    const bid = q?.bid || p - 0.1;
+    const ask = q?.ask || p + 0.1;
+    const lvl = buildGoldOrderLevels({
+      type: side,
+      bid,
+      ask,
+      atr: q?.atr || 3.5,
+      stopLossATR: 1.5,
+      takeProfitATR: 2.0,
+      decimals: 3,
+    });
+    if (resolvedSl === 0) resolvedSl = lvl.sl;
+    if (resolvedTp === 0) resolvedTp = lvl.tp;
+  }
+
+  const execRes = await goldScalperDaemon.executeOrder({
+    type: side,
+    lots: safeLots,
+    sl: resolvedSl,
+    tp: resolvedTp,
+    reason: 'MANUAL_TERMINAL',
+  });
+  return res.status(execRes.success ? 200 : 400).json({
+    ...execRes,
+    snapshot: goldScalperDaemon.getStatusSnapshot(),
+  });
+});
+
+app.post('/api/ea/gold-daemon/close', requireApiAuth, async (req, res) => {
+  const { ticket, reason } = req.body || {};
+  const target = ticket === 'ALL' || !ticket ? 'ALL' : Number(ticket);
+  if (target !== 'ALL' && (!Number.isFinite(target) || target <= 0)) {
+    return res.status(400).json({ success: false, error: 'Valid numeric ticket or ALL required' });
+  }
+  const result = await goldScalperDaemon.closePositions(target, typeof reason === 'string' ? reason : 'MANUAL_CLOSE');
+  return res.json({
+    success: true,
+    ...result,
+    snapshot: goldScalperDaemon.getStatusSnapshot(),
   });
 });
 
@@ -9110,6 +9353,7 @@ async function startServer() {
   if (!process.env.VERCEL) {
     startTradingViewWebSocketStream();
     startDerivServerStreamBridge();
+    goldScalperDaemon.startBackgroundLoops();
     fetchLiveTradingViewQuotes(true)
       .then((initialQuotes) => {
         if (initialQuotes && Object.keys(initialQuotes).length > 0) {

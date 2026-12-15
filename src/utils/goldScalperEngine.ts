@@ -50,6 +50,17 @@ export interface GoldStrategyParams {
   maxConsecutiveLosses: number;
   circuitBreakerMinutes: number;
   commissionPerLotDollars: number;
+  slippagePoints: number;
+  lotSizingMode: 'PROFIT_STEP_001' | 'RISK_PERCENT';
+  baseLotSize: number;
+  profitStepDollars: number;
+  maxLotSize: number;
+  basketProfitPerLotDollars: number;
+  useBasketTrailing: boolean;
+  basketTrailKeepPercent: number;
+  maxEmaExtensionATR: number;
+  maxCycleHoldMinutes: number;
+  closeOnHtfFlip: boolean;
   magicNumber: number;
 }
 
@@ -62,13 +73,13 @@ export const DEFAULT_GOLD_STRATEGY_PARAMS: GoldStrategyParams = {
   sellRSI: 46.0,
   atrPeriod: 14,
   stopLossATR: 1.5,
-  takeProfitATR: 3.0,
+  takeProfitATR: 2.0,
   basketProfitPercent: 0.2,
   requireAllTradesProfitable: true,
   useTrailingStop: true,
-  trailingATR: 1.0,
+  trailingATR: 0.7,
   useBreakEven: true,
-  breakEvenTriggerR: 1.0,
+  breakEvenTriggerR: 0.6,
   riskPercent: 0.5,
   portfolioRiskCapPercent: 5.0,
   maxDailyLossPercent: 4.0,
@@ -82,12 +93,23 @@ export const DEFAULT_GOLD_STRATEGY_PARAMS: GoldStrategyParams = {
   useNewsGuard: true,
   cycleLockUntilFlat: true,
   basketCloseMode: 'INSTANT_ALL_GREEN_USD',
-  instantAllGreenMinDollars: 5.0,
+  instantAllGreenMinDollars: 2.0,
   minAdxTrend: 18,
   requireHtfTrend: true,
   maxConsecutiveLosses: 3,
   circuitBreakerMinutes: 15,
   commissionPerLotDollars: 6.0,
+  slippagePoints: 12,
+  lotSizingMode: 'PROFIT_STEP_001',
+  baseLotSize: 0.01,
+  profitStepDollars: 25.0,
+  maxLotSize: 1.0,
+  basketProfitPerLotDollars: 25.0,
+  useBasketTrailing: true,
+  basketTrailKeepPercent: 75,
+  maxEmaExtensionATR: 1.4,
+  maxCycleHoldMinutes: 20,
+  closeOnHtfFlip: true,
   magicNumber: 445566,
 };
 
@@ -103,6 +125,8 @@ export interface GoldPosition {
   trailingSl: number;
   profit: number;
   openTime: string;
+  openedAtMs?: number;
+  openBarIndex?: number;
   breakEvenMoved?: boolean;
 }
 
@@ -139,6 +163,7 @@ export interface GoldIndicatorSnapshot {
   rsiPrev: number;
   atrNow: number;
   adxNow: number;
+  currentPrice?: number;
   crossover: 'BULLISH' | 'BEARISH' | 'NONE';
   alignment: 'BULLISH' | 'BEARISH';
   barsCount: number;
@@ -157,6 +182,7 @@ export type GoldSignalBlockReason =
   | 'MAX_POSITIONS'
   | 'RISK_CAP_REACHED'
   | 'CHOP_FILTER'
+  | 'EMA_EXTENDED'
   | 'HTF_TREND_CONFLICT'
   | 'NO_CROSSOVER'
   | 'RSI_FILTER'
@@ -181,6 +207,7 @@ export interface GoldBacktestResult {
   maxDrawdownPercent: number;
   expectancyDollars: number;
   totalCommissionDollars: number;
+  totalSlippageDollars: number;
   trades: ClosedGoldTrade[];
   equityCurve: Array<{ index: number; equity: number }>;
 }
@@ -354,6 +381,7 @@ export function computeGoldIndicators(
       rsiPrev: 50,
       atrNow: 3.5,
       adxNow: 20,
+      currentPrice: spot,
       crossover: 'NONE',
       alignment: 'BULLISH',
       barsCount: bars.length,
@@ -396,6 +424,7 @@ export function computeGoldIndicators(
     rsiPrev,
     atrNow,
     adxNow,
+    currentPrice: roundGoldPrice(closes[lastIdx], 3),
     crossover,
     alignment: fastEmaNow >= slowEmaNow ? 'BULLISH' : 'BEARISH',
     barsCount: bars.length,
@@ -571,6 +600,24 @@ export function evaluateGoldEntrySignal(input: {
   const bearishTrigger =
     indicators.crossover === 'BEARISH' || (allowTrend && indicators.alignment === 'BEARISH');
 
+  // Anti-Chase Pullback Guard: avoid opening trend-continuation batches far from Fast EMA
+  if (
+    params.maxEmaExtensionATR > 0 &&
+    indicators.crossover === 'NONE' &&
+    typeof indicators.currentPrice === 'number' &&
+    indicators.atrNow > 0 &&
+    (bullishTrigger || bearishTrigger)
+  ) {
+    const extensionAtr = Math.abs(indicators.currentPrice - indicators.fastEmaNow) / indicators.atrNow;
+    if (extensionAtr > params.maxEmaExtensionATR) {
+      return {
+        signal: 'NONE',
+        blockedBy: 'EMA_EXTENDED',
+        reason: `Anti-Chase Pullback Guard: Price is ${extensionAtr.toFixed(2)}x ATR from EMA ${params.fastEMA} (max ${params.maxEmaExtensionATR.toFixed(1)}x). Waiting for pullback.`,
+      };
+    }
+  }
+
   if (bullishTrigger) {
     if (params.requireHtfTrend && htfAlignment === 'BEARISH') {
       return {
@@ -633,45 +680,175 @@ export function evaluateBasketClose(
   equity: number,
   params: Pick<
     GoldStrategyParams,
-    'basketCloseMode' | 'basketProfitPercent' | 'instantAllGreenMinDollars' | 'requireAllTradesProfitable'
-  >
+    | 'basketCloseMode'
+    | 'basketProfitPercent'
+    | 'instantAllGreenMinDollars'
+    | 'requireAllTradesProfitable'
+    | 'commissionPerLotDollars'
+    | 'basketProfitPerLotDollars'
+    | 'useBasketTrailing'
+    | 'basketTrailKeepPercent'
+    | 'maxCycleHoldMinutes'
+    | 'closeOnHtfFlip'
+  >,
+  state?: {
+    peakNetProfit?: number;
+    cycleAgeMinutes?: number;
+    htfAlignment?: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  }
 ): {
   shouldClose: boolean;
   basketProfit: number;
+  grossBasketProfit: number;
+  estimatedCommission: number;
   targetDollars: number;
   allGreen: boolean;
+  peakNetProfit: number;
+  trailFloorDollars: number | null;
+  trailArmed: boolean;
   reason: string;
 } {
   if (positions.length === 0) {
     return {
       shouldClose: false,
       basketProfit: 0,
+      grossBasketProfit: 0,
+      estimatedCommission: 0,
       targetDollars: 0,
       allGreen: false,
+      peakNetProfit: 0,
+      trailFloorDollars: null,
+      trailArmed: false,
       reason: '',
     };
   }
 
-  const basketProfit = Number(positions.reduce((s, p) => s + p.profit, 0).toFixed(2));
-  const allGreen = positions.every((p) => p.profit > 0);
+  const totalLots = positions.reduce((s, p) => s + p.volume, 0);
+  const commRate = Math.max(0, params.commissionPerLotDollars ?? 0);
+  const estimatedCommission = Number((totalLots * commRate).toFixed(2));
+  const grossBasketProfit = Number(positions.reduce((s, p) => s + p.profit, 0).toFixed(2));
+  const basketProfit = Number((grossBasketProfit - estimatedCommission).toFixed(2));
+  const allGreen = positions.every((p) => p.profit - p.volume * commRate > 0);
+
   const isInstantUsd = params.basketCloseMode === 'INSTANT_ALL_GREEN_USD';
+  const scaledFloor = totalLots * Math.max(0, params.basketProfitPerLotDollars ?? 0);
   const targetDollars = isInstantUsd
-    ? Number(Math.max(0.5, params.instantAllGreenMinDollars).toFixed(2))
+    ? Number(Math.max(0.5, params.instantAllGreenMinDollars, scaledFloor).toFixed(2))
     : Number(((Math.max(1, equity) * params.basketProfitPercent) / 100).toFixed(2));
 
-  const profitHit = basketProfit >= targetDollars;
+  const cycleAge = Math.max(0, state?.cycleAgeMinutes ?? 0);
+  const basketDir = positions[0].type;
+  const htfReversed =
+    Boolean(params.closeOnHtfFlip) &&
+    ((basketDir === 'BUY' && state?.htfAlignment === 'BEARISH') ||
+      (basketDir === 'SELL' && state?.htfAlignment === 'BULLISH'));
+
+  // 1. M5 HTF Trend-Flip Escape: bank green or scratch-exit early before full reversal hits SL
+  if (htfReversed && (basketProfit > 0 || (cycleAge >= 3 && basketProfit >= -Math.max(1.0, totalLots * 15)))) {
+    return {
+      shouldClose: true,
+      basketProfit,
+      grossBasketProfit,
+      estimatedCommission,
+      targetDollars,
+      allGreen,
+      peakNetProfit: Math.max(state?.peakNetProfit ?? 0, basketProfit),
+      trailFloorDollars: null,
+      trailArmed: false,
+      reason: `M5 Trend-Flip Escape (${basketProfit >= 0 ? `+$${basketProfit.toFixed(2)}` : `-$${Math.abs(basketProfit).toFixed(2)}`} net after fees)`,
+    };
+  }
+
+  // 2. Stagnant-Cycle Time Exit: free Cycle Lock if trades stall in dead chop
+  if ((params.maxCycleHoldMinutes ?? 0) > 0 && cycleAge >= params.maxCycleHoldMinutes) {
+    return {
+      shouldClose: true,
+      basketProfit,
+      grossBasketProfit,
+      estimatedCommission,
+      targetDollars,
+      allGreen,
+      peakNetProfit: Math.max(state?.peakNetProfit ?? 0, basketProfit),
+      trailFloorDollars: null,
+      trailArmed: false,
+      reason: `Stagnant Cycle Timeout (${Math.floor(cycleAge)}m) -> Net ${basketProfit >= 0 ? `+$${basketProfit.toFixed(2)}` : `-$${Math.abs(basketProfit).toFixed(2)}`}`,
+    };
+  }
+
   const requireGreen = isInstantUsd ? true : params.requireAllTradesProfitable;
+  const prevPeak = state?.peakNetProfit;
+  const trackingTrail = Boolean(params.useBasketTrailing) && prevPeak !== undefined;
+
+  // 3. Basket High-Water Profit Trailing (when peak tracking state is provided)
+  if (trackingTrail) {
+    const wasArmed = prevPeak >= targetDollars;
+    const hitTriggerNow = basketProfit >= targetDollars && (!requireGreen || allGreen);
+    const armedNow = wasArmed || hitTriggerNow;
+    const peakNetProfit = armedNow ? Number(Math.max(prevPeak, basketProfit).toFixed(2)) : 0;
+
+    if (armedNow) {
+      const keepRatio = Math.min(0.95, Math.max(0.4, (params.basketTrailKeepPercent ?? 75) / 100));
+      const trailFloorDollars = Number(Math.max(targetDollars * 0.75, peakNetProfit * keepRatio).toFixed(2));
+      if (basketProfit <= trailFloorDollars) {
+        return {
+          shouldClose: true,
+          basketProfit,
+          grossBasketProfit,
+          estimatedCommission,
+          targetDollars,
+          allGreen,
+          peakNetProfit,
+          trailFloorDollars,
+          trailArmed: true,
+          reason: `Basket Profit Trail Locked +$${basketProfit.toFixed(2)} net (Peak +$${peakNetProfit.toFixed(2)} · Floor $${trailFloorDollars.toFixed(2)})`,
+        };
+      }
+      return {
+        shouldClose: false,
+        basketProfit,
+        grossBasketProfit,
+        estimatedCommission,
+        targetDollars,
+        allGreen,
+        peakNetProfit,
+        trailFloorDollars,
+        trailArmed: true,
+        reason: '',
+      };
+    }
+
+    return {
+      shouldClose: false,
+      basketProfit,
+      grossBasketProfit,
+      estimatedCommission,
+      targetDollars,
+      allGreen,
+      peakNetProfit: 0,
+      trailFloorDollars: null,
+      trailArmed: false,
+      reason: '',
+    };
+  }
+
+  // 4. Instant Net All-Green / Percent Close (when trailing is off or stateless check)
+  const profitHit = basketProfit >= targetDollars;
   const shouldClose = profitHit && (!requireGreen || allGreen);
 
   return {
     shouldClose,
     basketProfit,
+    grossBasketProfit,
+    estimatedCommission,
     targetDollars,
     allGreen,
+    peakNetProfit: shouldClose ? basketProfit : 0,
+    trailFloorDollars: null,
+    trailArmed: false,
     reason: shouldClose
       ? isInstantUsd
-        ? `All ${positions.length} trades green (+$${basketProfit.toFixed(2)} >= $${targetDollars.toFixed(2)} Instant Target)`
-        : `${params.basketProfitPercent.toFixed(1)}% Basket Goal Reached (+$${basketProfit.toFixed(2)} across ${positions.length} trades)`
+        ? `All ${positions.length} trades net green (+$${basketProfit.toFixed(2)} >= $${targetDollars.toFixed(2)} Target)`
+        : `${params.basketProfitPercent.toFixed(1)}% Basket Goal Reached (+$${basketProfit.toFixed(2)} net across ${positions.length} trades)`
       : '',
   };
 }
@@ -699,7 +876,11 @@ export function calculateGoldLotSize(input: {
   stopDistDollars: number;
   minLot?: number;
   maxLot?: number;
-}): { lot: number; tradeRiskDollars: number; remainingCapDollars: number } {
+  lotSizingMode?: 'PROFIT_STEP_001' | 'RISK_PERCENT';
+  baseLotSize?: number;
+  profitStepDollars?: number;
+  realizedProfitDollars?: number;
+}): { lot: number; tradeRiskDollars: number; remainingCapDollars: number; nextStepProfitRemaining?: number } {
   const minLot = input.minLot ?? 0.01;
   const maxLot = input.maxLot ?? 5.0;
   const equity = Math.max(0, input.equity);
@@ -711,9 +892,39 @@ export function calculateGoldLotSize(input: {
     return { lot: 0, tradeRiskDollars: 0, remainingCapDollars: 0 };
   }
 
+  const lossPerLot = stopDist * GOLD_OZ_PER_LOT;
+
+  if (input.lotSizingMode === 'PROFIT_STEP_001') {
+    const baseLot = Math.max(0.01, Number((input.baseLotSize ?? 0.01).toFixed(2)));
+    const stepSize = Math.max(1, input.profitStepDollars ?? 25);
+    const netProfit = Math.max(0, input.realizedProfitDollars ?? 0);
+    const completedSteps = Math.floor(netProfit / stepSize);
+    const compoundedLot = Number(Math.min(maxLot, baseLot + completedSteps * 0.01).toFixed(2));
+    const maxAffordableByCap = lossPerLot > 0 ? Math.floor((remainingCapDollars / lossPerLot) / 0.01) * 0.01 : minLot;
+    const lot = Number(Math.max(0, Math.min(compoundedLot, maxAffordableByCap)).toFixed(2));
+    const actualRisk = Number((lot * lossPerLot).toFixed(2));
+    const nextStepAt = (completedSteps + 1) * stepSize;
+    const nextStepProfitRemaining = Number(Math.max(0, nextStepAt - netProfit).toFixed(2));
+
+    if (lot < minLot) {
+      return {
+        lot: 0,
+        tradeRiskDollars: 0,
+        remainingCapDollars: Number(remainingCapDollars.toFixed(2)),
+        nextStepProfitRemaining,
+      };
+    }
+
+    return {
+      lot,
+      tradeRiskDollars: actualRisk,
+      remainingCapDollars: Number(remainingCapDollars.toFixed(2)),
+      nextStepProfitRemaining,
+    };
+  }
+
   const requestedRisk = (equity * input.riskPercent) / 100;
   const tradeRiskDollars = Math.min(requestedRisk, remainingCapDollars);
-  const lossPerLot = stopDist * GOLD_OZ_PER_LOT;
   const rawLot = lossPerLot > 0 ? tradeRiskDollars / lossPerLot : minLot;
   const floored = Math.floor(rawLot / 0.01) * 0.01;
   const lot = Number(Math.max(minLot, Math.min(maxLot, floored)).toFixed(2));
@@ -754,7 +965,9 @@ export function evaluateGoldPositionTick(
   bid: number,
   ask: number,
   atr: number,
-  params: Pick<GoldStrategyParams, 'useTrailingStop' | 'trailingATR' | 'useBreakEven' | 'breakEvenTriggerR'>,
+  params: Pick<GoldStrategyParams, 'useTrailingStop' | 'trailingATR' | 'useBreakEven' | 'breakEvenTriggerR'> & {
+    commissionPerLotDollars?: number;
+  },
   decimals = 3
 ): {
   updatedPosition: GoldPosition;
@@ -807,7 +1020,8 @@ export function evaluateGoldPositionTick(
 
   const initialRiskDist = Math.abs(pos.openPrice - pos.sl);
   if (params.useBreakEven && !breakEvenMoved && initialRiskDist > 0 && diff >= initialRiskDist * params.breakEvenTriggerR) {
-    const buffer = 0.15;
+    const commCover = Math.max(0, (params.commissionPerLotDollars ?? 6) / GOLD_OZ_PER_LOT);
+    const buffer = Number(Math.max(0.15, commCover + 0.09).toFixed(3));
     if (pos.type === 'BUY') {
       const bePrice = roundGoldPrice(pos.openPrice + buffer, decimals);
       if (bePrice > newSl && bePrice < current) {
@@ -872,6 +1086,7 @@ export function runGoldHistoricalBacktest(
       maxDrawdownPercent: 0,
       expectancyDollars: 0,
       totalCommissionDollars: 0,
+      totalSlippageDollars: 0,
       trades: [],
       equityCurve: [{ index: 0, equity: startingBalance }],
     };
@@ -880,6 +1095,8 @@ export function runGoldHistoricalBacktest(
   const closes = bars.map((b) => b.close);
   const fastSeries = computeEmaSeries(closes, params.fastEMA);
   const slowSeries = computeEmaSeries(closes, params.slowEMA);
+  const htfFastSeries = computeEmaSeries(closes, params.fastEMA * 5);
+  const htfSlowSeries = computeEmaSeries(closes, params.slowEMA * 5);
   const rsiSeries = computeRsiSeries(closes, params.rsiPeriod);
   const atrSeries = computeAtrSeries(bars, params.atrPeriod);
   const adxSeries = computeAdxSeries(bars, 14);
@@ -888,12 +1105,15 @@ export function runGoldHistoricalBacktest(
   let peakEquity = startingBalance;
   let maxDrawdownPercent = 0;
   let totalCommissionDollars = 0;
+  let totalSlippageDollars = 0;
   let openPositions: GoldPosition[] = [];
+  let peakBasketNetProfit = 0;
   const closedTrades: ClosedGoldTrade[] = [];
   const equityCurve: Array<{ index: number; equity: number }> = [{ index: 0, equity: startingBalance }];
   let ticketCounter = 500000;
   const spreadDollars = Math.min(0.6, Math.max(0.12, params.maxSpreadPoints * 0.005));
   const commRate = Math.max(0, params.commissionPerLotDollars || 0);
+  const slipDollarsPerOz = Math.max(0, (params.slippagePoints ?? 12) * 0.01);
 
   const settleTrade = (
     pos: GoldPosition,
@@ -903,8 +1123,12 @@ export function runGoldHistoricalBacktest(
     closeTime: string
   ) => {
     const commission = Number((pos.volume * commRate).toFixed(2));
+    // Entry + exit realistic fill slippage cost (capped cleanly for limit TP fills)
+    const slipMult = exitReason === 'TP_HIT' ? 0.5 : 1.0;
+    const slippageCost = Number((pos.volume * GOLD_OZ_PER_LOT * slipDollarsPerOz * slipMult).toFixed(2));
     totalCommissionDollars = Number((totalCommissionDollars + commission).toFixed(2));
-    const netTradeProfit = Number((grossProfit - commission).toFixed(2));
+    totalSlippageDollars = Number((totalSlippageDollars + slippageCost).toFixed(2));
+    const netTradeProfit = Number((grossProfit - commission - slippageCost).toFixed(2));
     balance = Number((balance + netTradeProfit).toFixed(2));
     closedTrades.push({
       id: `bt-${pos.ticket}`,
@@ -926,6 +1150,9 @@ export function runGoldHistoricalBacktest(
   for (let i = warmup; i < bars.length; i++) {
     const bar = bars[i];
     const atr = Math.max(0.6, atrSeries[i - 1]);
+    const htfDiff = htfFastSeries[i - 1] - htfSlowSeries[i - 1];
+    const htfAlignment: 'BULLISH' | 'BEARISH' | 'NEUTRAL' =
+      Math.abs(htfDiff) < 0.05 ? 'NEUTRAL' : htfDiff > 0 ? 'BULLISH' : 'BEARISH';
 
     // 1. Evaluate open positions against intrabar High/Low & Close
     const stillOpen: GoldPosition[] = [];
@@ -970,20 +1197,28 @@ export function runGoldHistoricalBacktest(
       stillOpen.push(closeTick.updatedPosition);
     }
     openPositions = stillOpen;
+    if (openPositions.length === 0) peakBasketNetProfit = 0;
 
-    // 2. Check Cycle Basket Target (Percent or Instant All-Green USD)
+    // 2. Check Cycle Basket Target (Commission-Aware, High-Water Trail, Time Exit & Trend-Flip Escape)
     if (openPositions.length > 0) {
       const floating = openPositions.reduce((s, p) => s + p.profit, 0);
-      const basketEval = evaluateBasketClose(openPositions, balance + floating, params);
+      const earliestBar = openPositions.reduce((m, p) => Math.min(m, p.openBarIndex ?? i), i);
+      const basketEval = evaluateBasketClose(openPositions, balance + floating, params, {
+        peakNetProfit: peakBasketNetProfit,
+        cycleAgeMinutes: Math.max(0, i - earliestBar),
+        htfAlignment,
+      });
+      peakBasketNetProfit = basketEval.peakNetProfit;
       if (basketEval.shouldClose) {
         for (const p of openPositions) {
           settleTrade(p, p.profit, p.currentPrice, 'BASKET_CLOSE', bar.timeLabel || `Bar #${i}`);
         }
         openPositions = [];
+        peakBasketNetProfit = 0;
       }
     }
 
-    // 3. Check New Crossover Entry on Closed Previous Bar (Respecting Cycle Lock & ADX Filter)
+    // 3. Check New Crossover / Trend Entry on Closed Previous Bar
     const cycleBlocked = params.cycleLockUntilFlat && openPositions.length > 0;
     const adxNow = adxSeries[i - 1] ?? 20;
     const chopBlocked = params.minAdxTrend > 0 && adxNow < params.minAdxTrend;
@@ -994,56 +1229,76 @@ export function runGoldHistoricalBacktest(
       const currFast = fastSeries[i - 1];
       const currSlow = slowSeries[i - 1];
       const rsi = rsiSeries[i - 1];
+      const prevClose = closes[i - 1];
 
       const allowTrend = params.entryMode !== 'CROSSOVER_ONLY';
       const bullCross = prevFast <= prevSlow && currFast > currSlow;
       const bearCross = prevFast >= prevSlow && currFast < currSlow;
-      const buySignal = (bullCross || (allowTrend && currFast > currSlow)) && rsi >= params.buyRSI;
-      const sellSignal = (bearCross || (allowTrend && currFast < currSlow)) && rsi <= params.sellRSI;
+      const isCross = bullCross || bearCross;
+      const extended =
+        (params.maxEmaExtensionATR ?? 0) > 0 &&
+        !isCross &&
+        Math.abs(prevClose - currFast) / atr > params.maxEmaExtensionATR;
 
-      if (buySignal || sellSignal) {
-        const type: 'BUY' | 'SELL' = buySignal ? 'BUY' : 'SELL';
-        const bid = bar.open - spreadDollars / 2;
-        const ask = bar.open + spreadDollars / 2;
-        const levels = buildGoldOrderLevels({
-          type,
-          bid,
-          ask,
-          atr,
-          stopLossATR: params.stopLossATR,
-          takeProfitATR: params.takeProfitATR,
-          decimals: 3,
-        });
+      if (!extended) {
+        let buySignal = (bullCross || (allowTrend && currFast > currSlow)) && rsi >= params.buyRSI;
+        let sellSignal = (bearCross || (allowTrend && currFast < currSlow)) && rsi <= params.sellRSI;
 
-        const entriesToOpen = Math.max(
-          1,
-          Math.min(params.maxEntriesPerSignal, params.maxPositionsPerSymbol - openPositions.length)
-        );
-        for (let e = 0; e < entriesToOpen; e++) {
-          const openRisk = calculateOpenGoldRiskDollars(openPositions);
-          const sizing = calculateGoldLotSize({
-            equity: balance,
-            riskPercent: params.riskPercent,
-            portfolioRiskCapPercent: params.portfolioRiskCapPercent,
-            openRiskDollars: openRisk,
-            stopDistDollars: levels.stopDist,
-          });
-          if (sizing.lot <= 0) break;
+        if (params.requireHtfTrend && htfAlignment !== 'NEUTRAL') {
+          if (buySignal && htfAlignment === 'BEARISH') buySignal = false;
+          if (sellSignal && htfAlignment === 'BULLISH') sellSignal = false;
+        }
 
-          ticketCounter += 1;
-          openPositions.push({
-            ticket: ticketCounter,
-            symbol: params.goldSymbol,
+        if (buySignal || sellSignal) {
+          const type: 'BUY' | 'SELL' = buySignal ? 'BUY' : 'SELL';
+          const bid = bar.open - spreadDollars / 2;
+          const ask = bar.open + spreadDollars / 2;
+          const levels = buildGoldOrderLevels({
             type,
-            volume: sizing.lot,
-            openPrice: levels.entryPrice,
-            currentPrice: levels.entryPrice,
-            sl: levels.sl,
-            tp: levels.tp,
-            trailingSl: levels.sl,
-            profit: 0,
-            openTime: bar.timeLabel || `Bar #${i}`,
+            bid,
+            ask,
+            atr,
+            stopLossATR: params.stopLossATR,
+            takeProfitATR: params.takeProfitATR,
+            decimals: 3,
           });
+
+          const entriesToOpen = Math.max(
+            1,
+            Math.min(params.maxEntriesPerSignal, params.maxPositionsPerSymbol - openPositions.length)
+          );
+          for (let e = 0; e < entriesToOpen; e++) {
+            const openRisk = calculateOpenGoldRiskDollars(openPositions);
+            const sizing = calculateGoldLotSize({
+              equity: balance,
+              riskPercent: params.riskPercent,
+              portfolioRiskCapPercent: params.portfolioRiskCapPercent,
+              openRiskDollars: openRisk,
+              stopDistDollars: levels.stopDist,
+              lotSizingMode: params.lotSizingMode,
+              baseLotSize: params.baseLotSize,
+              profitStepDollars: params.profitStepDollars,
+              realizedProfitDollars: balance - startingBalance,
+              maxLot: params.maxLotSize,
+            });
+            if (sizing.lot <= 0) break;
+
+            ticketCounter += 1;
+            openPositions.push({
+              ticket: ticketCounter,
+              symbol: params.goldSymbol,
+              type,
+              volume: sizing.lot,
+              openPrice: levels.entryPrice,
+              currentPrice: levels.entryPrice,
+              sl: levels.sl,
+              tp: levels.tp,
+              trailingSl: levels.sl,
+              profit: 0,
+              openTime: bar.timeLabel || `Bar #${i}`,
+              openBarIndex: i,
+            });
+          }
         }
       }
     }
@@ -1088,7 +1343,118 @@ export function runGoldHistoricalBacktest(
     maxDrawdownPercent: Number(maxDrawdownPercent.toFixed(2)),
     expectancyDollars: totalTrades > 0 ? Number((netProfit / totalTrades).toFixed(2)) : 0,
     totalCommissionDollars,
+    totalSlippageDollars,
     trades: closedTrades.slice(-40).reverse(),
     equityCurve,
+  };
+}
+
+export interface GoldOptimizationResult {
+  bestParams: GoldStrategyParams;
+  bestResult: GoldBacktestResult;
+  baselineResult: GoldBacktestResult;
+  testedCount: number;
+  score: number;
+  walkForwardSummary: {
+    enabled: boolean;
+    inSampleBars: number;
+    outOfSampleBars: number;
+    inSampleNetProfit: number;
+    outOfSampleNetProfit: number;
+    outOfSampleProfitFactor: number;
+    outOfSampleWinRate: number;
+  };
+}
+
+export function optimizeGoldStrategyParams(
+  bars: GoldOhlcBar[],
+  baseParams: GoldStrategyParams,
+  startingBalance = 10000
+): GoldOptimizationResult {
+  const baselineResult = runGoldHistoricalBacktest(bars, baseParams, startingBalance);
+  const canWalkForward = bars.length >= 60;
+  const splitIdx = canWalkForward ? Math.floor(bars.length * 0.7) : bars.length;
+  const inSampleBars = canWalkForward ? bars.slice(0, splitIdx) : bars;
+  const outOfSampleBars = canWalkForward ? bars.slice(Math.max(0, splitIdx - 22)) : [];
+
+  const scoreRun = (res: GoldBacktestResult): number => {
+    const tradeBonus = res.totalTrades >= 4 ? 10 : res.totalTrades * 2;
+    return res.netProfit * Math.min(3.5, Math.max(0.5, res.profitFactor)) - res.maxDrawdownPercent * 4 + tradeBonus;
+  };
+
+  const evaluateCandidate = (candidate: GoldStrategyParams): {
+    fullRes: GoldBacktestResult;
+    inRes: GoldBacktestResult;
+    oosRes: GoldBacktestResult | null;
+    combinedScore: number;
+  } => {
+    const fullRes = runGoldHistoricalBacktest(bars, candidate, startingBalance);
+    if (!canWalkForward) {
+      return { fullRes, inRes: fullRes, oosRes: null, combinedScore: scoreRun(fullRes) };
+    }
+    const inRes = runGoldHistoricalBacktest(inSampleBars, candidate, startingBalance);
+    const oosRes = runGoldHistoricalBacktest(outOfSampleBars, candidate, startingBalance);
+    // Weight Out-of-Sample robustness heavily so we do not overfit historical bars
+    const combinedScore = scoreRun(inRes) * 0.45 + scoreRun(oosRes) * 0.55;
+    return { fullRes, inRes, oosRes, combinedScore };
+  };
+
+  let bestEval = evaluateCandidate(baseParams);
+  let bestParams = baseParams;
+  let bestScore = bestEval.combinedScore;
+  let testedCount = 1;
+
+  const emaPairs: Array<[number, number]> = [
+    [5, 13],
+    [8, 21],
+    [10, 26],
+  ];
+  const adxThresholds = [14, 18, 24];
+  const beTriggers = [0.5, 0.7];
+  const trailMults = [0.6, 0.8];
+  const extCaps = [1.0, 1.5];
+
+  for (const [fastEMA, slowEMA] of emaPairs) {
+    for (const minAdxTrend of adxThresholds) {
+      for (const breakEvenTriggerR of beTriggers) {
+        for (const trailingATR of trailMults) {
+          for (const maxEmaExtensionATR of extCaps) {
+            const candidate: GoldStrategyParams = {
+              ...baseParams,
+              fastEMA,
+              slowEMA,
+              minAdxTrend,
+              breakEvenTriggerR,
+              trailingATR,
+              maxEmaExtensionATR,
+            };
+            const evalRes = evaluateCandidate(candidate);
+            testedCount += 1;
+            if (evalRes.combinedScore > bestScore && evalRes.fullRes.totalTrades >= 3) {
+              bestScore = evalRes.combinedScore;
+              bestParams = candidate;
+              bestEval = evalRes;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    bestParams,
+    bestResult: bestEval.fullRes,
+    baselineResult,
+    testedCount,
+    score: Number(bestScore.toFixed(2)),
+    walkForwardSummary: {
+      enabled: canWalkForward,
+      inSampleBars: inSampleBars.length,
+      outOfSampleBars: outOfSampleBars.length,
+      inSampleNetProfit: bestEval.inRes.netProfit,
+      outOfSampleNetProfit: bestEval.oosRes ? bestEval.oosRes.netProfit : bestEval.inRes.netProfit,
+      outOfSampleProfitFactor: bestEval.oosRes ? bestEval.oosRes.profitFactor : bestEval.inRes.profitFactor,
+      outOfSampleWinRate: bestEval.oosRes ? bestEval.oosRes.winRate : bestEval.inRes.winRate,
+    },
   };
 }
