@@ -44,9 +44,7 @@ const SaccoMmfCalculatorView = lazy(() => import('./components/views/SaccoMmfCal
 const StockRadarView = lazy(() => import('./components/views/StockRadarView.tsx').then((m) => ({ default: m.StockRadarView })));
 const OrderFlowView = lazy(() => import('./components/views/OrderFlowView.tsx').then((m) => ({ default: m.OrderFlowView })));
 const LiveTvView = lazy(() => import('./components/views/LiveTvView.tsx').then((m) => ({ default: m.LiveTvView })));
-const Mt5EaScalperStudio = lazy(() => import('./components/views/Mt5EaScalperStudio.tsx').then((m) => ({ default: m.Mt5EaScalperStudio })));
 const ForexPowerSuiteView = lazy(() => import('./components/views/ForexPowerSuiteView.tsx').then((m) => ({ default: m.ForexPowerSuiteView })));
-const BotStudioView = lazy(() => import('./components/views/BotStudioView.tsx').then((m) => ({ default: m.BotStudioView })));
 const GoldScalperView = lazy(() => import('./components/views/GoldScalperView.tsx').then((m) => ({ default: m.GoldScalperView })));
 
 const ViewFallback: React.FC = () => (
@@ -128,10 +126,6 @@ const MainContent: React.FC = () => {
         return <StockRadarView />;
       case 'gold-scalper':
         return <GoldScalperView />;
-      case 'bot-studio':
-        return <BotStudioView />;
-      case 'mt5-ea':
-        return <Mt5EaScalperStudio />;
       case 'forex-suite':
         return <ForexPowerSuiteView />;
       case 'orderflow':

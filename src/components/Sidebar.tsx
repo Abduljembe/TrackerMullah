@@ -28,9 +28,7 @@ import {
   Download,
   Layers,
   Tv,
-  Bot,
   Zap,
-  Cpu,
   Flame,
   PanelLeftClose,
 } from 'lucide-react';
@@ -97,8 +95,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const PRO_TRADING_TABS = new Set<TabType>([
     'gold-scalper',
     'stocks',
-    'bot-studio',
-    'mt5-ea',
     'forex-suite',
     'orderflow',
     'livetv',
@@ -135,8 +131,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
       items: [
         { id: 'stocks', label: 'Stocks & Forex Signals', icon: BarChart2 },
         { id: 'gold-scalper', label: 'Gold Scalper Bot (MT5)', icon: Flame },
-        { id: 'bot-studio', label: 'Algorithmic Bot Studio (13 EAs)', icon: Cpu },
-        { id: 'mt5-ea', label: 'MT5 & Deriv Scalper Studio', icon: Bot },
         { id: 'forex-suite', label: 'Forex Quant & Prop Firm Suite', icon: Zap },
         { id: 'orderflow', label: 'Order Flow & Liquidity', icon: Layers },
         { id: 'livetv', label: 'Live TV & World Monitor', icon: Tv },
@@ -155,8 +149,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const HEAVY_QUANT_TABS = new Set<TabType>([
     'gold-scalper',
-    'bot-studio',
-    'mt5-ea',
     'forex-suite',
     'orderflow',
   ]);

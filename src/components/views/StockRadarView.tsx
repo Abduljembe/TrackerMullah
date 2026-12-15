@@ -3647,12 +3647,12 @@ Summary: ${sig.summary}`;
             </button>
 
             <button
-              onClick={() => setActiveTab('mt5-ea')}
-              className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-gradient-to-r from-purple-500/20 via-teal-500/15 to-purple-500/20 hover:from-purple-500/30 hover:to-teal-500/25 border border-purple-500/40 text-purple-300 hover:text-white text-xs font-bold transition-all shadow-sm cursor-pointer group"
+              onClick={() => setActiveTab('gold-scalper')}
+              className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-gradient-to-r from-amber-500/20 via-teal-500/15 to-amber-500/20 hover:from-amber-500/30 hover:to-teal-500/25 border border-amber-500/40 text-amber-300 hover:text-white text-xs font-bold transition-all shadow-sm cursor-pointer group"
             >
-              <Bot className="w-3.5 h-3.5 text-purple-400 group-hover:scale-110 transition-transform" />
-              <span>MT5 Scalper Bot EA & Code</span>
-              <span className="px-1.5 py-0.2 rounded text-[9px] font-mono bg-purple-500/30 text-purple-200 border border-purple-400/30 font-bold">
+              <Bot className="w-3.5 h-3.5 text-amber-400 group-hover:scale-110 transition-transform" />
+              <span>Gold Scalper Bot (MT5)</span>
+              <span className="px-1.5 py-0.2 rounded text-[9px] font-mono bg-amber-500/30 text-amber-200 border border-amber-400/30 font-bold">
                 .MQ5
               </span>
             </button>

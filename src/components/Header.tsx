@@ -108,10 +108,6 @@ export const Header: React.FC<HeaderProps> = ({
         return 'AI Stock & Forex Signals Radar';
       case 'gold-scalper':
         return 'Gold Scalper Bot (XAU/USD MT5)';
-      case 'bot-studio':
-        return 'Algorithmic Bot Studio (13 EAs)';
-      case 'mt5-ea':
-        return 'MT5 & Deriv Scalper Studio';
       case 'forex-suite':
         return 'Forex Quant & Prop Firm Suite';
       case 'orderflow':

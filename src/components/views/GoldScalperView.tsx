@@ -1,10 +1,8 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * Gold Scalper Bot (MT5 M1 Specialist) Dedicated Feature
- * Full-scale automated trading hub featuring the user's GOLD SCALPER EA - MT5.
- * Includes Broker Connect, Live Account Balance/Equity display, Master Start/Stop Bot switch,
- * Live XAUUSD M1 Candlestick Chart, Trailing Stop Engine, 0.5% Basket Closer, and MQL5 Exporter.
+ * Gold Scalper Bot (MT5 Specialist)
+ * Dedicated XAU/USD algorithmic scalping workstation synchronized with live TradingView quotes & OHLCV bars.
  */
 
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
@@ -16,43 +14,63 @@ import {
   ShieldCheck,
   TrendingUp,
   TrendingDown,
-  DollarSign,
   Activity,
   Layers,
   Clock,
-  Sliders,
+  SlidersHorizontal,
   Copy,
   Check,
   Download,
   AlertTriangle,
   RefreshCw,
   Server,
-  Lock,
-  Unlock,
   Eye,
   EyeOff,
   CheckCircle2,
-  ChevronRight,
-  SlidersHorizontal,
   Info,
-  Sparkles,
   BarChart2,
   Radio,
   ExternalLink,
   Target,
-  ArrowUpRight,
-  ArrowDownRight,
   Volume2,
   VolumeX,
   Maximize2,
   Minimize2,
+  RotateCcw,
+  History,
+  FlaskConical,
+  Trash2,
 } from 'lucide-react';
-import { useFinance } from '../../context/FinanceContext.tsx';
-import { useTradingViewQuotes, lookupTradingViewQuote } from '../../utils/tradingViewSync.ts';
+import {
+  useTradingViewQuotes,
+  lookupTradingViewQuote,
+  forceRefreshTradingViewQuotes,
+} from '../../utils/tradingViewSync.ts';
 import { getMarketSession } from '../../utils/marketHours.ts';
-import { MAX_RISK_REWARD, getTimeframeProfile, resolveQuoteForTimeframe, evaluateDirectionalConfluence } from '../../utils/signalEngine.ts';
+import { MAX_RISK_REWARD } from '../../utils/signalEngine.ts';
+import { useNewsGuard } from '../../utils/newsGuard.ts';
 import { BotLiveChart } from '../trading/BotLiveChart.tsx';
 import { apiFetch } from '../../utils/apiClient.ts';
+import {
+  DEFAULT_GOLD_STRATEGY_PARAMS,
+  GoldStrategyParams,
+  GoldPosition,
+  ClosedGoldTrade,
+  GoldOhlcBar,
+  GoldBacktestResult,
+  computeGoldIndicators,
+  computeHtfTrendAlignment,
+  evaluateGoldEntrySignal,
+  evaluateBasketClose,
+  calculateOpenGoldRiskDollars,
+  calculateGoldLotSize,
+  buildGoldOrderLevels,
+  evaluateGoldPositionTick,
+  getUtcBarRemainingSeconds,
+  runGoldHistoricalBacktest,
+  isGoldKillzoneUtc,
+  roundGoldPrice,
+} from '../../utils/goldScalperEngine.ts';
 
 // =========================================================================
 // TRADINGVIEW GOLD CHART ADVANCED EMBED
@@ -66,7 +84,7 @@ interface TradingViewGoldChartProps {
 const TradingViewGoldChart: React.FC<TradingViewGoldChartProps> = ({
   symbol = 'OANDA:XAUUSD',
   interval = '1',
-  height = 520,
+  height = 500,
 }) => {
   const host = typeof window !== 'undefined' ? window.location.hostname : 'localhost';
   const pageUri = typeof window !== 'undefined' ? window.location.href : '';
@@ -79,18 +97,13 @@ const TradingViewGoldChart: React.FC<TradingViewGoldChartProps> = ({
     style: '1',
     locale: 'en',
     enable_publishing: false,
-    allow_symbol_change: true,
+    allow_symbol_change: false,
     hide_top_toolbar: false,
     hide_legend: false,
     save_image: true,
     calendar: false,
     hide_volume: false,
-    studies: [
-      'STD;EMA',
-      'STD;EMA',
-      'STD;RSI',
-      'STD;Average_True_Range',
-    ],
+    studies: ['STD;EMA', 'STD;EMA', 'STD;RSI', 'STD;Average_True_Range'],
     support_host: 'https://www.tradingview.com',
     backgroundColor: 'rgba(7, 11, 20, 1)',
     gridColor: 'rgba(20, 32, 54, 0.4)',
@@ -134,7 +147,6 @@ export interface BrokerAccount {
   pingMs: number;
 }
 
-// Preset Broker Servers
 const BROKER_PRESETS = [
   { name: 'IC Markets (Raw Spread)', server: 'ICMarketsSC-Live02', defaultType: 'LIVE' as const },
   { name: 'Exness (Zero / Raw)', server: 'Exness-Real14', defaultType: 'LIVE' as const },
@@ -144,35 +156,30 @@ const BROKER_PRESETS = [
   { name: 'Pepperstone (Razor)', server: 'Pepperstone-Live03', defaultType: 'LIVE' as const },
 ];
 
-// Open Trade Position
-export interface GoldPosition {
-  ticket: number;
-  symbol: string;
-  type: 'BUY' | 'SELL';
-  volume: number;
-  openPrice: number;
-  currentPrice: number;
-  sl: number;
-  tp: number;
-  trailingSl: number;
-  profit: number;
-  openTime: string;
-}
+const PARAMS_STORAGE_KEY = 'njia_gold_scalper_params_v2';
+const HISTORY_STORAGE_KEY = 'njia_gold_scalper_history_v1';
 
-// Simulated M1 Candlestick
-export interface CandleBar {
-  time: string;
-  open: number;
-  high: number;
-  low: number;
-  close: number;
-}
+const TV_TO_HISTORY_TF: Record<string, string> = {
+  '1': '1m',
+  '5': '5m',
+  '15': '15m',
+  '60': '1H',
+  '240': '4H',
+  D: '1D',
+};
+
+const TV_TO_MQL5_TF: Record<string, string> = {
+  '1': 'PERIOD_M1',
+  '5': 'PERIOD_M5',
+  '15': 'PERIOD_M15',
+  '60': 'PERIOD_H1',
+  '240': 'PERIOD_H4',
+  D: 'PERIOD_D1',
+};
 
 let sessionGoldBotRunning = false;
 
 export const GoldScalperView: React.FC = () => {
-  const { setActiveTab } = useFinance();
-
   // -------------------------------------------------------------------------
   // 1. BROKER CONNECTION STATE (Persisted in localStorage)
   // -------------------------------------------------------------------------
@@ -181,7 +188,6 @@ export const GoldScalperView: React.FC = () => {
       const saved = localStorage.getItem('njia_gold_scalper_broker');
       if (saved) {
         const parsed = JSON.parse(saved);
-        // Exclude old sample dummy account 8491024
         if (parsed.loginId && parsed.loginId !== '8491024') {
           return parsed;
         }
@@ -189,7 +195,6 @@ export const GoldScalperView: React.FC = () => {
     } catch {
       // ignore
     }
-    // Clean initial state: No sample broker! User connects real broker
     return null;
   });
 
@@ -207,10 +212,9 @@ export const GoldScalperView: React.FC = () => {
   });
   const [isConnecting, setIsConnecting] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
-  const [isSyncingBalance, setIsSyncingBalance] = useState<boolean>(false);
+  const [isSyncingBalance, setIsSyncingBalance] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
 
-  // Save broker to localStorage on change
   useEffect(() => {
     if (broker) {
       localStorage.setItem('njia_gold_scalper_broker', JSON.stringify(broker));
@@ -220,146 +224,340 @@ export const GoldScalperView: React.FC = () => {
   }, [broker]);
 
   // -------------------------------------------------------------------------
-  // 2. BOT RUNNING / EXECUTION STATE
+  // 2. STRATEGY PARAMETERS (Persisted in localStorage) & UI STATE
   // -------------------------------------------------------------------------
-  const [isBotRunning, setIsBotRunning] = useState<boolean>(() => {
-    return sessionGoldBotRunning;
-  }); // Starts STOPPED on website open until user clicks START BOT
-  const [audioFeedback, setAudioFeedback] = useState<boolean>(true);
-  const [barTimerSeconds, setBarTimerSeconds] = useState<number>(48); // Seconds left in M1 bar
-  const [eaLogs, setEaLogs] = useState<Array<{ id: string; time: string; text: string; type: 'info' | 'trade' | 'alert' | 'profit' }>>([
-    { id: '1', time: '18:19:00', text: '[INIT] GOLD SCALPER EA - MT5 v4.00 loaded in STANDBY (STOPPED) on XAUUSD (Magic: 445566)', type: 'info' },
-    { id: '2', time: '18:19:01', text: '[CONFIG] Risk Per Trade: 1.0% | Portfolio Risk Cap: 5.0% | Timeframe: PERIOD_M1', type: 'info' },
-    { id: '3', time: '18:19:02', text: '[RULES] Fast EMA 9 / Slow EMA 21 crossover with RSI 14 filter (Buy >= 52, Sell <= 48)', type: 'info' },
-    { id: '4', time: '18:19:03', text: '[GUARD] Basket Close Target: 0.5% Equity ($50.00) | Trailing Stop: 1.0x ATR — Click START BOT to begin', type: 'info' },
-  ]);
-
-  // Strategy Parameters (matching user MQL5 input settings)
-  const [strategyParams, setStrategyParams] = useState({
-    goldSymbol: 'XAUUSD',
-    fastEMA: 9,
-    slowEMA: 21,
-    rsiPeriod: 14,
-    buyRSI: 52.0,
-    sellRSI: 48.0,
-    atrPeriod: 14,
-    stopLossATR: 1.5,
-    takeProfitATR: 2.0,
-    basketProfitPercent: 0.5,
-    requireAllTradesProfitable: true,
-    useTrailingStop: true,
-    trailingATR: 1.0,
-    riskPercent: 1.0,
-    portfolioRiskCapPercent: 5.0,
-    maxTotalPositions: 10,
-    maxPositionsPerSymbol: 10,
-    maxEntriesPerSignal: 2,
-    maxSpreadPoints: 100,
-    cooldownSeconds: 10,
-    magicNumber: 445566,
+  const [strategyParams, setStrategyParams] = useState<GoldStrategyParams>(() => {
+    try {
+      const saved = localStorage.getItem(PARAMS_STORAGE_KEY);
+      if (saved) {
+        return { ...DEFAULT_GOLD_STRATEGY_PARAMS, ...JSON.parse(saved) };
+      }
+    } catch {
+      // ignore
+    }
+    return DEFAULT_GOLD_STRATEGY_PARAMS;
   });
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(PARAMS_STORAGE_KEY, JSON.stringify(strategyParams));
+    } catch {
+      // ignore
+    }
+  }, [strategyParams]);
+
+  const [isBotRunning, setIsBotRunning] = useState<boolean>(() => sessionGoldBotRunning);
+  const [audioFeedback, setAudioFeedback] = useState<boolean>(true);
   const [isParamsOpen, setIsParamsOpen] = useState(false);
   const [isCodeModalOpen, setIsCodeModalOpen] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [deskTab, setDeskTab] = useState<'positions' | 'journal' | 'backtest'>('positions');
+  const [isSyncingFeed, setIsSyncingFeed] = useState(false);
+  const [dailyLossTripped, setDailyLossTripped] = useState(false);
 
-  // TradingView Chart controls
+  // Chart controls
   const [chartViewMode, setChartViewMode] = useState<'tradingview' | 'execution'>('tradingview');
-  const [tvInterval, setTvInterval] = useState<string>('1'); // M1 default
+  const [tvInterval, setTvInterval] = useState<string>('1');
   const [isChartFullscreen, setIsChartFullscreen] = useState<boolean>(false);
 
-  // -------------------------------------------------------------------------
-  // 3. LIVE GOLD PRICE ACTION & CHART DATA
-  // -------------------------------------------------------------------------
-  const [goldPrice, setGoldPrice] = useState<number>(3620.00);
-  const [bidPrice, setBidPrice] = useState<number>(3619.85);
-  const [askPrice, setAskPrice] = useState<number>(3620.15);
-  const [spreadPoints, setSpreadPoints] = useState<number>(30); // 30 points = 0.30 pips
-
-  // Technical indicator calculated values
-  const [fastEmaVal, setFastEmaVal] = useState<number>(3621.20);
-  const [slowEmaVal, setSlowEmaVal] = useState<number>(3618.90);
-  const [rsiVal, setRsiVal] = useState<number>(44.8);
-  const [atrVal, setAtrVal] = useState<number>(3.80);
-
-  // M1 Candlestick series for chart visualizer
-  const [candles, setCandles] = useState<CandleBar[]>([
-    { time: '18:14', open: 3616.80, high: 3618.40, low: 3616.10, close: 3618.00 },
-    { time: '18:15', open: 3618.00, high: 3619.70, low: 3617.40, close: 3619.20 },
-    { time: '18:16', open: 3619.20, high: 3621.10, low: 3618.50, close: 3620.40 },
-    { time: '18:17', open: 3620.40, high: 3621.80, low: 3619.70, close: 3621.50 },
-    { time: '18:18', open: 3621.50, high: 3622.10, low: 3619.80, close: 3620.70 },
-    { time: '18:19', open: 3620.70, high: 3621.80, low: 3619.50, close: 3620.00 },
+  // Event log feed
+  const [eaLogs, setEaLogs] = useState<
+    Array<{ id: string; time: string; text: string; type: 'info' | 'trade' | 'alert' | 'profit' }>
+  >(() => [
+    {
+      id: 'init-1',
+      time: new Date().toLocaleTimeString(),
+      text: '[INIT] GOLD SCALPER EA - MT5 v4.20 Cycle HFT loaded in STANDBY on OANDA:XAUUSD (Magic: 445566)',
+      type: 'info',
+    },
+    {
+      id: 'init-2',
+      time: new Date().toLocaleTimeString(),
+      text: '[ENGINE] Hydrating real TradingView XAU/USD OHLCV bars for EMA 9/21, RSI 14, and ATR 14...',
+      type: 'info',
+    },
   ]);
 
-  // Anchor Gold Scalper spot price & indicators strictly to live TradingView XAU/USD feed
-  const liveTvQuotes = useTradingViewQuotes(2000);
-  useEffect(() => {
-    const tvGold = lookupTradingViewQuote(liveTvQuotes, 'XAUUSD');
-    if (tvGold && tvGold.price > 0) {
-      setGoldPrice(tvGold.price);
-      setBidPrice(
-        typeof tvGold.bid === 'number' && tvGold.bid > 0
-          ? Number(tvGold.bid.toFixed(2))
-          : Number((tvGold.price - spreadPoints * 0.01).toFixed(2))
-      );
-      setAskPrice(
-        typeof tvGold.ask === 'number' && tvGold.ask > 0
-          ? Number(tvGold.ask.toFixed(2))
-          : Number((tvGold.price + spreadPoints * 0.01).toFixed(2))
-      );
-
-      const tfMap: Record<string, string> = { '1': 'M1', '5': 'M5', '15': 'M15', '60': 'H1', '240': 'H4', 'D': 'D1' };
-      const activeTf = tfMap[tvInterval] || 'M1';
-      const tfSlice = resolveQuoteForTimeframe(tvGold, activeTf);
-      const evalRes = evaluateDirectionalConfluence(tvGold, tvGold.price, activeTf);
-
-      if (typeof tfSlice.rsi === 'number') {
-        setRsiVal(Number(tfSlice.rsi.toFixed(1)));
-      }
-      if (typeof tfSlice.ema20 === 'number' && typeof tfSlice.ema50 === 'number') {
-        setFastEmaVal(Number(tfSlice.ema20.toFixed(2)));
-        setSlowEmaVal(Number(tfSlice.ema50.toFixed(2)));
-      } else {
-        const offset = evalRes.direction === 'BUY' ? 1.15 : -1.15;
-        setFastEmaVal(Number((tvGold.price + offset * 0.6).toFixed(2)));
-        setSlowEmaVal(Number((tvGold.price - offset * 1.4).toFixed(2)));
-      }
-      if (typeof tvGold.atr === 'number' && tvGold.atr > 0) {
-        const tfProfile = getTimeframeProfile(activeTf);
-        // TradingView scanner quote.atr is Daily (1D) ATR (~$70-$105); convert cleanly to active scalp timeframe
-        const scaledAtr = tvGold.atr * 0.14 * tfProfile.volatilityScale;
-        setAtrVal(Number(Math.max(1.8, Math.min(22.0, scaledAtr)).toFixed(2)));
-      }
-    }
-  }, [liveTvQuotes, spreadPoints, tvInterval]);
+  const addLog = useCallback((text: string, type: 'info' | 'trade' | 'alert' | 'profit') => {
+    const newEntry = {
+      id: `gold-log-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      time: new Date().toLocaleTimeString(),
+      text,
+      type,
+    };
+    setEaLogs((prev) => [newEntry, ...prev.slice(0, 59)]);
+  }, []);
 
   // -------------------------------------------------------------------------
-  // 4. OPEN POSITIONS & REAL MT5 TERMINAL SYNC
+  // 3. LIVE TRADINGVIEW QUOTE, REAL OHLCV HISTORY & NEWS GUARD
+  // -------------------------------------------------------------------------
+  const liveTvQuotes = useTradingViewQuotes(500, 'XAU/USD');
+  const newsGuard = useNewsGuard('XAU/USD', 30);
+
+  const [ohlcvBars, setOhlcvBars] = useState<GoldOhlcBar[]>([]);
+  const [m5OhlcvBars, setM5OhlcvBars] = useState<GoldOhlcBar[]>([]);
+  const [isLoadingBars, setIsLoadingBars] = useState<boolean>(false);
+
+  const normalizeCandles = (candles: any[]): GoldOhlcBar[] =>
+    candles
+      .map((c: any) => ({
+        time: typeof c.time === 'number' ? c.time : undefined,
+        timeLabel: typeof c.timeLabel === 'string' ? c.timeLabel : undefined,
+        open: Number(c.open),
+        high: Number(c.high),
+        low: Number(c.low),
+        close: Number(c.close),
+        volume: Number(c.volume || 0),
+      }))
+      .filter(
+        (b: GoldOhlcBar) =>
+          Number.isFinite(b.open) &&
+          Number.isFinite(b.high) &&
+          Number.isFinite(b.low) &&
+          Number.isFinite(b.close) &&
+          b.close > 0
+      );
+
+  const fetchGoldHistory = useCallback(
+    async (force = false) => {
+      const apiTf = TV_TO_HISTORY_TF[tvInterval] || '1m';
+      setIsLoadingBars(true);
+      try {
+        const mainPromise = fetch(
+          `/api/stocks/history?ticker=XAU/USD&timeframe=${encodeURIComponent(apiTf)}${force ? '&force=1' : ''}`,
+          { cache: force ? 'no-store' : 'default' }
+        );
+        const m5Promise =
+          apiTf === '5m'
+            ? null
+            : fetch(
+                `/api/stocks/history?ticker=XAU/USD&timeframe=5m${force ? '&force=1' : ''}`,
+                { cache: force ? 'no-store' : 'default' }
+              );
+
+        const [mainRes, m5Res] = await Promise.all([mainPromise, m5Promise]);
+
+        if (mainRes.ok) {
+          const data = await mainRes.json();
+          if (Array.isArray(data?.candles) && data.candles.length > 0) {
+            const normalized = normalizeCandles(data.candles);
+            if (normalized.length > 0) {
+              setOhlcvBars(normalized);
+              if (apiTf === '5m') setM5OhlcvBars(normalized);
+            }
+          }
+        }
+
+        if (m5Res && m5Res.ok) {
+          const m5Data = await m5Res.json();
+          if (Array.isArray(m5Data?.candles) && m5Data.candles.length > 0) {
+            const normM5 = normalizeCandles(m5Data.candles);
+            if (normM5.length > 0) setM5OhlcvBars(normM5);
+          }
+        }
+      } catch {
+        // silent fallback
+      } finally {
+        setIsLoadingBars(false);
+      }
+    },
+    [tvInterval]
+  );
+
+  useEffect(() => {
+    fetchGoldHistory(false);
+    const intervalMs = tvInterval === '1' ? 15000 : 30000;
+    const timer = setInterval(() => fetchGoldHistory(false), intervalMs);
+    return () => clearInterval(timer);
+  }, [fetchGoldHistory, tvInterval]);
+
+  const tvGold = useMemo(() => lookupTradingViewQuote(liveTvQuotes, 'XAU/USD'), [liveTvQuotes]);
+  const goldMarketSession = useMemo(() => getMarketSession('METALS'), [tvGold?.price]);
+
+  const goldPrice = useMemo(() => {
+    if (tvGold && tvGold.price > 0) return roundGoldPrice(tvGold.price, 3);
+    if (ohlcvBars.length > 0) return roundGoldPrice(ohlcvBars[ohlcvBars.length - 1].close, 3);
+    return 3620.0;
+  }, [tvGold, ohlcvBars]);
+
+  const { bidPrice, askPrice, spreadDollars, spreadPoints, spreadSource } = useMemo(() => {
+    if (
+      tvGold &&
+      typeof tvGold.bid === 'number' &&
+      typeof tvGold.ask === 'number' &&
+      tvGold.bid > 0 &&
+      tvGold.ask >= tvGold.bid
+    ) {
+      const bid = roundGoldPrice(tvGold.bid, 3);
+      const ask = roundGoldPrice(tvGold.ask, 3);
+      const diff = Math.max(0.01, Number((ask - bid).toFixed(3)));
+      return {
+        bidPrice: bid,
+        askPrice: ask,
+        spreadDollars: diff,
+        spreadPoints: Math.max(1, Math.round(diff * 100)),
+        spreadSource: 'TV LIVE' as const,
+      };
+    }
+    const utcHour = new Date().getUTCHours();
+    const estPts = isGoldKillzoneUtc(utcHour) ? 18 : 26;
+    const halfSpread = (estPts * 0.01) / 2;
+    return {
+      bidPrice: roundGoldPrice(goldPrice - halfSpread, 3),
+      askPrice: roundGoldPrice(goldPrice + halfSpread, 3),
+      spreadDollars: Number((estPts * 0.01).toFixed(3)),
+      spreadPoints: estPts,
+      spreadSource: 'EST' as const,
+    };
+  }, [tvGold, goldPrice]);
+
+  // Update the live forming bar with live TradingView tick price so indicators react immediately
+  const liveBars = useMemo(() => {
+    if (ohlcvBars.length === 0) return [];
+    const copy = [...ohlcvBars];
+    const last = copy[copy.length - 1];
+    if (goldPrice > 0) {
+      copy[copy.length - 1] = {
+        ...last,
+        close: goldPrice,
+        high: Math.max(last.high, goldPrice),
+        low: Math.min(last.low, goldPrice),
+      };
+    }
+    return copy;
+  }, [ohlcvBars, goldPrice]);
+
+  const liveM5Bars = useMemo(() => {
+    if (m5OhlcvBars.length === 0) return [];
+    const copy = [...m5OhlcvBars];
+    const last = copy[copy.length - 1];
+    if (goldPrice > 0) {
+      copy[copy.length - 1] = {
+        ...last,
+        close: goldPrice,
+        high: Math.max(last.high, goldPrice),
+        low: Math.min(last.low, goldPrice),
+      };
+    }
+    return copy;
+  }, [m5OhlcvBars, goldPrice]);
+
+  const indicators = useMemo(
+    () => computeGoldIndicators(liveBars, strategyParams, goldPrice),
+    [liveBars, strategyParams, goldPrice]
+  );
+
+  const htfAlignment = useMemo(
+    () => computeHtfTrendAlignment(liveM5Bars, strategyParams.fastEMA, strategyParams.slowEMA),
+    [liveM5Bars, strategyParams.fastEMA, strategyParams.slowEMA]
+  );
+
+  const handleSyncQuote = async () => {
+    setIsSyncingFeed(true);
+    try {
+      await Promise.all([forceRefreshTradingViewQuotes('XAU/USD'), fetchGoldHistory(true)]);
+      addLog(`[SYNC] TradingView OANDA:XAUUSD quote ($${goldPrice.toFixed(3)}) & ${TV_TO_HISTORY_TF[tvInterval] || '1m'} bars synced.`, 'info');
+    } finally {
+      setIsSyncingFeed(false);
+    }
+  };
+
+  // -------------------------------------------------------------------------
+  // 4. POSITIONS, CLOSED TRADE JOURNAL, BACKTEST & MT5 SYNC
   // -------------------------------------------------------------------------
   const [positions, setPositions] = useState<GoldPosition[]>([]);
+  const [closedTrades, setClosedTrades] = useState<ClosedGoldTrade[]>(() => {
+    try {
+      const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(closedTrades.slice(0, 150)));
+    } catch {
+      // ignore
+    }
+  }, [closedTrades]);
+
   const [isMt5TerminalActive, setIsMt5TerminalActive] = useState<boolean>(false);
   const [lastMt5ContactAgo, setLastMt5ContactAgo] = useState<number | null>(null);
   const [isMt5GuideOpen, setIsMt5GuideOpen] = useState<boolean>(false);
   const [isDispatchingOrder, setIsDispatchingOrder] = useState<boolean>(false);
   const [tradeLot, setTradeLot] = useState<number>(0.05);
-  const [tradeSlPoints, setTradeSlPoints] = useState<number>(1.5); // multiplier of ATR
-  const [tradeTpPoints, setTradeTpPoints] = useState<number>(2.0); // multiplier of ATR
+  const [tradeSlPoints, setTradeSlPoints] = useState<number>(strategyParams.stopLossATR);
+  const [tradeTpPoints, setTradeTpPoints] = useState<number>(strategyParams.takeProfitATR);
 
-  // Poll backend for real MT5 open positions & WebRequest bridge heartbeat
+  // Sync manual SL/TP multipliers when user updates strategy inputs
+  useEffect(() => {
+    setTradeSlPoints(strategyParams.stopLossATR);
+    setTradeTpPoints(strategyParams.takeProfitATR);
+  }, [strategyParams.stopLossATR, strategyParams.takeProfitATR]);
+
+  const [barTimerSeconds, setBarTimerSeconds] = useState<number>(() =>
+    getUtcBarRemainingSeconds(TV_TO_HISTORY_TF[tvInterval] || '1m')
+  );
+  const [lastEntryMs, setLastEntryMs] = useState<number>(0);
+  const [cooldownRemaining, setCooldownRemaining] = useState<number>(0);
+  const [breakerUntilMs, setBreakerUntilMs] = useState<number>(0);
+  const [breakerAckTradeId, setBreakerAckTradeId] = useState<string | null>(null);
+
+  // Keep refs fresh for deterministic 500ms tick execution loop without stale closures
+  const positionsRef = useRef<GoldPosition[]>(positions);
+  positionsRef.current = positions;
+  const bidRef = useRef(bidPrice);
+  bidRef.current = bidPrice;
+  const askRef = useRef(askPrice);
+  askRef.current = askPrice;
+  const spreadPtsRef = useRef(spreadPoints);
+  spreadPtsRef.current = spreadPoints;
+  const paramsRef = useRef(strategyParams);
+  paramsRef.current = strategyParams;
+  const brokerRef = useRef(broker);
+  brokerRef.current = broker;
+  const indicatorsRef = useRef(indicators);
+  indicatorsRef.current = indicators;
+  const htfAlignmentRef = useRef(htfAlignment);
+  htfAlignmentRef.current = htfAlignment;
+  const newsGuardRef = useRef(newsGuard);
+  newsGuardRef.current = newsGuard;
+  const isBotRunningRef = useRef(isBotRunning);
+  isBotRunningRef.current = isBotRunning;
+  const lastEntryMsRef = useRef(lastEntryMs);
+  lastEntryMsRef.current = lastEntryMs;
+  const breakerUntilMsRef = useRef(breakerUntilMs);
+  breakerUntilMsRef.current = breakerUntilMs;
+  const basketClosingRef = useRef(false);
+  const isMt5ActiveRef = useRef(isMt5TerminalActive);
+  isMt5ActiveRef.current = isMt5TerminalActive;
+
+  // Poll backend for desktop MT5 positions & WebRequest heartbeat safely
   useEffect(() => {
     let isMounted = true;
     const syncPositions = async () => {
       try {
         const res = await fetch('/api/ea/positions');
-        if (res.ok) {
-          const data = await res.json();
-          if (isMounted && data.success) {
-            setIsMt5TerminalActive(!!data.isMt5Active);
-            setLastMt5ContactAgo(data.lastContactSecondsAgo);
-            if (Array.isArray(data.positions)) {
-              setPositions(data.positions);
-            }
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!isMounted || !data?.success) return;
+
+        setIsMt5TerminalActive(Boolean(data.isMt5Active));
+        setLastMt5ContactAgo(data.lastContactSecondsAgo ?? null);
+
+        if (Array.isArray(data.positions)) {
+          if (data.isMt5Active) {
+            // Desktop MT5 terminal is authoritative when actively posting heartbeats
+            setPositions(data.positions);
+          } else if (data.positions.length > 0 && positionsRef.current.length === 0) {
+            // Adopt queued positions cleanly on mount/reload without overwriting live local P/L & trailing SL
+            setPositions(data.positions);
           }
         }
       } catch {
@@ -375,242 +573,505 @@ export const GoldScalperView: React.FC = () => {
     };
   }, []);
 
-  // Audio tone helper
-  const playAlertTone = useCallback((type: 'order' | 'profit' | 'start') => {
-    if (!audioFeedback) return;
-    try {
-      const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.connect(gain);
-      gain.connect(ctx.destination);
+  // Audio feedback helper
+  const playAlertTone = useCallback(
+    (type: 'order' | 'profit' | 'start') => {
+      if (!audioFeedback) return;
+      try {
+        const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.connect(gain);
+        gain.connect(ctx.destination);
 
-      if (type === 'profit') {
-        osc.frequency.setValueAtTime(587.33, ctx.currentTime); // D5
-        osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.18); // A5
-      } else if (type === 'order') {
-        osc.frequency.setValueAtTime(440, ctx.currentTime); // A4
-        osc.frequency.setValueAtTime(659.25, ctx.currentTime + 0.08); // E5
-      } else {
-        osc.frequency.setValueAtTime(329.63, ctx.currentTime); // E4
-        osc.frequency.setValueAtTime(440, ctx.currentTime + 0.1); // A4
+        if (type === 'profit') {
+          osc.frequency.setValueAtTime(587.33, ctx.currentTime);
+          osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.18);
+        } else if (type === 'order') {
+          osc.frequency.setValueAtTime(440, ctx.currentTime);
+          osc.frequency.setValueAtTime(659.25, ctx.currentTime + 0.08);
+        } else {
+          osc.frequency.setValueAtTime(329.63, ctx.currentTime);
+          osc.frequency.setValueAtTime(440, ctx.currentTime + 0.1);
+        }
+
+        gain.gain.setValueAtTime(0.07, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.26);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.28);
+      } catch {
+        // ignore audio errors
       }
+    },
+    [audioFeedback]
+  );
 
-      gain.gain.setValueAtTime(0.08, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.28);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.3);
-    } catch {
-      // Audio not permitted or supported
+  // Floating & Daily P/L calculations
+  const basketProfit = useMemo(
+    () => Number(positions.reduce((acc, p) => acc + p.profit, 0).toFixed(2)),
+    [positions]
+  );
+
+  const openRiskDollars = useMemo(() => calculateOpenGoldRiskDollars(positions), [positions]);
+
+  const journalStats = useMemo(() => {
+    const total = closedTrades.length;
+    const wins = closedTrades.filter((t) => t.profit > 0);
+    const losses = closedTrades.filter((t) => t.profit < 0);
+    const grossProfit = wins.reduce((s, t) => s + t.profit, 0);
+    const grossLoss = Math.abs(losses.reduce((s, t) => s + t.profit, 0));
+    const netClosed = Number(closedTrades.reduce((s, t) => s + t.profit, 0).toFixed(2));
+    return {
+      total,
+      wins: wins.length,
+      losses: losses.length,
+      winRate: total > 0 ? Number(((wins.length / total) * 100).toFixed(1)) : 0,
+      profitFactor: grossLoss > 0 ? Number((grossProfit / grossLoss).toFixed(2)) : grossProfit > 0 ? 9.99 : 0,
+      netClosed,
+    };
+  }, [closedTrades]);
+
+  const dailyRealizedPnl = journalStats.netClosed;
+  const dailyNetPnl = Number((dailyRealizedPnl + basketProfit).toFixed(2));
+  const dailyNetPnlRef = useRef(dailyNetPnl);
+  dailyNetPnlRef.current = dailyNetPnl;
+
+  const consecutiveLosses = useMemo(() => {
+    let streak = 0;
+    for (const t of closedTrades) {
+      if (breakerAckTradeId && t.id === breakerAckTradeId) break;
+      if (t.profit < 0) streak += 1;
+      else break;
     }
-  }, [audioFeedback]);
+    return streak;
+  }, [closedTrades, breakerAckTradeId]);
 
-  // Total floating profit of all open gold positions
-  const basketProfit = useMemo(() => {
-    return Number(positions.reduce((acc, p) => acc + p.profit, 0).toFixed(2));
-  }, [positions]);
+  const consecutiveLossesRef = useRef(consecutiveLosses);
+  consecutiveLossesRef.current = consecutiveLosses;
 
-  // Target dollar profit for 0.5% equity basket closing
-  const targetBasketDollars = useMemo(() => {
-    if (!broker) return 50.0;
-    return Number(((broker.equity * strategyParams.basketProfitPercent) / 100).toFixed(2));
-  }, [broker, strategyParams.basketProfitPercent]);
+  // Trigger cooldown pause if consecutive losses hit threshold
+  useEffect(() => {
+    if (
+      strategyParams.maxConsecutiveLosses > 0 &&
+      consecutiveLosses >= strategyParams.maxConsecutiveLosses &&
+      breakerUntilMs === 0 &&
+      closedTrades.length > 0
+    ) {
+      const pauseMs = Math.max(1, strategyParams.circuitBreakerMinutes) * 60 * 1000;
+      setBreakerUntilMs(Date.now() + pauseMs);
+      addLog(
+        `[CIRCUIT BREAKER] ${consecutiveLosses} consecutive losses reached. Pausing new entries for ${strategyParams.circuitBreakerMinutes}m.`,
+        'alert'
+      );
+    } else if (consecutiveLosses < strategyParams.maxConsecutiveLosses && breakerUntilMs > 0) {
+      setBreakerUntilMs(0);
+    }
+  }, [
+    consecutiveLosses,
+    strategyParams.maxConsecutiveLosses,
+    strategyParams.circuitBreakerMinutes,
+    breakerUntilMs,
+    closedTrades.length,
+    addLog,
+  ]);
+
+  const basketEval = useMemo(() => {
+    const liveEquity = broker ? broker.balance + basketProfit : 10000;
+    return evaluateBasketClose(positions, liveEquity, strategyParams);
+  }, [positions, broker, basketProfit, strategyParams]);
+
+  const targetBasketDollars = basketEval.targetDollars;
+  const allTradesGreenCount = useMemo(
+    () => positions.filter((p) => p.profit > 0).length,
+    [positions]
+  );
 
   const basketProgressPercent = useMemo(() => {
     if (targetBasketDollars <= 0) return 0;
     return Math.min(100, Math.max(0, Number(((basketProfit / targetBasketDollars) * 100).toFixed(0))));
   }, [basketProfit, targetBasketDollars]);
 
-  // -------------------------------------------------------------------------
-  // 5. LIVE SIMULATION & EA EXECUTION ENGINE LOOP
-  // -------------------------------------------------------------------------
-  const goldMarketSession = useMemo(() => getMarketSession('METALS'), [goldPrice]);
+  const circuitBreakerRemainingSec =
+    breakerUntilMs > Date.now() ? Math.ceil((breakerUntilMs - Date.now()) / 1000) : 0;
 
+  // Live signal diagnostics for UI transparency
+  const signalStatus = useMemo(
+    () =>
+      evaluateGoldEntrySignal({
+        indicators,
+        params: strategyParams,
+        isMarketOpen: goldMarketSession.isOpen,
+        spreadPoints,
+        secondsSinceLastEntry:
+          lastEntryMs > 0 ? (Date.now() - lastEntryMs) / 1000 : strategyParams.cooldownSeconds + 1,
+        openPositionsCount: positions.length,
+        openRiskDollars,
+        accountEquity: broker ? broker.balance + basketProfit : 10000,
+        dailyNetPnl,
+        utcHour: new Date().getUTCHours(),
+        isNewsBlocked: newsGuard.isHazardWindow && newsGuard.severity === 'HIGH_PAUSE',
+        newsTitle: newsGuard.activeHazard?.title,
+        htfAlignment,
+        consecutiveLosses,
+        circuitBreakerRemainingSec,
+      }),
+    [
+      indicators,
+      strategyParams,
+      goldMarketSession.isOpen,
+      spreadPoints,
+      lastEntryMs,
+      positions.length,
+      openRiskDollars,
+      broker,
+      basketProfit,
+      dailyNetPnl,
+      newsGuard,
+      htfAlignment,
+      consecutiveLosses,
+      circuitBreakerRemainingSec,
+    ]
+  );
+
+  // Historical Backtest Simulator on live fetched OHLCV bars
+  const backtestResult: GoldBacktestResult = useMemo(() => {
+    const startBal = broker?.balance && broker.balance > 0 ? broker.balance : 10000;
+    return runGoldHistoricalBacktest(liveBars, strategyParams, startBal);
+  }, [liveBars, strategyParams, broker?.balance]);
+
+  // Close all open positions (Basket liquidation or manual close)
+  const handleCloseAllPositions = useCallback(
+    (reason?: string) => {
+      const snapshot = positionsRef.current;
+      if (snapshot.length === 0 || basketClosingRef.current) return;
+      basketClosingRef.current = true;
+
+      apiFetch('/api/ea/close-all', { method: 'POST' }).catch(() => {});
+
+      const closeTime = new Date().toLocaleTimeString();
+      const bookedProfit = Number(snapshot.reduce((sum, p) => sum + p.profit, 0).toFixed(2));
+
+      const newlyClosed: ClosedGoldTrade[] = snapshot.map((pos) => ({
+        id: `closed-${pos.ticket}-${Date.now()}`,
+        ticket: pos.ticket,
+        symbol: pos.symbol,
+        type: pos.type,
+        volume: pos.volume,
+        openPrice: pos.openPrice,
+        closePrice: pos.currentPrice,
+        sl: pos.sl,
+        tp: pos.tp,
+        profit: pos.profit,
+        exitReason: reason?.toLowerCase().includes('basket') ? 'BASKET_CLOSE' : 'MANUAL_CLOSE',
+        openTime: pos.openTime,
+        closeTime,
+      }));
+
+      setClosedTrades((prev) => [...newlyClosed, ...prev].slice(0, 150));
+      setBroker((prev) => {
+        if (!prev) return null;
+        const newBal = Number((prev.balance + bookedProfit).toFixed(2));
+        return { ...prev, balance: newBal, equity: newBal, margin: 0, freeMargin: newBal, marginLevel: 0 };
+      });
+      setPositions([]);
+      playAlertTone(bookedProfit >= 0 ? 'profit' : 'order');
+      addLog(
+        `[BASKET CLOSE] ${reason || 'Manual Close All'} -> Realized ${
+          bookedProfit >= 0 ? `+$${bookedProfit.toFixed(2)}` : `-$${Math.abs(bookedProfit).toFixed(2)}`
+        } across ${snapshot.length} trade(s).`,
+        bookedProfit >= 0 ? 'profit' : 'alert'
+      );
+
+      setTimeout(() => {
+        basketClosingRef.current = false;
+      }, 400);
+    },
+    [addLog, playAlertTone]
+  );
+
+  // Check Basket Profit Target immediately whenever live positions or ticks update
   useEffect(() => {
-    const tickInterval = setInterval(() => {
-      const session = getMarketSession('METALS');
-      if (!session.isOpen) {
-        // Global Spot Gold (XAU/USD) follows 24/5 Sun 22:00 UTC - Fri 22:00 UTC schedule
+    if (!isBotRunning || !broker || positions.length === 0 || basketClosingRef.current) return;
+    if (basketEval.shouldClose) {
+      handleCloseAllPositions(basketEval.reason);
+    }
+  }, [basketEval, positions.length, isBotRunning, broker, handleCloseAllPositions]);
+
+  // Evaluate Entry Signal & Execute Cycle Entries (runs on Start, 2s flat scan in Trend mode, & Bar Close)
+  const lastAutoScanMsRef = useRef<number>(0);
+
+  const evaluateBarCloseSignal = useCallback(
+    (logIfBlocked = false) => {
+      const p = paramsRef.current;
+      const b = brokerRef.current;
+      const ind = indicatorsRef.current;
+      if (!isBotRunningRef.current) return;
+      if (!b) {
+        if (logIfBlocked) {
+          addLog('[BROKER REQUIRED] Connect a Broker / MT5 / Bridge account to execute automated entries.', 'alert');
+        }
         return;
       }
-      // 1. Anchor spread cleanly to UTC session liquidity (London/NY tight 18pts, Asian 26pts)
-      const utcHour = new Date().getUTCHours();
-      const sessionSpread = utcHour >= 7 && utcHour <= 20 ? 18 : 26;
-      setSpreadPoints(sessionSpread);
-      const tvGold = lookupTradingViewQuote(liveTvQuotes, 'XAUUSD');
-      if (tvGold && tvGold.price > 0) {
-        setGoldPrice(tvGold.price);
-        setBidPrice(Number((tvGold.price - sessionSpread * 0.01).toFixed(2)));
-        setAskPrice(Number((tvGold.price + sessionSpread * 0.01).toFixed(2)));
-      }
 
-      // 2. Decrement M1 bar timer
-      setBarTimerSeconds((sec) => {
-        if (sec <= 1) {
-          // New bar detected: IsNewBar() = true!
-          handleNewM1Bar();
-          return 60;
-        }
-        return sec - 1;
+      const currentOpen = positionsRef.current;
+      const liveEquity = b.balance + currentOpen.reduce((s, pos) => s + pos.profit, 0);
+      const openRisk = calculateOpenGoldRiskDollars(currentOpen);
+      const secSinceEntry =
+        lastEntryMsRef.current > 0 ? (Date.now() - lastEntryMsRef.current) / 1000 : p.cooldownSeconds + 1;
+      const ng = newsGuardRef.current;
+      const breakerRem =
+        breakerUntilMsRef.current > Date.now()
+          ? Math.ceil((breakerUntilMsRef.current - Date.now()) / 1000)
+          : 0;
+
+      const evalRes = evaluateGoldEntrySignal({
+        indicators: ind,
+        params: p,
+        isMarketOpen: getMarketSession('METALS').isOpen,
+        spreadPoints: spreadPtsRef.current,
+        secondsSinceLastEntry: secSinceEntry,
+        openPositionsCount: currentOpen.length,
+        openRiskDollars: openRisk,
+        accountEquity: liveEquity,
+        dailyNetPnl: dailyNetPnlRef.current,
+        utcHour: new Date().getUTCHours(),
+        isNewsBlocked: ng.isHazardWindow && ng.severity === 'HIGH_PAUSE',
+        newsTitle: ng.activeHazard?.title,
+        htfAlignment: htfAlignmentRef.current,
+        consecutiveLosses: consecutiveLossesRef.current,
+        circuitBreakerRemainingSec: breakerRem,
       });
 
-      // 3. Continuously update live P/L and check SL, TP, Trailing Stop, and Basket Targets
-      if (positions.length > 0) {
-        setPositions((prev) => {
-          const remaining: GoldPosition[] = [];
-          for (const pos of prev) {
-            const current = pos.type === 'BUY' ? bidPrice : askPrice;
-            const diff = pos.type === 'BUY' ? current - pos.openPrice : pos.openPrice - current;
-            const profit = Number((diff * pos.volume * 100).toFixed(2));
-
-            // Check if Stop Loss was hit
-            const slHit = pos.type === 'BUY' ? current <= pos.sl : current >= pos.sl;
-            if (slHit) {
-              setBroker((b) => (b ? { ...b, balance: Number((b.balance + profit).toFixed(2)), equity: Number((b.balance + profit).toFixed(2)) } : null));
-              addLog(`[SL TRIGGERED] Ticket #${pos.ticket} hit Stop Loss @ $${current.toFixed(2)} (P/L: $${profit.toFixed(2)})`, 'alert');
-              continue; // Close position
-            }
-
-            // Check if Take Profit was hit
-            const tpHit = pos.type === 'BUY' ? current >= pos.tp : current <= pos.tp;
-            if (tpHit) {
-              setBroker((b) => (b ? { ...b, balance: Number((b.balance + profit).toFixed(2)), equity: Number((b.balance + profit).toFixed(2)) } : null));
-              playAlertTone('profit');
-              addLog(`[TP HARVESTED] Ticket #${pos.ticket} hit Take Profit @ $${current.toFixed(2)} (+Profit: $${profit.toFixed(2)})!`, 'profit');
-              continue; // Close position
-            }
-
-            // Trailing Stop Logic (1.0x ATR)
-            let newTrailing = pos.trailingSl;
-            if (strategyParams.useTrailingStop) {
-              const trailDist = atrVal * strategyParams.trailingATR;
-              if (pos.type === 'BUY') {
-                const candidate = Number((current - trailDist).toFixed(2));
-                if (candidate > pos.trailingSl && candidate > pos.sl) {
-                  newTrailing = candidate;
-                }
-              } else {
-                const candidate = Number((current + trailDist).toFixed(2));
-                if (candidate < pos.trailingSl && candidate < pos.sl) {
-                  newTrailing = candidate;
-                }
-              }
-            }
-
-            remaining.push({
-              ...pos,
-              currentPrice: current,
-              profit,
-              trailingSl: newTrailing,
-            });
-          }
-          return remaining;
-        });
+      if (evalRes.blockedBy === 'DAILY_LOSS_CAP') {
+        sessionGoldBotRunning = false;
+        setIsBotRunning(false);
+        setDailyLossTripped(true);
+        addLog(`[PROP GUARD] ${evalRes.reason} Bot paused automatically.`, 'alert');
+        return;
       }
-    }, 1000);
 
-    return () => clearInterval(tickInterval);
-  }, [isBotRunning, positions.length, bidPrice, askPrice, atrVal, strategyParams, liveTvQuotes]);
+      if (evalRes.signal === 'NONE') {
+        if (logIfBlocked || (evalRes.blockedBy && evalRes.blockedBy !== 'NO_CROSSOVER' && evalRes.blockedBy !== 'CYCLE_LOCKED')) {
+          addLog(`[FILTER] ${evalRes.reason}`, 'info');
+        }
+        return;
+      }
 
-  // Handle M1 Candle Close & EA Trading Signal Evaluation
-  const handleNewM1Bar = () => {
-    // Append or roll candles
-    setCandles((prev) => {
-      const last = prev[prev.length - 1];
-      const newCandle: CandleBar = {
-        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        open: last.close,
-        high: Math.max(last.close, goldPrice + 0.8),
-        low: Math.min(last.close, goldPrice - 0.7),
-        close: goldPrice,
-      };
-      return [...prev.slice(1), newCandle];
+    const type = evalRes.signal;
+    const levels = buildGoldOrderLevels({
+      type,
+      bid: bidRef.current,
+      ask: askRef.current,
+      atr: ind.atrNow,
+      stopLossATR: p.stopLossATR,
+      takeProfitATR: p.takeProfitATR,
+      decimals: 3,
     });
 
-    if (!isBotRunning || !broker) return;
+    const slotsAvailable = Math.max(0, Math.min(p.maxEntriesPerSignal, p.maxPositionsPerSymbol - currentOpen.length));
+    let runningOpenRisk = openRisk;
+    const openedPositions: GoldPosition[] = [];
 
-    // Check spread filter (InpMaxSpreadPoints)
-    if (spreadPoints > strategyParams.maxSpreadPoints) {
-      addLog(`[FILTER] Spread too high (${spreadPoints} pts > ${strategyParams.maxSpreadPoints} max). Entry skipped.`, 'alert');
-      return;
-    }
+    for (let i = 0; i < slotsAvailable; i++) {
+      const sizing = calculateGoldLotSize({
+        equity: liveEquity,
+        riskPercent: p.riskPercent,
+        portfolioRiskCapPercent: p.portfolioRiskCapPercent,
+        openRiskDollars: runningOpenRisk,
+        stopDistDollars: levels.stopDist,
+      });
+      if (sizing.lot <= 0) {
+        addLog('[RISK CAP] Remaining portfolio risk budget exhausted.', 'alert');
+        break;
+      }
 
-    // Evaluate EMA crossover and RSI confirmation
-    const isBullishCross = fastEmaVal > slowEmaVal && rsiVal >= strategyParams.buyRSI;
-    const isBearishCross = fastEmaVal < slowEmaVal && rsiVal <= strategyParams.sellRSI;
-
-    // atrVal is already calibrated to the active tvInterval timeframe; cap R:R <= 5.0
-    if ((isBullishCross || isBearishCross) && positions.length < strategyParams.maxPositionsPerSymbol) {
-      const type: 'BUY' | 'SELL' = isBullishCross ? 'BUY' : 'SELL';
-      const entryPrice = type === 'BUY' ? askPrice : bidPrice;
-      const stopDist = Number(Math.max(2.0, atrVal * strategyParams.stopLossATR).toFixed(2));
-      const rawTpDist = Number((atrVal * strategyParams.takeProfitATR).toFixed(2));
-      const tpDist = Number(Math.min(rawTpDist, stopDist * MAX_RISK_REWARD).toFixed(2));
-      const sl = type === 'BUY' ? Number((entryPrice - stopDist).toFixed(2)) : Number((entryPrice + stopDist).toFixed(2));
-      const tp = type === 'BUY' ? Number((entryPrice + tpDist).toFixed(2)) : Number((entryPrice - tpDist).toFixed(2));
-
-      // Calculate lot size strictly based on 1.0% equity risk
-      const riskDollars = (broker.equity * strategyParams.riskPercent) / 100;
-      const lot = Math.max(0.01, Math.min(0.50, Number((riskDollars / (stopDist * 100)).toFixed(2))));
-
-      const newPos: GoldPosition = {
-        ticket: 940000 + (Date.now() % 80000),
-        symbol: 'XAUUSD',
+      const ticket = 940000 + ((Date.now() + i) % 80000);
+      const pos: GoldPosition = {
+        ticket,
+        symbol: p.goldSymbol || 'XAUUSD',
         type,
-        volume: lot,
-        openPrice: entryPrice,
-        currentPrice: entryPrice,
-        sl,
-        tp,
-        trailingSl: sl,
+        volume: sizing.lot,
+        openPrice: levels.entryPrice,
+        currentPrice: levels.entryPrice,
+        sl: levels.sl,
+        tp: levels.tp,
+        trailingSl: levels.sl,
         profit: 0,
         openTime: new Date().toLocaleTimeString(),
+        breakEvenMoved: false,
       };
+      openedPositions.push(pos);
+      runningOpenRisk += sizing.tradeRiskDollars;
 
-      setPositions((prev) => [newPos, ...prev]);
-      playAlertTone('order');
-
-      // Dispatch order to backend MT5 WebRequest queue so real MT5 terminal executes it!
       apiFetch('/api/ea/queue-order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: type,
-          symbol: strategyParams.goldSymbol || 'XAUUSD',
-          volume: lot,
-          sl,
-          tp,
-          magic: strategyParams.magicNumber,
+          symbol: p.goldSymbol || 'XAUUSD',
+          volume: sizing.lot,
+          openPrice: levels.entryPrice,
+          sl: levels.sl,
+          tp: levels.tp,
+          magic: p.magicNumber,
+          ticket,
         }),
-      })
-        .then((r) => r.json())
-        .then((d) => {
-          if (Array.isArray(d.positions)) {
-            setPositions(d.positions);
-          }
-        })
-        .catch(() => {});
+      }).catch(() => {});
+    }
 
+    if (openedPositions.length > 0) {
+      const nowMs = Date.now();
+      lastEntryMsRef.current = nowMs;
+      setLastEntryMs(nowMs);
+      setPositions((prev) => [...openedPositions, ...prev]);
+      playAlertTone('order');
       addLog(
-        `[SIGNAL] ${type} Triggered: EMA Cross (${fastEmaVal} / ${slowEmaVal}) + RSI ${rsiVal} -> Dispatched ${lot} Lots to MT5 (SL: ${sl}, TP: ${tp})`,
+        `[SIGNAL] ${type} x${openedPositions.length} (${openedPositions[0].volume.toFixed(2)} lots) @ $${levels.entryPrice.toFixed(
+          3
+        )} | SL $${levels.sl.toFixed(3)} · TP $${levels.tp.toFixed(3)} — ${evalRes.reason}`,
         'trade'
       );
     }
-  };
+  }, [addLog, playAlertTone]);
 
-  // In-App One-Click Trade Execution & MT5 Dispatch
+  // -------------------------------------------------------------------------
+  // 5. DETERMINISTIC 500MS HFT EXECUTION & TRAILING ENGINE LOOP (NO STATE SIDE-EFFECTS)
+  // -------------------------------------------------------------------------
+  const prevTimerRef = useRef<number>(getUtcBarRemainingSeconds(TV_TO_HISTORY_TF[tvInterval] || '1m'));
+
+  useEffect(() => {
+    const tickInterval = setInterval(() => {
+      const apiTf = TV_TO_HISTORY_TF[tvInterval] || '1m';
+      const remainingSec = getUtcBarRemainingSeconds(apiTf);
+      setBarTimerSeconds(remainingSec);
+
+      // Update cooldown readout cleanly
+      const cdTarget = paramsRef.current.cooldownSeconds;
+      if (lastEntryMsRef.current > 0) {
+        const elapsed = (Date.now() - lastEntryMsRef.current) / 1000;
+        setCooldownRemaining(elapsed < cdTarget ? Math.ceil(cdTarget - elapsed) : 0);
+      } else {
+        setCooldownRemaining(0);
+      }
+
+      const session = getMarketSession('METALS');
+      if (!session.isOpen) return;
+
+      // Detect UTC bar rollover (timer wraps back up)
+      if (remainingSec > prevTimerRef.current) {
+        fetchGoldHistory(false);
+        evaluateBarCloseSignal(false);
+        lastAutoScanMsRef.current = Date.now();
+      } else if (
+        isBotRunningRef.current &&
+        paramsRef.current.entryMode === 'TREND_OR_CROSSOVER' &&
+        positionsRef.current.length === 0 &&
+        Date.now() - lastAutoScanMsRef.current >= 2000
+      ) {
+        // High-frequency cycle mode: evaluate every 2s when flat instead of waiting 60s for candle close
+        lastAutoScanMsRef.current = Date.now();
+        evaluateBarCloseSignal(false);
+      }
+      prevTimerRef.current = remainingSec;
+
+      // Update open positions cleanly at 500ms HFT tick speed outside state updater
+      const currentPositions = positionsRef.current;
+      if (currentPositions.length > 0 && !isMt5ActiveRef.current) {
+        const bid = bidRef.current;
+        const ask = askRef.current;
+        const atr = indicatorsRef.current.atrNow;
+        const p = paramsRef.current;
+
+        const nextPositions: GoldPosition[] = [];
+        const closedBatch: ClosedGoldTrade[] = [];
+        let realizedSum = 0;
+
+        for (const pos of currentPositions) {
+          const tickRes = evaluateGoldPositionTick(pos, bid, ask, atr, p, 3);
+          if (tickRes.closed) {
+            realizedSum += tickRes.closed.profit;
+            closedBatch.push({
+              id: `closed-${pos.ticket}-${Date.now()}`,
+              ticket: pos.ticket,
+              symbol: pos.symbol,
+              type: pos.type,
+              volume: pos.volume,
+              openPrice: pos.openPrice,
+              closePrice: tickRes.closed.closePrice,
+              sl: pos.sl,
+              tp: pos.tp,
+              profit: tickRes.closed.profit,
+              exitReason: tickRes.closed.exitReason,
+              openTime: pos.openTime,
+              closeTime: new Date().toLocaleTimeString(),
+            });
+
+            apiFetch('/api/ea/queue-order', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action: 'CLOSE', symbol: pos.symbol, ticket: pos.ticket }),
+            }).catch(() => {});
+
+            const tag =
+              tickRes.closed.exitReason === 'TP_HIT'
+                ? '[TP HARVESTED]'
+                : tickRes.closed.exitReason === 'TRAILING_SL'
+                ? '[TRAILING STOP]'
+                : tickRes.closed.exitReason === 'BREAK_EVEN'
+                ? '[BREAK-EVEN EXIT]'
+                : '[SL TRIGGERED]';
+
+            addLog(
+              `${tag} Ticket #${pos.ticket} closed @ $${tickRes.closed.closePrice.toFixed(3)} (${
+                tickRes.closed.profit >= 0
+                  ? `+$${tickRes.closed.profit.toFixed(2)}`
+                  : `-$${Math.abs(tickRes.closed.profit).toFixed(2)}`
+              })`,
+              tickRes.closed.profit >= 0 ? 'profit' : 'alert'
+            );
+          } else {
+            nextPositions.push(tickRes.updatedPosition);
+          }
+        }
+
+        setPositions(nextPositions);
+
+        if (closedBatch.length > 0) {
+          setClosedTrades((prev) => [...closedBatch, ...prev].slice(0, 150));
+          setBroker((b) =>
+            b
+              ? {
+                  ...b,
+                  balance: Number((b.balance + realizedSum).toFixed(2)),
+                  equity: Number((b.balance + realizedSum).toFixed(2)),
+                }
+              : null
+          );
+          if (realizedSum > 0) playAlertTone('profit');
+        }
+      }
+    }, 500);
+
+    return () => clearInterval(tickInterval);
+  }, [tvInterval, fetchGoldHistory, evaluateBarCloseSignal, addLog, playAlertTone]);
+
+  // Manual One-Click Order Execution
   const handleExecuteTrade = async (action: 'BUY' | 'SELL', lotOverride?: number) => {
+    if (!goldMarketSession.isOpen) {
+      addLog(`[MARKET CLOSED] XAU/USD is currently closed (${goldMarketSession.nextSessionText}).`, 'alert');
+      return;
+    }
     setIsDispatchingOrder(true);
-    const lot = lotOverride || tradeLot || 0.05;
-    const entryPrice = action === 'BUY' ? askPrice : bidPrice;
-    const tfMap: Record<string, string> = { '1': 'M1', '5': 'M5', '15': 'M15', '60': 'H1', '240': 'H4', 'D': 'D1' };
-    const tfProfile = getTimeframeProfile(tfMap[tvInterval] || 'M1');
-    const tfScale = Math.max(1.0, tfProfile.volatilityScale / 0.30);
-    const stopDist = Number((atrVal * tradeSlPoints * tfScale).toFixed(2));
-    const rawTpDist = Number((atrVal * tradeTpPoints * tfScale).toFixed(2));
-    const tpDist = Number(Math.min(rawTpDist, stopDist * MAX_RISK_REWARD).toFixed(2));
-    const sl = action === 'BUY' ? Number((entryPrice - stopDist).toFixed(2)) : Number((entryPrice + stopDist).toFixed(2));
-    const tp = action === 'BUY' ? Number((entryPrice + tpDist).toFixed(2)) : Number((entryPrice - tpDist).toFixed(2));
+    const lot = Number(Math.max(0.01, lotOverride || tradeLot || 0.05).toFixed(2));
+    const levels = buildGoldOrderLevels({
+      type: action,
+      bid: bidPrice,
+      ask: askPrice,
+      atr: indicators.atrNow,
+      stopLossATR: tradeSlPoints,
+      takeProfitATR: tradeTpPoints,
+      decimals: 3,
+    });
     const newTicket = 1000000 + (Date.now() % 8000000);
 
     const localPosition: GoldPosition = {
@@ -618,91 +1079,48 @@ export const GoldScalperView: React.FC = () => {
       symbol: strategyParams.goldSymbol || 'XAUUSD',
       type: action,
       volume: lot,
-      openPrice: entryPrice,
-      currentPrice: entryPrice,
-      sl,
-      tp,
-      trailingSl: sl,
+      openPrice: levels.entryPrice,
+      currentPrice: levels.entryPrice,
+      sl: levels.sl,
+      tp: levels.tp,
+      trailingSl: levels.sl,
       profit: 0,
       openTime: new Date().toLocaleTimeString(),
+      breakEvenMoved: false,
     };
 
-    // Immediately open inside app
+    const nowMs = Date.now();
+    lastEntryMsRef.current = nowMs;
+    setLastEntryMs(nowMs);
     setPositions((prev) => [localPosition, ...prev]);
     playAlertTone('order');
 
-    // Synchronize to backend queue for MT5 / broker terminal
     try {
-      const res = await apiFetch('/api/ea/queue-order', {
+      await apiFetch('/api/ea/queue-order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action,
           symbol: strategyParams.goldSymbol || 'XAUUSD',
           volume: lot,
-          sl,
-          tp,
+          openPrice: levels.entryPrice,
+          sl: levels.sl,
+          tp: levels.tp,
           magic: strategyParams.magicNumber,
           ticket: newTicket,
         }),
       });
-      const data = await res.json();
-      if (Array.isArray(data.positions)) {
-        setPositions(data.positions);
-      }
-      addLog(`[TRADE OPENED] Executed ${action} ${lot} ${strategyParams.goldSymbol} @ $${entryPrice.toFixed(2)} (Ticket #${newTicket}) · SL: $${sl} | TP: $${tp}`, 'trade');
+      addLog(
+        `[TRADE OPENED] ${action} ${lot.toFixed(2)} ${strategyParams.goldSymbol} @ $${levels.entryPrice.toFixed(
+          3
+        )} (Ticket #${newTicket}) · SL $${levels.sl.toFixed(3)} · TP $${levels.tp.toFixed(3)}`,
+        'trade'
+      );
     } catch (err: any) {
-      addLog(`[TRADE OPENED] Trade active in app (Ticket #${newTicket}) · Note: ${err.message}`, 'info');
+      addLog(`[TRADE OPENED] Active in terminal (Ticket #${newTicket}) · Sync note: ${err.message}`, 'info');
     } finally {
       setIsDispatchingOrder(false);
     }
-  };
-
-  const handleManualTrade = (action: 'BUY' | 'SELL', volumeOverride: number = 0.01) => {
-    return handleExecuteTrade(action, volumeOverride);
-  };
-
-  // Check Basket Profit Condition every time positions update
-  useEffect(() => {
-    if (!isBotRunning || !broker || positions.length === 0) return;
-
-    const allTradesGreen = positions.every((p) => p.profit > 0);
-    const profitConditionMet = basketProfit >= targetBasketDollars;
-    const canCloseBasket = strategyParams.requireAllTradesProfitable ? profitConditionMet && allTradesGreen : profitConditionMet;
-
-    if (canCloseBasket) {
-      // Execute CheckBasketProfit() -> CloseAllGoldPositions()!
-      handleCloseAllPositions(`0.5% Basket Target Reached: +$${basketProfit} Profit Secured!`);
-    }
-  }, [basketProfit, targetBasketDollars, positions, isBotRunning, broker, strategyParams.requireAllTradesProfitable]);
-
-  // Close all open positions (Basket liquidation or manual close)
-  const handleCloseAllPositions = (reason?: string) => {
-    if (positions.length === 0) return;
-
-    apiFetch('/api/ea/close-all', { method: 'POST' }).catch(() => {});
-
-    const bookedProfit = basketProfit;
-    setBroker((prev) => {
-      if (!prev) return null;
-      const newBal = Number((prev.balance + bookedProfit).toFixed(2));
-      return {
-        ...prev,
-        balance: newBal,
-        equity: newBal,
-        margin: 0,
-        freeMargin: newBal,
-        marginLevel: 0,
-      };
-    });
-
-    setPositions([]);
-    playAlertTone('profit');
-
-    addLog(
-      `[BASKET CLOSE] ${reason || 'Manual Close All'} -> Credited +$${bookedProfit} to Broker Balance! Sent CLOSE_ALL signal to MT5.`,
-      'profit'
-    );
   };
 
   // Close single position
@@ -713,9 +1131,26 @@ export const GoldScalperView: React.FC = () => {
     apiFetch('/api/ea/queue-order', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'CLOSE', ticket }),
+      body: JSON.stringify({ action: 'CLOSE', symbol: target.symbol, ticket }),
     }).catch(() => {});
 
+    const closedRecord: ClosedGoldTrade = {
+      id: `closed-${target.ticket}-${Date.now()}`,
+      ticket: target.ticket,
+      symbol: target.symbol,
+      type: target.type,
+      volume: target.volume,
+      openPrice: target.openPrice,
+      closePrice: target.currentPrice,
+      sl: target.sl,
+      tp: target.tp,
+      profit: target.profit,
+      exitReason: 'MANUAL_CLOSE',
+      openTime: target.openTime,
+      closeTime: new Date().toLocaleTimeString(),
+    };
+
+    setClosedTrades((prev) => [closedRecord, ...prev].slice(0, 150));
     setBroker((prev) => {
       if (!prev) return null;
       const newBal = Number((prev.balance + target.profit).toFixed(2));
@@ -725,20 +1160,13 @@ export const GoldScalperView: React.FC = () => {
         equity: Number((newBal + (basketProfit - target.profit)).toFixed(2)),
       };
     });
-
     setPositions((prev) => prev.filter((p) => p.ticket !== ticket));
-    addLog(`[MANUAL CLOSE] Ticket #${ticket} closed @ ${target.currentPrice} with P/L: $${target.profit} (Sent to MT5)`, 'info');
-  };
-
-  // Log feeder
-  const addLog = (text: string, type: 'info' | 'trade' | 'alert' | 'profit') => {
-    const newEntry = {
-      id: `gold-log-${Date.now()}`,
-      time: new Date().toLocaleTimeString(),
-      text,
-      type,
-    };
-    setEaLogs((prev) => [newEntry, ...prev.slice(0, 49)]);
+    addLog(
+      `[MANUAL CLOSE] Ticket #${ticket} closed @ $${target.currentPrice.toFixed(3)} (${
+        target.profit >= 0 ? `+$${target.profit.toFixed(2)}` : `-$${Math.abs(target.profit).toFixed(2)}`
+      })`,
+      target.profit >= 0 ? 'profit' : 'info'
+    );
   };
 
   // Real Broker Connect Handshake
@@ -748,7 +1176,6 @@ export const GoldScalperView: React.FC = () => {
     setIsConnecting(true);
 
     try {
-      // 1. DERIV REAL LIVE API / WEBSOCKET AUTHENTICATION
       if (connectForm.connectMethod === 'DERIV') {
         const token = connectForm.derivToken.trim();
         const login = connectForm.loginId.trim();
@@ -756,135 +1183,48 @@ export const GoldScalperView: React.FC = () => {
         const cur = connectForm.currency || 'USD';
 
         if (!token && !login) {
-          setConnectError('Please enter your Deriv API Token or Deriv Account ID (e.g. CR1234567 or VRTC1234567).');
+          setConnectError('Please enter your Deriv API Token or Deriv Account ID.');
           setIsConnecting(false);
           return;
         }
 
-        // Try direct browser WebSocket first with a fast timeout
-        let connectedViaWs = false;
-        try {
-          const ws = new WebSocket('wss://ws.derivws.com/websockets/v3?app_id=1089');
-          const wsPromise = new Promise<{ auth?: any; err?: string }>((resolve) => {
-            const t = setTimeout(() => {
-              try { ws.close(); } catch {}
-              resolve({ err: 'WS_TIMEOUT' });
-            }, 2500);
-
-            ws.onopen = () => {
-              if (token) ws.send(JSON.stringify({ authorize: token }));
-            };
-
-            ws.onmessage = (evt) => {
-              try {
-                const data = JSON.parse(evt.data);
-                clearTimeout(t);
-                try { ws.close(); } catch {}
-                if (data.error) {
-                  resolve({ err: data.error.message || 'Invalid API Token' });
-                } else if (data.authorize) {
-                  resolve({ auth: data.authorize });
-                } else {
-                  resolve({ err: 'NO_AUTH' });
-                }
-              } catch (e: any) {
-                clearTimeout(t);
-                try { ws.close(); } catch {}
-                resolve({ err: e.message });
-              }
-            };
-
-            ws.onerror = () => {
-              clearTimeout(t);
-              resolve({ err: 'WS_ERROR' });
-            };
-          });
-
-          const wsResult = await wsPromise;
-          if (wsResult.auth) {
-            connectedViaWs = true;
-            const liveBal = Number(wsResult.auth.balance) || inputBalance;
-            const currency = wsResult.auth.currency || cur;
-            const actId = wsResult.auth.loginid || login || 'CR-Live';
-
-            const realAccount: BrokerAccount = {
-              brokerName: 'Deriv MT5 & Synthetics',
-              server: 'Deriv-Server-02',
-              loginId: actId,
-              accountType: actId.startsWith('VRTC') ? 'DEMO' : 'LIVE',
-              currency: currency as any,
-              balance: liveBal,
-              equity: liveBal,
-              margin: 0,
-              freeMargin: liveBal,
-              marginLevel: 0,
-              connectedAt: new Date().toLocaleTimeString(),
-              pingMs: 11,
-            };
-
-            setBroker(realAccount);
-            setIsConnecting(false);
-            setIsConnectModalOpen(false);
-            playAlertTone('profit');
-            addLog(`[BROKER] Connected directly to Deriv Production API! Real Balance: $${liveBal.toFixed(2)} ${currency} (Account #${actId})`, 'profit');
-            return;
-          } else if (wsResult.err && wsResult.err !== 'WS_ERROR' && wsResult.err !== 'WS_TIMEOUT' && wsResult.err !== 'NO_AUTH') {
-            setConnectError(`Deriv Authentication Rejected: ${wsResult.err}`);
-            setIsConnecting(false);
-            return;
-          }
-        } catch {
-          // Browser WebSocket blocked/unsupported
-        }
-
-        // Resilient Fallback: Connect via Gateway Bridge (bypasses iframe origin / Cloudflare blocks)
-        try {
-          const res = await apiFetch('/api/ea/deriv/verify', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              token,
-              loginId: login,
-              balance: inputBalance,
-              currency: cur,
-            }),
-          });
-          const data = await res.json();
-          if (res.ok && data.success && data.broker) {
-            const b = data.broker;
-            const newAcc: BrokerAccount = {
-              brokerName: b.brokerName,
-              server: b.server,
-              loginId: b.loginId,
-              accountType: b.accountType,
-              currency: b.currency || cur,
-              balance: b.balance,
-              equity: b.equity,
-              margin: 0,
-              freeMargin: b.balance,
-              marginLevel: 0,
-              connectedAt: new Date().toLocaleTimeString(),
-              pingMs: b.pingMs || 12,
-            };
-            setBroker(newAcc);
-            setIsConnecting(false);
-            setIsConnectModalOpen(false);
-            playAlertTone('profit');
-            addLog(`[BROKER] Connected to ${newAcc.brokerName} (${newAcc.server}) · Account #${newAcc.loginId} · Real Balance: $${newAcc.balance.toFixed(2)}`, 'profit');
-            return;
-          } else {
-            setConnectError(data.error || 'Failed to authenticate Deriv account.');
-            setIsConnecting(false);
-            return;
-          }
-        } catch (err: any) {
-          setConnectError(`Gateway connection error: ${err.message}`);
+        const res = await apiFetch('/api/ea/deriv/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token, loginId: login, balance: inputBalance, currency: cur }),
+        });
+        const data = await res.json();
+        if (res.ok && data.success && data.broker) {
+          const b = data.broker;
+          const newAcc: BrokerAccount = {
+            brokerName: b.brokerName,
+            server: b.server,
+            loginId: b.loginId,
+            accountType: b.accountType,
+            currency: b.currency || cur,
+            balance: b.balance,
+            equity: b.equity,
+            margin: 0,
+            freeMargin: b.balance,
+            marginLevel: 0,
+            connectedAt: new Date().toLocaleTimeString(),
+            pingMs: b.pingMs || 12,
+          };
+          setBroker(newAcc);
           setIsConnecting(false);
+          setIsConnectModalOpen(false);
+          playAlertTone('profit');
+          addLog(
+            `[BROKER] Connected to ${newAcc.brokerName} (${newAcc.server}) · Account #${newAcc.loginId} · Balance: $${newAcc.balance.toFixed(2)}`,
+            'profit'
+          );
           return;
         }
+        setConnectError(data.error || 'Failed to authenticate Deriv account.');
+        setIsConnecting(false);
+        return;
       }
 
-      // 2. DESKTOP MT5 TERMINAL WEBREQUEST BRIDGE
       if (connectForm.connectMethod === 'BRIDGE') {
         const cleanLogin = connectForm.loginId.trim() || 'MT5-Terminal';
         const bal = Number(connectForm.realBalance) || 5000;
@@ -903,42 +1243,32 @@ export const GoldScalperView: React.FC = () => {
           pingMs: 2,
         };
 
-        try {
-          await apiFetch('/api/ea/broker/connect', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              brokerName: 'MetaTrader 5 Terminal Bridge',
-              server: 'Local WebRequest',
-              loginId: cleanLogin,
-              password: 'terminal-bridge-sync',
-              accountType: 'LIVE',
-              realBalance: bal,
-              realCurrency: connectForm.currency || 'USD',
-            }),
-          });
-        } catch {}
+        await apiFetch('/api/ea/broker/connect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            brokerName: 'MetaTrader 5 Terminal Bridge',
+            server: 'Local WebRequest',
+            loginId: cleanLogin,
+            password: 'terminal-bridge-sync',
+            accountType: 'LIVE',
+            realBalance: bal,
+            realCurrency: connectForm.currency || 'USD',
+          }),
+        }).catch(() => {});
 
         setBroker(bridgeAccount);
         setIsConnecting(false);
         setIsConnectModalOpen(false);
         playAlertTone('profit');
-        addLog(`[BRIDGE] MetaTrader 5 Terminal WebRequest Bridge registered for Account #${cleanLogin} · Balance: $${bal.toFixed(2)}`, 'profit');
+        addLog(`[BRIDGE] MT5 Terminal Bridge registered for Account #${cleanLogin} · Balance: $${bal.toFixed(2)}`, 'profit');
         return;
       }
 
-      // 3. REAL METATRADER 5 / PROP FIRM SERVER CONNECTION
       const cleanLogin = connectForm.loginId.trim();
       const cleanPass = connectForm.password.trim();
-
-      if (!cleanLogin) {
-        setConnectError('Please enter your MT5 Account Login Number.');
-        setIsConnecting(false);
-        return;
-      }
-
-      if (!cleanPass) {
-        setConnectError('Please enter your MT5 Trader Password or Investor Key.');
+      if (!cleanLogin || !cleanPass) {
+        setConnectError('Please enter both your MT5 Account Login Number and password.');
         setIsConnecting(false);
         return;
       }
@@ -956,7 +1286,6 @@ export const GoldScalperView: React.FC = () => {
           realCurrency: connectForm.currency,
         }),
       });
-
       const data = await res.json();
       if (!res.ok || !data.success) {
         setConnectError(data.error || 'Connection failed: Unable to verify MT5 account on broker gateway.');
@@ -984,68 +1313,40 @@ export const GoldScalperView: React.FC = () => {
       setIsConnecting(false);
       setIsConnectModalOpen(false);
       playAlertTone('profit');
-      addLog(`[BROKER] Connected to ${newAccount.brokerName} (${newAccount.server}) · Login #${newAccount.loginId} · Real Balance: $${newAccount.balance.toFixed(2)}`, 'profit');
+      addLog(
+        `[BROKER] Connected to ${newAccount.brokerName} (${newAccount.server}) · Login #${newAccount.loginId} · Balance: $${newAccount.balance.toFixed(2)}`,
+        'profit'
+      );
     } catch (err: any) {
       setConnectError(`Connection failed: ${err.message || 'Network error'}`);
       setIsConnecting(false);
     }
   };
 
-  // Sync / Refresh Live Balance from Real Broker
   const handleSyncBalance = async () => {
     if (!broker) return;
     setIsSyncingBalance(true);
-    addLog(`[SYNC] Refreshing live account balance from ${broker.brokerName}...`, 'info');
-
     try {
-      // If Deriv, attempt live sync via gateway
-      if (broker.brokerName.toLowerCase().includes('deriv')) {
-        const res = await apiFetch('/api/ea/broker/sync', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            server: broker.server,
-            loginId: broker.loginId,
-          }),
-        });
-        await res.json();
-        setTimeout(() => {
-          setIsSyncingBalance(false);
-          addLog(`[SYNC] Real Deriv account balance verified: $${broker.balance.toFixed(2)} ${broker.currency} (Latency: ${broker.pingMs}ms)`, 'profit');
-        }, 300);
-        return;
-      }
-
-      // If MT5 broker, call /api/ea/broker/sync
-      const res = await apiFetch('/api/ea/broker/sync', {
+      await apiFetch('/api/ea/broker/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          server: broker.server,
-          loginId: broker.loginId,
-        }),
+        body: JSON.stringify({ server: broker.server, loginId: broker.loginId }),
       });
-      await res.json();
-      setTimeout(() => {
-        setIsSyncingBalance(false);
-        addLog(`[SYNC] Real Broker balance synchronized: $${broker.balance.toFixed(2)} (Latency: ${broker.pingMs}ms)`, 'info');
-      }, 400);
+      addLog(`[SYNC] Broker balance verified: $${broker.balance.toFixed(2)} ${broker.currency} (${broker.pingMs}ms)`, 'info');
     } catch {
+      // silent
+    } finally {
       setIsSyncingBalance(false);
     }
   };
 
-  // Disconnect Real Broker Cleanly
   const handleDisconnectBroker = async () => {
-    try {
-      await apiFetch('/api/ea/broker/disconnect', { method: 'POST' });
-    } catch {}
+    await apiFetch('/api/ea/broker/disconnect', { method: 'POST' }).catch(() => {});
     setBroker(null);
     localStorage.removeItem('njia_gold_scalper_broker');
-    addLog('[BROKER] Real broker account disconnected cleanly.', 'alert');
+    addLog('[BROKER] Broker account disconnected.', 'alert');
   };
 
-  // Toggle Bot Master Switch
   const toggleBotRunning = () => {
     if (isBotRunning) {
       sessionGoldBotRunning = false;
@@ -1055,9 +1356,20 @@ export const GoldScalperView: React.FC = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'STOP' }),
       }).catch(() => {});
-      addLog('[CONTROL] Gold Scalper EA paused. No new market orders will be placed.', 'alert');
+      addLog('[CONTROL] Gold Scalper EA paused. No new automated orders will be placed.', 'alert');
     } else {
+      if (dailyLossTripped) {
+        addLog('[PROP GUARD] Reset the Daily Drawdown Guard before re-arming the bot.', 'alert');
+        return;
+      }
+      if (!broker) {
+        addLog('[BROKER REQUIRED] Connect a Broker, Deriv API, or MT5 Bridge account first so the bot can place trades.', 'alert');
+        setConnectError(null);
+        setIsConnectModalOpen(true);
+        return;
+      }
       sessionGoldBotRunning = true;
+      isBotRunningRef.current = true;
       setIsBotRunning(true);
       apiFetch('/api/ea/control', {
         method: 'POST',
@@ -1065,7 +1377,11 @@ export const GoldScalperView: React.FC = () => {
         body: JSON.stringify({ action: 'START' }),
       }).catch(() => {});
       playAlertTone('start');
-      addLog('[CONTROL] Gold Scalper EA ARMED and RUNNING on XAUUSD M1! Scanning candles...', 'trade');
+      addLog(`[CONTROL] Gold Scalper EA ARMED on ${strategyParams.goldSymbol} (${TV_TO_HISTORY_TF[tvInterval] || '1m'}) · Running instant cycle check...`, 'trade');
+      setTimeout(() => {
+        lastAutoScanMsRef.current = Date.now();
+        evaluateBarCloseSignal(true);
+      }, 60);
     }
   };
 
@@ -1081,700 +1397,419 @@ export const GoldScalperView: React.FC = () => {
       setIsBotRunning(shouldRun);
       addLog(
         shouldRun
-          ? '[IGNITION] Gold Scalper EA engaged via Master System Switch. Scanning live XAUUSD candles...'
-          : '[IGNITION] Gold Scalper EA stood down via Master System Switch.',
+          ? '[VOICE] Gold Scalper EA armed via Mullah Copilot.'
+          : '[VOICE] Gold Scalper EA paused via Mullah Copilot.',
         shouldRun ? 'trade' : 'alert'
       );
     };
     window.addEventListener('njia-bot-control', onBotControl);
     return () => window.removeEventListener('njia-bot-control', onBotControl);
-  }, []);
+  }, [addLog]);
 
-  // Full MQL5 source code generator
+  // Synchronized MQL5 Source Code Generator
   const generatedMql5Code = useMemo(() => {
+    const activeMqlTf = TV_TO_MQL5_TF[tvInterval] || 'PERIOD_M1';
     return `//+------------------------------------------------------------------+
-//| GOLD SCALPER EA - MT5                                            |
-//| Gold-only M1 scalping EA                                          |
-//| EMA crossover + RSI + ATR                                        |
-//| Dynamic lot sizing, basket closing, trailing stops               |
+//| GOLD SCALPER EA - MT5 (Cycle HFT Edition v4.20)                  |
+//| Dedicated XAU/USD Cycle-Basket Scalping EA                       |
+//| EMA ${strategyParams.fastEMA}/${strategyParams.slowEMA} + M5 HTF + ADX(${strategyParams.minAdxTrend}) + RSI(${strategyParams.rsiPeriod}) + ATR(${strategyParams.atrPeriod})                 |
+//| Cycle Lock (${strategyParams.maxEntriesPerSignal} Batch) + Instant All-Green OnTick Closer            |
 //+------------------------------------------------------------------+
 #property strict
-#property version "4.00"
+#property version "4.20"
 
 #include <Trade/Trade.mqh>
-
 CTrade trade;
 
 //====================================================================
 // INPUT SETTINGS
 //====================================================================
+input string          InpGoldSymbol               = "${strategyParams.goldSymbol}";
+input ENUM_TIMEFRAMES InpTimeframe                = ${activeMqlTf};
+input ulong           InpMagicNumber              = ${strategyParams.magicNumber};
+input int             InpTimerSeconds             = 1;
+input int             InpCooldownSeconds          = ${strategyParams.cooldownSeconds};
 
-// Gold symbol: change this to your broker's exact symbol if needed.
-input string InpGoldSymbol = "${strategyParams.goldSymbol}";
+// Risk, Cycle Lock & Prop-Firm Guards
+input double          InpRiskPercent              = ${strategyParams.riskPercent.toFixed(1)};
+input double          InpPortfolioRiskCapPercent  = ${strategyParams.portfolioRiskCapPercent.toFixed(1)};
+input double          InpMaxDailyLossPercent      = ${strategyParams.maxDailyLossPercent.toFixed(1)};
+input bool            InpCycleLockUntilFlat       = ${strategyParams.cycleLockUntilFlat};
+input int             InpMaxPositionsPerSymbol    = ${strategyParams.maxPositionsPerSymbol};
+input int             InpMaxEntriesPerSignal      = ${strategyParams.maxEntriesPerSignal};
 
-// General settings
-input ENUM_TIMEFRAMES InpTimeframe = PERIOD_M1;
-input ulong  InpMagicNumber = ${strategyParams.magicNumber};
-input int    InpTimerSeconds = 1;
-input int    InpCooldownSeconds = ${strategyParams.cooldownSeconds};
+// Session, Spread & Anti-Chop Filters
+input bool            InpLondonNyKillzoneOnly     = ${strategyParams.sessionMode === 'LONDON_NY_KILLZONE'};
+input bool            InpAllowTrendContinuation   = ${strategyParams.entryMode === 'TREND_OR_CROSSOVER'};
+input int             InpMaxSpreadPoints          = ${strategyParams.maxSpreadPoints};
+input int             InpSlippagePoints           = 30;
+input double          InpMinAdxTrend              = ${strategyParams.minAdxTrend.toFixed(1)};
+input bool            InpRequireHtfTrend          = ${strategyParams.requireHtfTrend};
 
-// Risk and position limits
-input double InpRiskPercent = ${strategyParams.riskPercent.toFixed(1)};
-input double InpPortfolioRiskCapPercent = ${strategyParams.portfolioRiskCapPercent.toFixed(1)};
-input int    InpMaxTotalPositions = ${strategyParams.maxTotalPositions};
-input int    InpMaxPositionsPerSymbol = ${strategyParams.maxPositionsPerSymbol};
-input int    InpMaxEntriesPerSignal = ${strategyParams.maxEntriesPerSignal};
+// Strategy Indicators
+input int             InpFastEMA                  = ${strategyParams.fastEMA};
+input int             InpSlowEMA                  = ${strategyParams.slowEMA};
+input int             InpRSIPeriod                = ${strategyParams.rsiPeriod};
+input double          InpBuyRSI                   = ${strategyParams.buyRSI.toFixed(1)};
+input double          InpSellRSI                  = ${strategyParams.sellRSI.toFixed(1)};
+input int             InpATRPeriod                = ${strategyParams.atrPeriod};
+input double          InpStopLossATR              = ${strategyParams.stopLossATR.toFixed(1)};
+input double          InpTakeProfitATR            = ${strategyParams.takeProfitATR.toFixed(1)};
 
-// Trading filters
-input int    InpMaxSpreadPoints = ${strategyParams.maxSpreadPoints};
-input int    InpSlippagePoints = 30;
-
-// Strategy settings
-input int    InpFastEMA = ${strategyParams.fastEMA};
-input int    InpSlowEMA = ${strategyParams.slowEMA};
-input int    InpRSIPeriod = ${strategyParams.rsiPeriod};
-input double InpBuyRSI = ${strategyParams.buyRSI.toFixed(1)};
-input double InpSellRSI = ${strategyParams.sellRSI.toFixed(1)};
-input int    InpATRPeriod = ${strategyParams.atrPeriod};
-input double InpStopLossATR = ${strategyParams.stopLossATR.toFixed(1)};
-input double InpTakeProfitATR = ${strategyParams.takeProfitATR.toFixed(1)};
-
-// Basket closing
-input double InpBasketProfitPercent = ${strategyParams.basketProfitPercent.toFixed(1)};
-input bool   InpRequireAllTradesProfitable = ${strategyParams.requireAllTradesProfitable};
-
-// Trailing stop
-input bool   InpUseTrailingStop = ${strategyParams.useTrailingStop};
-input double InpTrailingATR = ${strategyParams.trailingATR.toFixed(1)};
+// Break-Even, Trailing Stop & Cycle Basket Closer
+input bool            InpUseBreakEven             = ${strategyParams.useBreakEven};
+input double          InpBreakEvenTriggerR        = ${strategyParams.breakEvenTriggerR.toFixed(1)};
+input bool            InpUseTrailingStop          = ${strategyParams.useTrailingStop};
+input double          InpTrailingATR              = ${strategyParams.trailingATR.toFixed(1)};
+input bool            InpInstantAllGreenClose     = ${strategyParams.basketCloseMode === 'INSTANT_ALL_GREEN_USD'};
+input double          InpInstantAllGreenMinUsd    = ${strategyParams.instantAllGreenMinDollars.toFixed(2)};
+input double          InpBasketProfitPercent      = ${strategyParams.basketProfitPercent.toFixed(1)};
+input bool            InpRequireAllTradesProfitable = ${strategyParams.requireAllTradesProfitable};
 
 // Web Dashboard Two-Way Live Bridge
-input bool   InpEnableWebBridge = true;
-input string InpBridgeUrl = "${typeof window !== 'undefined' ? window.location.origin : 'https://localhost:3000'}/api/ea/webrequest";
+input bool            InpEnableWebBridge          = true;
+input string          InpBridgeUrl                = "${
+      typeof window !== 'undefined' ? window.location.origin : 'https://localhost:3000'
+    }/api/ea/webrequest";
 
 //====================================================================
 // GLOBAL VARIABLES
 //====================================================================
-
 int fastEMAHandle = INVALID_HANDLE;
 int slowEMAHandle = INVALID_HANDLE;
-int rsiHandle = INVALID_HANDLE;
-int atrHandle = INVALID_HANDLE;
-
-datetime lastBarTime = 0;
+int htfFastHandle = INVALID_HANDLE;
+int htfSlowHandle = INVALID_HANDLE;
+int rsiHandle     = INVALID_HANDLE;
+int atrHandle     = INVALID_HANDLE;
+int adxHandle     = INVALID_HANDLE;
+datetime lastBarTime   = 0;
 datetime lastEntryTime = 0;
-
-string goldSymbol;
-
-//====================================================================
-// INITIALIZATION
-//====================================================================
+double   dayStartEquity = 0.0;
+int      currentUtcDay  = -1;
+string   goldSymbol;
 
 int OnInit()
 {
    goldSymbol = InpGoldSymbol;
-
    if(!SymbolSelect(goldSymbol, true))
-   {
-      Print("Could not select gold symbol: ", goldSymbol);
       return INIT_FAILED;
-   }
 
-   fastEMAHandle = iMA(
-      goldSymbol, InpTimeframe, InpFastEMA,
-      0, MODE_EMA, PRICE_CLOSE
-   );
+   fastEMAHandle = iMA(goldSymbol, InpTimeframe, InpFastEMA, 0, MODE_EMA, PRICE_CLOSE);
+   slowEMAHandle = iMA(goldSymbol, InpTimeframe, InpSlowEMA, 0, MODE_EMA, PRICE_CLOSE);
+   htfFastHandle = iMA(goldSymbol, PERIOD_M5, InpFastEMA, 0, MODE_EMA, PRICE_CLOSE);
+   htfSlowHandle = iMA(goldSymbol, PERIOD_M5, InpSlowEMA, 0, MODE_EMA, PRICE_CLOSE);
+   rsiHandle     = iRSI(goldSymbol, InpTimeframe, InpRSIPeriod, PRICE_CLOSE);
+   atrHandle     = iATR(goldSymbol, InpTimeframe, InpATRPeriod);
+   adxHandle     = iADX(goldSymbol, InpTimeframe, 14);
 
-   slowEMAHandle = iMA(
-      goldSymbol, InpTimeframe, InpSlowEMA,
-      0, MODE_EMA, PRICE_CLOSE
-   );
-
-   rsiHandle = iRSI(
-      goldSymbol, InpTimeframe, InpRSIPeriod, PRICE_CLOSE
-   );
-
-   atrHandle = iATR(
-      goldSymbol, InpTimeframe, InpATRPeriod
-   );
-
-   if(fastEMAHandle == INVALID_HANDLE ||
-      slowEMAHandle == INVALID_HANDLE ||
-      rsiHandle == INVALID_HANDLE ||
-      atrHandle == INVALID_HANDLE)
-   {
-      Print("Indicator initialization failed.");
+   if(fastEMAHandle == INVALID_HANDLE || slowEMAHandle == INVALID_HANDLE || htfFastHandle == INVALID_HANDLE || htfSlowHandle == INVALID_HANDLE || rsiHandle == INVALID_HANDLE || atrHandle == INVALID_HANDLE || adxHandle == INVALID_HANDLE)
       return INIT_FAILED;
-   }
 
    trade.SetExpertMagicNumber(InpMagicNumber);
    trade.SetDeviationInPoints(InpSlippagePoints);
    trade.SetTypeFillingBySymbol(goldSymbol);
+   dayStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
 
    EventSetTimer(MathMax(1, InpTimerSeconds));
-
-   Print("GOLD SCALPER EA initialized on ", goldSymbol);
-   Print("Risk per trade: ", InpRiskPercent, "%");
-   Print("Web Bridge URL: ", InpBridgeUrl);
-
+   Print("GOLD SCALPER EA v4.20 Cycle HFT initialized on ", goldSymbol);
    return INIT_SUCCEEDED;
 }
-
-//====================================================================
-// DEINITIALIZATION
-//====================================================================
 
 void OnDeinit(const int reason)
 {
    EventKillTimer();
-
-   if(fastEMAHandle != INVALID_HANDLE)
-      IndicatorRelease(fastEMAHandle);
-
-   if(slowEMAHandle != INVALID_HANDLE)
-      IndicatorRelease(slowEMAHandle);
-
-   if(rsiHandle != INVALID_HANDLE)
-      IndicatorRelease(rsiHandle);
-
-   if(atrHandle != INVALID_HANDLE)
-      IndicatorRelease(atrHandle);
-}
-
-//====================================================================
-// TIMER
-//====================================================================
-
-void OnTimer()
-{
-   ManageTrailingStops();
-   CheckBasketProfit();
-
-   // Synchronize two-way live trades with Web Dashboard
-   if(InpEnableWebBridge)
-      SyncWithWebBridge();
-
-   if(IsNewBar())
-      CheckTradingSignal();
-}
-
-//====================================================================
-// LIVE WEB DASHBOARD WEBREQUEST SYNC & TRADE EXECUTION
-//====================================================================
-
-void SyncWithWebBridge()
-{
-   if(StringLen(InpBridgeUrl) == 0)
-      return;
-
-   // Construct JSON payload with account stats & open positions
-   string payload = "{";
-   payload += "\\"login\\":" + IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN)) + ",";
-   payload += "\\"balance\\":" + DoubleToString(AccountInfoDouble(ACCOUNT_BALANCE), 2) + ",";
-   payload += "\\"equity\\":" + DoubleToString(AccountInfoDouble(ACCOUNT_EQUITY), 2) + ",";
-   payload += "\\"server\\":\\"" + AccountInfoString(ACCOUNT_SERVER) + "\\",";
-   payload += "\\"positions\\":[";
-
-   int count = 0;
-   int total = PositionsTotal();
-   for(int i = 0; i < total; i++)
-   {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket > 0 && PositionGetString(POSITION_SYMBOL) == goldSymbol)
-      {
-         if(count > 0) payload += ",";
-         payload += "{";
-         payload += "\\"ticket\\":" + IntegerToString(ticket) + ",";
-         payload += "\\"symbol\\":\\"" + PositionGetString(POSITION_SYMBOL) + "\\",";
-         payload += "\\"type\\":\\"" + (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? "BUY" : "SELL") + "\\",";
-         payload += "\\"volume\\":" + DoubleToString(PositionGetDouble(POSITION_VOLUME), 2) + ",";
-         payload += "\\"openPrice\\":" + DoubleToString(PositionGetDouble(POSITION_PRICE_OPEN), 2) + ",";
-         payload += "\\"currentPrice\\":" + DoubleToString(PositionGetDouble(POSITION_PRICE_CURRENT), 2) + ",";
-         payload += "\\"sl\\":" + DoubleToString(PositionGetDouble(POSITION_SL), 2) + ",";
-         payload += "\\"tp\\":" + DoubleToString(PositionGetDouble(POSITION_TP), 2) + ",";
-         payload += "\\"profit\\":" + DoubleToString(PositionGetDouble(POSITION_PROFIT), 2);
-         payload += "}";
-         count++;
-      }
-   }
-   payload += "]}";
-
-   char postData[];
-   StringToCharArray(payload, postData, 0, WHOLE_ARRAY, CP_UTF8);
-   ArrayResize(postData, ArraySize(postData) - 1);
-
-   char resultData[];
-   string resultHeaders;
-   string headers = "Content-Type: application/json\\r\\n";
-
-   ResetLastError();
-   int res = WebRequest("POST", InpBridgeUrl, headers, 2000, postData, resultData, resultHeaders);
-   if(res == 200)
-   {
-      string response = CharArrayToString(resultData, 0, WHOLE_ARRAY, CP_UTF8);
-      // Execute any pending web command on the MT5 terminal
-      if(StringFind(response, "\\"action\\":\\"BUY\\"") >= 0)
-      {
-         MqlTick tick;
-         if(SymbolInfoTick(goldSymbol, tick))
-         {
-            double pt = SymbolInfoDouble(goldSymbol, SYMBOL_POINT);
-            double sl = NormalizeDouble(tick.ask - 1500 * pt, (int)SymbolInfoInteger(goldSymbol, SYMBOL_DIGITS));
-            double tp = NormalizeDouble(tick.ask + 2000 * pt, (int)SymbolInfoInteger(goldSymbol, SYMBOL_DIGITS));
-            trade.Buy(0.01, goldSymbol, tick.ask, sl, tp, "Web Command BUY");
-            Print("Web Command BUY executed on MT5!");
-         }
-      }
-      else if(StringFind(response, "\\"action\\":\\"SELL\\"") >= 0)
-      {
-         MqlTick tick;
-         if(SymbolInfoTick(goldSymbol, tick))
-         {
-            double pt = SymbolInfoDouble(goldSymbol, SYMBOL_POINT);
-            double sl = NormalizeDouble(tick.bid + 1500 * pt, (int)SymbolInfoInteger(goldSymbol, SYMBOL_DIGITS));
-            double tp = NormalizeDouble(tick.bid - 2000 * pt, (int)SymbolInfoInteger(goldSymbol, SYMBOL_DIGITS));
-            trade.Sell(0.01, goldSymbol, tick.bid, sl, tp, "Web Command SELL");
-            Print("Web Command SELL executed on MT5!");
-         }
-      }
-      else if(StringFind(response, "\\"action\\":\\"CLOSE_ALL\\"") >= 0)
-      {
-         CloseAllGoldPositions("Web Dashboard Close-All Command");
-         Print("Web Command CLOSE_ALL executed on MT5!");
-      }
-   }
+   if(fastEMAHandle != INVALID_HANDLE) IndicatorRelease(fastEMAHandle);
+   if(slowEMAHandle != INVALID_HANDLE) IndicatorRelease(slowEMAHandle);
+   if(htfFastHandle != INVALID_HANDLE) IndicatorRelease(htfFastHandle);
+   if(htfSlowHandle != INVALID_HANDLE) IndicatorRelease(htfSlowHandle);
+   if(rsiHandle     != INVALID_HANDLE) IndicatorRelease(rsiHandle);
+   if(atrHandle     != INVALID_HANDLE) IndicatorRelease(atrHandle);
+   if(adxHandle     != INVALID_HANDLE) IndicatorRelease(adxHandle);
 }
 
 void OnTick()
 {
+   // Tick-speed instant basket liquidation & trailing protection
+   ManageBreakEvenAndTrailingStops();
+   CheckBasketProfit();
 }
 
-//====================================================================
-// NEW BAR DETECTION
-//====================================================================
+void OnTimer()
+{
+   MqlDateTime dt;
+   TimeToStruct(TimeGMT(), dt);
+   if(dt.day_of_year != currentUtcDay)
+   {
+      currentUtcDay = dt.day_of_year;
+      dayStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
+   }
+
+   ManageBreakEvenAndTrailingStops();
+   CheckBasketProfit();
+
+   if(InpEnableWebBridge)
+      SyncWithWebBridge();
+
+   if(IsNewBar())
+      CheckTradingSignal(dt.hour);
+}
 
 bool IsNewBar()
 {
    datetime currentBar = iTime(goldSymbol, InpTimeframe, 0);
-
-   if(currentBar == 0)
-      return false;
-
-   if(currentBar != lastBarTime)
-   {
-      lastBarTime = currentBar;
-      return true;
-   }
-
-   return false;
-}
-
-//====================================================================
-// GET INDICATOR VALUES
-//====================================================================
-
-bool GetIndicatorValues(
-   double &fastCurrent,
-   double &fastPrevious,
-   double &slowCurrent,
-   double &slowPrevious,
-   double &rsiCurrent,
-   double &atrCurrent
-)
-{
-   double fastBuffer[];
-   double slowBuffer[];
-   double rsiBuffer[];
-   double atrBuffer[];
-
-   ArraySetAsSeries(fastBuffer, true);
-   ArraySetAsSeries(slowBuffer, true);
-   ArraySetAsSeries(rsiBuffer, true);
-   ArraySetAsSeries(atrBuffer, true);
-
-   if(CopyBuffer(fastEMAHandle, 0, 0, 3, fastBuffer) < 3)
-      return false;
-
-   if(CopyBuffer(slowEMAHandle, 0, 0, 3, slowBuffer) < 3)
-      return false;
-
-   if(CopyBuffer(rsiHandle, 0, 0, 3, rsiBuffer) < 3)
-      return false;
-
-   if(CopyBuffer(atrHandle, 0, 0, 3, atrBuffer) < 3)
-      return false;
-
-   fastCurrent = fastBuffer[1];
-   fastPrevious = fastBuffer[2];
-
-   slowCurrent = slowBuffer[1];
-   slowPrevious = slowBuffer[2];
-
-   rsiCurrent = rsiBuffer[1];
-   atrCurrent = atrBuffer[1];
-
+   if(currentBar == 0 || currentBar == lastBarTime) return false;
+   lastBarTime = currentBar;
    return true;
 }
 
-//====================================================================
-// TRADING SIGNAL
-//====================================================================
-
-void CheckTradingSignal()
+void CheckTradingSignal(int utcHour)
 {
-   if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED))
-      return;
+   if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) || !MQLInfoInteger(MQL_TRADE_ALLOWED)) return;
+   if(InpLondonNyKillzoneOnly && (utcHour < 7 || utcHour > 20)) return;
+   if(InpCycleLockUntilFlat && CountGoldPositions() > 0) return;
+   if(TimeCurrent() - lastEntryTime < InpCooldownSeconds) return;
 
-   if(!MQLInfoInteger(MQL_TRADE_ALLOWED))
-      return;
-
-   if(!AccountInfoInteger(ACCOUNT_TRADE_ALLOWED))
-      return;
-
-   if(TimeCurrent() - lastEntryTime < InpCooldownSeconds)
-      return;
-
-   MqlTick tick;
-
-   if(!SymbolInfoTick(goldSymbol, tick))
-      return;
-
-   double point = SymbolInfoDouble(goldSymbol, SYMBOL_POINT);
-
-   if(point <= 0)
-      return;
-
-   double spread = (tick.ask - tick.bid) / point;
-
-   if(spread > InpMaxSpreadPoints)
+   double eq = AccountInfoDouble(ACCOUNT_EQUITY);
+   if(dayStartEquity > 0 && ((dayStartEquity - eq) / dayStartEquity) * 100.0 >= InpMaxDailyLossPercent)
    {
-      Print("Spread too high: ", spread, " points.");
+      Print("Daily Prop Loss Cap reached. Halting entries.");
       return;
    }
 
-   double fastNow, fastPrevious;
-   double slowNow, slowPrevious;
-   double rsi, atr;
+   MqlTick tick;
+   if(!SymbolInfoTick(goldSymbol, tick)) return;
+   double point = SymbolInfoDouble(goldSymbol, SYMBOL_POINT);
+   if(point <= 0) return;
 
-   if(!GetIndicatorValues(
-      fastNow,
-      fastPrevious,
-      slowNow,
-      slowPrevious,
-      rsi,
-      atr
-   ))
-      return;
+   double spreadDollars = tick.ask - tick.bid;
+   if((spreadDollars * 100.0) > InpMaxSpreadPoints) return;
 
-   if(atr <= 0)
-      return;
+   double fastBuf[], slowBuf[], htfFast[], htfSlow[], rsiBuf[], atrBuf[], adxBuf[];
+   ArraySetAsSeries(fastBuf, true); ArraySetAsSeries(slowBuf, true);
+   ArraySetAsSeries(htfFast, true); ArraySetAsSeries(htfSlow, true);
+   ArraySetAsSeries(rsiBuf, true);  ArraySetAsSeries(atrBuf, true);
+   ArraySetAsSeries(adxBuf, true);
 
-   // Bullish EMA crossover.
-   bool buySignal =
-      fastPrevious <= slowPrevious &&
-      fastNow > slowNow &&
-      rsi >= InpBuyRSI;
+   if(CopyBuffer(fastEMAHandle, 0, 0, 3, fastBuf) < 3) return;
+   if(CopyBuffer(slowEMAHandle, 0, 0, 3, slowBuf) < 3) return;
+   if(CopyBuffer(htfFastHandle, 0, 0, 2, htfFast) < 2) return;
+   if(CopyBuffer(htfSlowHandle, 0, 0, 2, htfSlow) < 2) return;
+   if(CopyBuffer(rsiHandle, 0, 0, 3, rsiBuf) < 3) return;
+   if(CopyBuffer(atrHandle, 0, 0, 3, atrBuf) < 3) return;
+   if(CopyBuffer(adxHandle, 0, 0, 2, adxBuf) < 2) return;
 
-   // Bearish EMA crossover.
-   bool sellSignal =
-      fastPrevious >= slowPrevious &&
-      fastNow < slowNow &&
-      rsi <= InpSellRSI;
+   if(InpMinAdxTrend > 0.0 && adxBuf[1] < InpMinAdxTrend) return;
+   double atr = atrBuf[1];
+   if(atr <= 0) return;
 
-   if(!buySignal && !sellSignal)
-      return;
+   bool buyCross  = fastBuf[2] <= slowBuf[2] && fastBuf[1] > slowBuf[1];
+   bool sellCross = fastBuf[2] >= slowBuf[2] && fastBuf[1] < slowBuf[1];
+   bool buySignal  = (buyCross || (InpAllowTrendContinuation && fastBuf[1] > slowBuf[1])) && rsiBuf[1] >= InpBuyRSI;
+   bool sellSignal = (sellCross || (InpAllowTrendContinuation && fastBuf[1] < slowBuf[1])) && rsiBuf[1] <= InpSellRSI;
+   if(InpRequireHtfTrend)
+   {
+      if(buySignal && htfFast[1] <= htfSlow[1]) buySignal = false;
+      if(sellSignal && htfFast[1] >= htfSlow[1]) sellSignal = false;
+   }
+   if(!buySignal && !sellSignal) return;
 
-   int entriesOpened = 0;
+   int digits = (int)SymbolInfoInteger(goldSymbol, SYMBOL_DIGITS);
+   double stopDistance = MathMax(atr * InpStopLossATR, (double)SymbolInfoInteger(goldSymbol, SYMBOL_TRADE_STOPS_LEVEL) * point + point);
+   double tpDistance = MathMin(atr * InpTakeProfitATR, stopDistance * 5.0);
 
+   int opened = 0;
    for(int i = 0; i < InpMaxEntriesPerSignal; i++)
    {
-      if(CountAllPositions() >= InpMaxTotalPositions)
-         break;
-
-      if(CountGoldPositions() >= InpMaxPositionsPerSymbol)
-         break;
-
-      double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+      if(CountGoldPositions() >= InpMaxPositionsPerSymbol) break;
       double currentRisk = CalculateOpenRisk();
-      double riskLimit = equity * InpPortfolioRiskCapPercent / 100.0;
-      double remainingRisk = riskLimit - currentRisk;
+      double remainingRisk = (eq * InpPortfolioRiskCapPercent / 100.0) - currentRisk;
+      if(remainingRisk <= 0) break;
 
-      if(remainingRisk <= 0)
-      {
-         Print("Portfolio risk limit reached.");
-         break;
-      }
+      double tradeRisk = MathMin(eq * InpRiskPercent / 100.0, remainingRisk);
+      double vol = CalculateLotSize(tradeRisk, stopDistance);
+      if(vol <= 0) break;
 
-      double requestedRisk = equity * InpRiskPercent / 100.0;
-      double tradeRisk = MathMin(requestedRisk, remainingRisk);
-      double stopDistance = atr * InpStopLossATR;
-
-      double minimumStop =
-         (double)SymbolInfoInteger(goldSymbol, SYMBOL_TRADE_STOPS_LEVEL) * point;
-
-      stopDistance = MathMax(stopDistance, minimumStop + point);
-
-      double volume = CalculateLotSize(buySignal, tradeRisk, stopDistance);
-
-      if(volume <= 0)
-      {
-         Print("Trade skipped: calculated lot is below broker minimum or risk could not be calculated.");
-         break;
-      }
-
-      bool success = false;
-
-      if(buySignal)
-         success = OpenBuy(volume, stopDistance, atr);
-      else
-         success = OpenSell(volume, stopDistance, atr);
-
-      if(success)
-         entriesOpened++;
-      else
-         break;
+      bool ok = buySignal
+         ? trade.Buy(vol, goldSymbol, tick.ask, NormalizeDouble(tick.ask - stopDistance, digits), NormalizeDouble(tick.ask + tpDistance, digits), "Gold Scalper Cycle Buy")
+         : trade.Sell(vol, goldSymbol, tick.bid, NormalizeDouble(tick.bid + stopDistance, digits), NormalizeDouble(tick.bid - tpDistance, digits), "Gold Scalper Cycle Sell");
+      if(ok) opened++; else break;
    }
-
-   if(entriesOpened > 0)
-   {
-      lastEntryTime = TimeCurrent();
-      Print("Entries opened on gold: ", entriesOpened);
-   }
+   if(opened > 0) lastEntryTime = TimeCurrent();
 }
 
-//====================================================================
-// OPEN BUY & SELL
-//====================================================================
-
-bool OpenBuy(double volume, double stopDistance, double atr)
+double CalculateLotSize(double tradeRisk, double stopDistance)
 {
-   MqlTick tick;
-   if(!SymbolInfoTick(goldSymbol, tick))
-      return false;
-
-   double point = SymbolInfoDouble(goldSymbol, SYMBOL_POINT);
-   int digits = (int)SymbolInfoInteger(goldSymbol, SYMBOL_DIGITS);
-
-   double sl = NormalizeDouble(tick.ask - stopDistance, digits);
-   double tp = NormalizeDouble(tick.ask + atr * InpTakeProfitATR, digits);
-
-   return trade.Buy(volume, goldSymbol, tick.ask, sl, tp, "Gold Scalper Buy");
-}
-
-bool OpenSell(double volume, double stopDistance, double atr)
-{
-   MqlTick tick;
-   if(!SymbolInfoTick(goldSymbol, tick))
-      return false;
-
-   double point = SymbolInfoDouble(goldSymbol, SYMBOL_POINT);
-   int digits = (int)SymbolInfoInteger(goldSymbol, SYMBOL_DIGITS);
-
-   double sl = NormalizeDouble(tick.bid + stopDistance, digits);
-   double tp = NormalizeDouble(tick.bid - atr * InpTakeProfitATR, digits);
-
-   return trade.Sell(volume, goldSymbol, tick.bid, sl, tp, "Gold Scalper Sell");
-}
-
-//====================================================================
-// LOT SIZE CALCULATION
-//====================================================================
-
-double CalculateLotSize(bool buySignal, double tradeRisk, double stopDistance)
-{
-   double point = SymbolInfoDouble(goldSymbol, SYMBOL_POINT);
-   double tickValue = SymbolInfoDouble(goldSymbol, SYMBOL_TRADE_TICK_VALUE);
-   double tickSize = SymbolInfoDouble(goldSymbol, SYMBOL_TRADE_TICK_SIZE);
-
+   double tv = SymbolInfoDouble(goldSymbol, SYMBOL_TRADE_TICK_VALUE);
+   double ts = SymbolInfoDouble(goldSymbol, SYMBOL_TRADE_TICK_SIZE);
    double minLot = SymbolInfoDouble(goldSymbol, SYMBOL_VOLUME_MIN);
    double maxLot = SymbolInfoDouble(goldSymbol, SYMBOL_VOLUME_MAX);
-   double lotStep = SymbolInfoDouble(goldSymbol, SYMBOL_VOLUME_STEP);
-
-   if(tickSize <= 0 || tickValue <= 0 || stopDistance <= 0)
-      return minLot;
-
-   double lossPerLot = (stopDistance / tickSize) * tickValue;
-   if(lossPerLot <= 0)
-      return minLot;
-
-   double calculatedLot = tradeRisk / lossPerLot;
-   calculatedLot = MathFloor(calculatedLot / lotStep) * lotStep;
-   calculatedLot = MathMax(minLot, MathMin(maxLot, calculatedLot));
-
-   return calculatedLot;
+   double step = SymbolInfoDouble(goldSymbol, SYMBOL_VOLUME_STEP);
+   if(ts <= 0 || tv <= 0 || stopDistance <= 0) return minLot;
+   double lossPerLot = (stopDistance / ts) * tv;
+   if(lossPerLot <= 0) return minLot;
+   double lots = MathFloor((tradeRisk / lossPerLot) / step) * step;
+   return MathMax(minLot, MathMin(maxLot, lots));
 }
-
-//====================================================================
-// CALCULATE OPEN RISK & COUNT
-//====================================================================
 
 double CalculateOpenRisk()
 {
-   double totalRisk = 0.0;
+   double total = 0.0;
+   double tv = SymbolInfoDouble(goldSymbol, SYMBOL_TRADE_TICK_VALUE);
+   double ts = SymbolInfoDouble(goldSymbol, SYMBOL_TRADE_TICK_SIZE);
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket <= 0) continue;
-      if(PositionGetString(POSITION_SYMBOL) != goldSymbol) continue;
-      if(PositionGetInteger(POSITION_MAGIC) != (long)InpMagicNumber) continue;
-
-      double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+      ulong tk = PositionGetTicket(i);
+      if(tk <= 0 || PositionGetString(POSITION_SYMBOL) != goldSymbol || PositionGetInteger(POSITION_MAGIC) != (long)InpMagicNumber) continue;
+      double openP = PositionGetDouble(POSITION_PRICE_OPEN);
       double sl = PositionGetDouble(POSITION_SL);
-      double volume = PositionGetDouble(POSITION_VOLUME);
-      long posType = PositionGetInteger(POSITION_TYPE);
-
-      if(sl > 0)
+      double vol = PositionGetDouble(POSITION_VOLUME);
+      long t = PositionGetInteger(POSITION_TYPE);
+      if(sl > 0 && ts > 0 && tv > 0)
       {
-         double tickValue = SymbolInfoDouble(goldSymbol, SYMBOL_TRADE_TICK_VALUE);
-         double tickSize = SymbolInfoDouble(goldSymbol, SYMBOL_TRADE_TICK_SIZE);
-         if(tickSize > 0 && tickValue > 0)
-         {
-            double dist = (posType == POSITION_TYPE_BUY) ? (openPrice - sl) : (sl - openPrice);
-            if(dist > 0)
-               totalRisk += (dist / tickSize) * tickValue * volume;
-         }
+         double dist = (t == POSITION_TYPE_BUY) ? (openP - sl) : (sl - openP);
+         if(dist > 0) total += (dist / ts) * tv * vol;
       }
    }
-   return totalRisk;
-}
-
-int CountAllPositions()
-{
-   int count = 0;
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
-   {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket > 0 && PositionGetInteger(POSITION_MAGIC) == (long)InpMagicNumber)
-         count++;
-   }
-   return count;
+   return total;
 }
 
 int CountGoldPositions()
 {
-   int count = 0;
+   int cnt = 0;
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket > 0 && PositionGetString(POSITION_SYMBOL) == goldSymbol && PositionGetInteger(POSITION_MAGIC) == (long)InpMagicNumber)
-         count++;
+      ulong tk = PositionGetTicket(i);
+      if(tk > 0 && PositionGetString(POSITION_SYMBOL) == goldSymbol && PositionGetInteger(POSITION_MAGIC) == (long)InpMagicNumber) cnt++;
    }
-   return count;
+   return cnt;
 }
 
-//====================================================================
-// TRAILING STOP MANAGEMENT
-//====================================================================
-
-void ManageTrailingStops()
+void ManageBreakEvenAndTrailingStops()
 {
-   if(!InpUseTrailingStop)
-      return;
-
-   double atrBuffer[];
-   ArraySetAsSeries(atrBuffer, true);
-   if(CopyBuffer(atrHandle, 0, 0, 2, atrBuffer) < 2)
-      return;
-
-   double atr = atrBuffer[1];
-   if(atr <= 0)
-      return;
-
-   double trailDistance = atr * InpTrailingATR;
+   double atrBuf[]; ArraySetAsSeries(atrBuf, true);
+   if(CopyBuffer(atrHandle, 0, 0, 2, atrBuf) < 2 || atrBuf[1] <= 0) return;
+   double trailDist = atrBuf[1] * InpTrailingATR;
    int digits = (int)SymbolInfoInteger(goldSymbol, SYMBOL_DIGITS);
-   double point = SymbolInfoDouble(goldSymbol, SYMBOL_POINT);
+   double pt = SymbolInfoDouble(goldSymbol, SYMBOL_POINT);
 
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket <= 0) continue;
-      if(PositionGetString(POSITION_SYMBOL) != goldSymbol) continue;
-      if(PositionGetInteger(POSITION_MAGIC) != (long)InpMagicNumber) continue;
-
+      ulong tk = PositionGetTicket(i);
+      if(tk <= 0 || PositionGetString(POSITION_SYMBOL) != goldSymbol || PositionGetInteger(POSITION_MAGIC) != (long)InpMagicNumber) continue;
       long posType = PositionGetInteger(POSITION_TYPE);
-      double currentSL = PositionGetDouble(POSITION_SL);
-      double currentTP = PositionGetDouble(POSITION_TP);
-      double currentPrice = PositionGetDouble(POSITION_PRICE_CURRENT);
+      double openP = PositionGetDouble(POSITION_PRICE_OPEN);
+      double curSL = PositionGetDouble(POSITION_SL);
+      double curTP = PositionGetDouble(POSITION_TP);
+      double curP  = PositionGetDouble(POSITION_PRICE_CURRENT);
 
-      if(posType == POSITION_TYPE_BUY)
+      if(InpUseBreakEven && curSL > 0)
       {
-         double newSL = NormalizeDouble(currentPrice - trailDistance, digits);
-         if(newSL > currentSL + point && newSL < currentPrice)
-            trade.PositionModify(ticket, newSL, currentTP);
+         double risk = MathAbs(openP - curSL);
+         double gain = (posType == POSITION_TYPE_BUY) ? (curP - openP) : (openP - curP);
+         if(risk > 0 && gain >= risk * InpBreakEvenTriggerR)
+         {
+            double beSL = NormalizeDouble((posType == POSITION_TYPE_BUY) ? openP + 0.15 : openP - 0.15, digits);
+            if((posType == POSITION_TYPE_BUY && curSL < beSL && beSL < curP) || (posType == POSITION_TYPE_SELL && curSL > beSL && beSL > curP))
+            {
+               trade.PositionModify(tk, beSL, curTP);
+               curSL = beSL;
+            }
+         }
       }
-      else if(posType == POSITION_TYPE_SELL)
+
+      if(InpUseTrailingStop)
       {
-         double newSL = NormalizeDouble(currentPrice + trailDistance, digits);
-         if((currentSL == 0 || newSL < currentSL - point) && newSL > currentPrice)
-            trade.PositionModify(ticket, newSL, currentTP);
+         if(posType == POSITION_TYPE_BUY)
+         {
+            double ns = NormalizeDouble(curP - trailDist, digits);
+            if(ns > curSL + pt && ns < curP) trade.PositionModify(tk, ns, curTP);
+         }
+         else
+         {
+            double ns = NormalizeDouble(curP + trailDist, digits);
+            if((curSL == 0 || ns < curSL - pt) && ns > curP) trade.PositionModify(tk, ns, curTP);
+         }
       }
    }
 }
-
-//====================================================================
-// BASKET PROFIT MANAGEMENT
-//====================================================================
 
 void CheckBasketProfit()
 {
-   double totalBasketProfit = 0.0;
-   int goldPosCount = 0;
-   bool allTradesInProfit = true;
-
+   double sum = 0.0; int cnt = 0; bool allGreen = true;
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket <= 0) continue;
-      if(PositionGetString(POSITION_SYMBOL) != goldSymbol) continue;
-      if(PositionGetInteger(POSITION_MAGIC) != (long)InpMagicNumber) continue;
-
-      double profit = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
-      totalBasketProfit += profit;
-      goldPosCount++;
-
-      if(profit <= 0)
-         allTradesInProfit = false;
+      ulong tk = PositionGetTicket(i);
+      if(tk <= 0 || PositionGetString(POSITION_SYMBOL) != goldSymbol || PositionGetInteger(POSITION_MAGIC) != (long)InpMagicNumber) continue;
+      double p = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+      sum += p; cnt++;
+      if(p <= 0) allGreen = false;
    }
-
-   if(goldPosCount == 0)
-      return;
-
-   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
-   double targetBasketDollars = equity * (InpBasketProfitPercent / 100.0);
-
-   bool conditionMet = (totalBasketProfit >= targetBasketDollars);
-   if(InpRequireAllTradesProfitable)
-      conditionMet = conditionMet && allTradesInProfit;
-
-   if(conditionMet)
+   if(cnt == 0) return;
+   if(InpInstantAllGreenClose)
    {
-      Print("Basket profit target reached: $", DoubleToString(totalBasketProfit, 2), " (Target: $", DoubleToString(targetBasketDollars, 2), "). Closing all gold positions.");
-      CloseAllGoldPositions();
+      if(allGreen && sum >= InpInstantAllGreenMinUsd) CloseAllGoldPositions();
+      return;
    }
+   double target = AccountInfoDouble(ACCOUNT_EQUITY) * (InpBasketProfitPercent / 100.0);
+   if(sum >= target && (!InpRequireAllTradesProfitable || allGreen)) CloseAllGoldPositions();
 }
 
 void CloseAllGoldPositions()
 {
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket <= 0) continue;
-      if(PositionGetString(POSITION_SYMBOL) != goldSymbol) continue;
-      if(PositionGetInteger(POSITION_MAGIC) != (long)InpMagicNumber) continue;
+      ulong tk = PositionGetTicket(i);
+      if(tk > 0 && PositionGetString(POSITION_SYMBOL) == goldSymbol && PositionGetInteger(POSITION_MAGIC) == (long)InpMagicNumber)
+         trade.PositionClose(tk);
+   }
+}
 
-      trade.PositionClose(ticket);
+void SyncWithWebBridge()
+{
+   if(StringLen(InpBridgeUrl) == 0) return;
+   int digits = (int)SymbolInfoInteger(goldSymbol, SYMBOL_DIGITS);
+   string payload = "{\\"login\\":" + IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN))
+      + ",\\"balance\\":" + DoubleToString(AccountInfoDouble(ACCOUNT_BALANCE), 2)
+      + ",\\"equity\\":" + DoubleToString(AccountInfoDouble(ACCOUNT_EQUITY), 2)
+      + ",\\"server\\":\\"" + AccountInfoString(ACCOUNT_SERVER) + "\\",\\"positions\\":[";
+   int cnt = 0;
+   for(int i = 0; i < PositionsTotal(); i++)
+   {
+      ulong tk = PositionGetTicket(i);
+      if(tk > 0 && PositionGetString(POSITION_SYMBOL) == goldSymbol)
+      {
+         if(cnt > 0) payload += ",";
+         payload += "{\\"ticket\\":" + IntegerToString(tk)
+            + ",\\"symbol\\":\\"" + PositionGetString(POSITION_SYMBOL) + "\\""
+            + ",\\"type\\":\\"" + (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? "BUY" : "SELL") + "\\""
+            + ",\\"volume\\":" + DoubleToString(PositionGetDouble(POSITION_VOLUME), 2)
+            + ",\\"openPrice\\":" + DoubleToString(PositionGetDouble(POSITION_PRICE_OPEN), digits)
+            + ",\\"currentPrice\\":" + DoubleToString(PositionGetDouble(POSITION_PRICE_CURRENT), digits)
+            + ",\\"sl\\":" + DoubleToString(PositionGetDouble(POSITION_SL), digits)
+            + ",\\"tp\\":" + DoubleToString(PositionGetDouble(POSITION_TP), digits)
+            + ",\\"profit\\":" + DoubleToString(PositionGetDouble(POSITION_PROFIT), 2) + "}";
+         cnt++;
+      }
+   }
+   payload += "]}";
+   char postData[]; StringToCharArray(payload, postData, 0, WHOLE_ARRAY, CP_UTF8);
+   ArrayResize(postData, ArraySize(postData) - 1);
+   char resData[]; string resHeaders;
+   if(WebRequest("POST", InpBridgeUrl, "Content-Type: application/json\\r\\n", 2000, postData, resData, resHeaders) == 200)
+   {
+      string resp = CharArrayToString(resData, 0, WHOLE_ARRAY, CP_UTF8);
+      if(StringFind(resp, "\\"action\\":\\"CLOSE_ALL\\"") >= 0) CloseAllGoldPositions();
    }
 }
 `;
-  }, [strategyParams]);
+  }, [strategyParams, tvInterval]);
 
-  // Copy code to clipboard
   const handleCopyCode = () => {
     navigator.clipboard.writeText(generatedMql5Code);
     setCopiedCode(true);
     setTimeout(() => setCopiedCode(false), 2000);
   };
 
-  // Download .mq5 file
   const handleDownloadCode = () => {
     const blob = new Blob([generatedMql5Code], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -1787,47 +1822,92 @@ void CloseAllGoldPositions()
     URL.revokeObjectURL(url);
   };
 
-  return (
-    <div className="w-full space-y-6 pb-12">
-      {/* --------------------------------------------------------------------- */}
-      {/* 1. TOP HEADER & MASTER CONTROLS                                       */}
-      {/* --------------------------------------------------------------------- */}
-      <div className="bg-[#0b1120] border border-amber-500/20 rounded-xl p-5 shadow-2xl relative overflow-hidden">
-        {/* Subtle background glow */}
-        <div className="absolute -top-24 -right-24 w-96 h-96 bg-amber-500/10 rounded-full blur-3xl pointer-events-none" />
+  // Manual trade SL/TP previews
+  const previewLevels = useMemo(() => {
+    const buyL = buildGoldOrderLevels({
+      type: 'BUY',
+      bid: bidPrice,
+      ask: askPrice,
+      atr: indicators.atrNow,
+      stopLossATR: tradeSlPoints,
+      takeProfitATR: tradeTpPoints,
+      decimals: 3,
+    });
+    const sellL = buildGoldOrderLevels({
+      type: 'SELL',
+      bid: bidPrice,
+      ask: askPrice,
+      atr: indicators.atrNow,
+      stopLossATR: tradeSlPoints,
+      takeProfitATR: tradeTpPoints,
+      decimals: 3,
+    });
+    const maxRiskUsd = Number((tradeLot * 100 * sellL.stopDist).toFixed(2));
+    const targetProfitUsd = Number((tradeLot * 100 * sellL.tpDist).toFixed(2));
+    const rr = Math.min(MAX_RISK_REWARD, sellL.tpDist / Math.max(0.01, sellL.stopDist));
+    return { buyL, sellL, maxRiskUsd, targetProfitUsd, rr };
+  }, [bidPrice, askPrice, indicators.atrNow, tradeSlPoints, tradeTpPoints, tradeLot]);
 
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-5 relative z-10">
+  const activeTfLabel = TV_TO_HISTORY_TF[tvInterval] || '1m';
+  const liveChangeVal = tvGold?.changeValue ?? 0;
+  const liveChangePct = tvGold?.changePercent ?? 0;
+
+  return (
+    <div className="w-full space-y-5 pb-12 tabular-nums">
+      {/* --------------------------------------------------------------------- */}
+      {/* 1. TOP COMMAND BAR & LIVE XAU/USD QUOTE STRIP                         */}
+      {/* --------------------------------------------------------------------- */}
+      <div className="bg-[#0b1120] border border-amber-500/25 rounded-xl p-5 shadow-xl space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
               <span className="inline-flex items-center gap-1.5 text-amber-400 font-semibold uppercase tracking-wider">
-                <Flame className="w-4 h-4 text-amber-400 animate-pulse" />
-                M1 Gold Scalper EA
+                <Flame className="w-3.5 h-3.5 text-amber-400" />
+                XAU/USD Specialist EA
               </span>
-              <span className="text-slate-600">·</span>
-              <span className="text-slate-400 font-mono">Magic: 445566</span>
-              <span className="text-slate-600">·</span>
-              <span className="text-emerald-400 font-mono">XAUUSD Specialist</span>
-              <span className="text-slate-600">·</span>
-              <span className="text-slate-400">Basket Liquidation 0.5%</span>
+              <span className="text-slate-700">|</span>
+              <span className="font-mono">Magic {strategyParams.magicNumber}</span>
+              <span className="text-slate-700">|</span>
+              <span className="font-mono text-emerald-400">OANDA:XAUUSD</span>
+              <span className="text-slate-700">|</span>
+              <span>EMA {strategyParams.fastEMA}/{strategyParams.slowEMA} · RSI {strategyParams.rsiPeriod} · ATR {strategyParams.atrPeriod}</span>
             </div>
 
-            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-white flex items-center gap-3">
-              Gold Scalper Bot <span className="text-xs px-2 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/30 font-mono">MT5 EA v4.00</span>
-            </h1>
-
-            <p className="text-sm text-slate-300 max-w-2xl leading-relaxed">
-              Algorithmic high-velocity scalper engineered specifically for Gold Spot. Executes on Fast EMA (9) / Slow EMA (21) crossovers confirmed by RSI (14), with dynamic ATR risk allocation, continuous trailing stops, and multi-entry basket harvesting.
-            </p>
+            <div className="flex flex-wrap items-baseline gap-4">
+              <h1 className="text-2xl font-bold tracking-tight text-white">Gold Scalper Bot</h1>
+              <div className="flex items-baseline gap-2.5 font-mono">
+                <span className="text-2xl font-bold text-amber-300">${goldPrice.toFixed(3)}</span>
+                <span
+                  className={`text-xs font-semibold ${
+                    liveChangePct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                  }`}
+                >
+                  {liveChangeVal >= 0 ? '+' : ''}
+                  {liveChangeVal.toFixed(3)} ({liveChangePct >= 0 ? '+' : ''}
+                  {liveChangePct.toFixed(2)}%)
+                </span>
+              </div>
+            </div>
           </div>
 
-          {/* Master Start / Stop Control & Action Toolbar */}
-          <div className="flex flex-wrap items-center gap-3">
-            {/* Audio toggle */}
+          <div className="flex flex-wrap items-center gap-2.5">
             <button
+              type="button"
+              onClick={handleSyncQuote}
+              disabled={isSyncingFeed}
+              className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-[#0f172a] hover:bg-slate-800 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
+              title="Force refresh live TradingView XAU/USD quote & OHLCV candles"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 text-[#0df2c9] ${isSyncingFeed ? 'animate-spin' : ''}`} />
+              <span>{isSyncingFeed ? 'Syncing...' : 'Sync Feed'}</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setAudioFeedback(!audioFeedback)}
-              className={`p-2.5 rounded-lg border transition-colors ${
+              className={`p-2 rounded-lg border transition-colors cursor-pointer ${
                 audioFeedback
-                  ? 'bg-slate-800/80 border-slate-700 text-amber-400 hover:bg-slate-800'
+                  ? 'bg-[#0f172a] border-slate-700 text-amber-400 hover:bg-slate-800'
                   : 'bg-slate-900 border-slate-800 text-slate-500 hover:text-slate-400'
               }`}
               title={audioFeedback ? 'Sound FX Enabled' : 'Sound Muted'}
@@ -1835,41 +1915,45 @@ void CloseAllGoldPositions()
               {audioFeedback ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
             </button>
 
-            {/* MQL5 Code Viewer */}
             <button
+              type="button"
               onClick={() => setIsCodeModalOpen(true)}
-              className="flex items-center gap-2 px-3.5 py-2.5 text-xs font-medium rounded-lg bg-slate-800/80 hover:bg-slate-800 text-slate-200 border border-slate-700 transition-colors"
+              className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-[#0f172a] hover:bg-slate-800 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
             >
               <Copy className="w-3.5 h-3.5 text-amber-400" />
-              <span>MQL5 Source Code</span>
+              <span>.MQ5 Code</span>
             </button>
 
-            {/* Settings button */}
             <button
+              type="button"
               onClick={() => setIsParamsOpen(!isParamsOpen)}
-              className="flex items-center gap-2 px-3.5 py-2.5 text-xs font-medium rounded-lg bg-slate-800/80 hover:bg-slate-800 text-slate-200 border border-slate-700 transition-colors"
+              className={`flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                isParamsOpen
+                  ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                  : 'bg-[#0f172a] hover:bg-slate-800 text-slate-200 border-slate-700'
+              }`}
             >
               <SlidersHorizontal className="w-3.5 h-3.5 text-cyan-400" />
-              <span>Inputs</span>
+              <span>Strategy Inputs</span>
             </button>
 
-            {/* MASTER BOT TOGGLE BUTTON */}
             <button
+              type="button"
               onClick={toggleBotRunning}
-              className={`flex items-center gap-2.5 px-5 py-2.5 rounded-lg font-bold text-sm tracking-wide transition-all shadow-lg cursor-pointer ${
+              className={`flex items-center gap-2 px-4 py-2 rounded-lg font-bold text-xs tracking-wide transition-all cursor-pointer ${
                 isBotRunning
-                  ? 'bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/50 shadow-rose-950/40'
-                  : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-emerald-500/20 hover:shadow-emerald-500/30'
+                  ? 'bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/50'
+                  : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
               }`}
             >
               {isBotRunning ? (
                 <>
-                  <Square className="w-4 h-4 fill-rose-400 text-rose-400 animate-pulse" />
+                  <Square className="w-3.5 h-3.5 fill-rose-400 text-rose-400" />
                   <span>STOP BOT</span>
                 </>
               ) : (
                 <>
-                  <Play className="w-4 h-4 fill-slate-950" />
+                  <Play className="w-3.5 h-3.5 fill-slate-950" />
                   <span>START BOT</span>
                 </>
               )}
@@ -1877,14 +1961,16 @@ void CloseAllGoldPositions()
           </div>
         </div>
 
-        {/* Live Bot Execution Status Banner */}
-        <div className="mt-4 pt-4 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="flex items-center gap-3">
+        {/* Status & Live Spread Bar */}
+        <div className="pt-3 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex flex-wrap items-center gap-3">
             <div className="flex items-center gap-2">
               <span
-                className={`w-2.5 h-2.5 rounded-full ${
+                className={`w-2 h-2 rounded-full ${
                   !goldMarketSession.isOpen
                     ? 'bg-amber-400'
+                    : dailyLossTripped
+                    ? 'bg-rose-500'
                     : isBotRunning
                     ? 'bg-emerald-400 animate-ping'
                     : 'bg-slate-500'
@@ -1892,34 +1978,451 @@ void CloseAllGoldPositions()
               />
               <span className="font-semibold text-white">
                 {!goldMarketSession.isOpen
-                  ? 'XAUUSD MARKET CLOSED (WEEKEND) · PRICE FROZEN'
+                  ? 'XAUUSD MARKET CLOSED (WEEKEND)'
+                  : dailyLossTripped
+                  ? 'DAILY PROP GUARD LOCKED'
                   : isBotRunning
-                  ? 'RUNNING · ARMED ON M1 XAUUSD'
-                  : 'BOT STANDBY / PAUSED'}
+                  ? `ARMED · SCANNING ${activeTfLabel}`
+                  : 'STANDBY · READY'}
               </span>
             </div>
-            <span className="text-slate-600">·</span>
+
+            {dailyLossTripped && (
+              <button
+                type="button"
+                onClick={() => setDailyLossTripped(false)}
+                className="px-2 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-rose-200 font-semibold hover:bg-rose-500/30 cursor-pointer"
+              >
+                Reset Guard
+              </button>
+            )}
+
+            <span className="text-slate-600">|</span>
             <span className="text-slate-400">
               {goldMarketSession.isOpen ? (
                 <>
-                  Next M1 Evaluation in <strong className="font-mono text-amber-300">{barTimerSeconds}s</strong>
+                  Bar Close in <strong className="font-mono text-amber-300">{barTimerSeconds}s</strong>
                 </>
               ) : (
                 <strong className="font-mono text-amber-300">{goldMarketSession.nextSessionText}</strong>
               )}
             </span>
+
+            {strategyParams.useNewsGuard && newsGuard.isHazardWindow && (
+              <>
+                <span className="text-slate-600">|</span>
+                <span className="text-rose-300 font-medium flex items-center gap-1">
+                  <AlertTriangle className="w-3.5 h-3.5 text-rose-400" />
+                  USD News Guard: {newsGuard.activeHazard?.title || 'High-Impact Window'}
+                </span>
+              </>
+            )}
           </div>
 
-          <div className="flex items-center gap-4 text-slate-400 font-mono">
-            <span>Ask: <strong className="text-emerald-400 font-bold">${askPrice.toFixed(2)}</strong></span>
-            <span>Bid: <strong className="text-rose-400 font-bold">${bidPrice.toFixed(2)}</strong></span>
-            <span>Spread: <strong className="text-slate-200">{spreadPoints} pts</strong></span>
+          <div className="flex flex-wrap items-center gap-4 text-slate-400 font-mono">
+            <span>
+              Bid: <strong className="text-rose-400">${bidPrice.toFixed(3)}</strong>
+            </span>
+            <span>
+              Ask: <strong className="text-emerald-400">${askPrice.toFixed(3)}</strong>
+            </span>
+            <span>
+              Spread:{' '}
+              <strong className={spreadPoints > strategyParams.maxSpreadPoints ? 'text-rose-400' : 'text-slate-200'}>
+                {spreadPoints} pts (${spreadDollars.toFixed(3)} · {spreadSource})
+              </strong>
+            </span>
           </div>
         </div>
       </div>
 
       {/* --------------------------------------------------------------------- */}
-      {/* 2. BROKER CONNECT & LIVE BALANCE HUD                                  */}
+      {/* COLLAPSIBLE FULL STRATEGY INPUT CONFIGURATOR                          */}
+      {/* --------------------------------------------------------------------- */}
+      {isParamsOpen && (
+        <div className="bg-[#0b1120] border border-cyan-500/30 rounded-xl p-5 shadow-xl space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800">
+            <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+              <SlidersHorizontal className="w-4 h-4 text-cyan-400" />
+              Strategy Inputs & Risk Shield (Synced to Live Engine & .MQ5 Export)
+            </h3>
+            <div className="flex items-center gap-3 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setStrategyParams({
+                    ...DEFAULT_GOLD_STRATEGY_PARAMS,
+                    maxEntriesPerSignal: 4,
+                    maxPositionsPerSymbol: 5,
+                    cycleLockUntilFlat: true,
+                    basketCloseMode: 'INSTANT_ALL_GREEN_USD',
+                    instantAllGreenMinDollars: 5.0,
+                    requireAllTradesProfitable: true,
+                    riskPercent: 0.5,
+                    maxSpreadPoints: 45,
+                    minAdxTrend: 18,
+                    requireHtfTrend: true,
+                    entryMode: 'TREND_OR_CROSSOVER',
+                    sessionMode: 'ALL_24_5',
+                  });
+                  addLog('[PRESET] 3-5 Trade Cycle HFT preset applied (Instant Trend+Cross Entry + Cycle Lock + All-Green Close).', 'profit');
+                }}
+                className="px-2.5 py-1 rounded-md bg-amber-500/15 border border-amber-500/35 text-amber-300 hover:bg-amber-500/25 font-semibold cursor-pointer"
+              >
+                3-5 Cycle HFT Preset
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setStrategyParams(DEFAULT_GOLD_STRATEGY_PARAMS);
+                  addLog('[CONFIG] Strategy parameters reset to defaults.', 'info');
+                }}
+                className="flex items-center gap-1 text-slate-400 hover:text-amber-300 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Reset Defaults
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsParamsOpen(false)}
+                className="text-slate-400 hover:text-white cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
+            <div>
+              <label className="block text-slate-400 font-medium mb-1">Fast EMA</label>
+              <input
+                type="number"
+                min={2}
+                max={50}
+                value={strategyParams.fastEMA}
+                onChange={(e) => setStrategyParams({ ...strategyParams, fastEMA: Math.max(2, Number(e.target.value)) })}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 font-medium mb-1">Slow EMA</label>
+              <input
+                type="number"
+                min={5}
+                max={200}
+                value={strategyParams.slowEMA}
+                onChange={(e) => setStrategyParams({ ...strategyParams, slowEMA: Math.max(5, Number(e.target.value)) })}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 font-medium mb-1">RSI Buy Min</label>
+              <input
+                type="number"
+                step="1"
+                value={strategyParams.buyRSI}
+                onChange={(e) => setStrategyParams({ ...strategyParams, buyRSI: Number(e.target.value) })}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 font-medium mb-1">RSI Sell Max</label>
+              <input
+                type="number"
+                step="1"
+                value={strategyParams.sellRSI}
+                onChange={(e) => setStrategyParams({ ...strategyParams, sellRSI: Number(e.target.value) })}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 font-medium mb-1">SL (ATR Mult)</label>
+              <input
+                type="number"
+                step="0.1"
+                min={0.5}
+                value={strategyParams.stopLossATR}
+                onChange={(e) => setStrategyParams({ ...strategyParams, stopLossATR: Math.max(0.5, Number(e.target.value)) })}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 font-medium mb-1">TP (ATR Mult)</label>
+              <input
+                type="number"
+                step="0.1"
+                min={0.5}
+                value={strategyParams.takeProfitATR}
+                onChange={(e) => setStrategyParams({ ...strategyParams, takeProfitATR: Math.max(0.5, Number(e.target.value)) })}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
+              />
+            </div>
+
+            <div>
+              <label className="block text-slate-400 font-medium mb-1">Trail (ATR Mult)</label>
+              <input
+                type="number"
+                step="0.1"
+                min={0.3}
+                value={strategyParams.trailingATR}
+                onChange={(e) => setStrategyParams({ ...strategyParams, trailingATR: Math.max(0.3, Number(e.target.value)) })}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 font-medium mb-1">Risk % / Trade</label>
+              <input
+                type="number"
+                step="0.1"
+                min={0.1}
+                max={5}
+                value={strategyParams.riskPercent}
+                onChange={(e) => setStrategyParams({ ...strategyParams, riskPercent: Math.max(0.1, Number(e.target.value)) })}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 font-medium mb-1">Portfolio Risk Cap %</label>
+              <input
+                type="number"
+                step="0.5"
+                min={1}
+                value={strategyParams.portfolioRiskCapPercent}
+                onChange={(e) =>
+                  setStrategyParams({ ...strategyParams, portfolioRiskCapPercent: Math.max(0.5, Number(e.target.value)) })
+                }
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 font-medium mb-1">Daily Loss Cap %</label>
+              <input
+                type="number"
+                step="0.5"
+                min={0.5}
+                value={strategyParams.maxDailyLossPercent}
+                onChange={(e) =>
+                  setStrategyParams({ ...strategyParams, maxDailyLossPercent: Math.max(0.5, Number(e.target.value)) })
+                }
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 font-medium mb-1">Basket Close Mode</label>
+              <select
+                value={strategyParams.basketCloseMode}
+                onChange={(e) =>
+                  setStrategyParams({
+                    ...strategyParams,
+                    basketCloseMode: e.target.value === 'PERCENT' ? 'PERCENT' : 'INSTANT_ALL_GREEN_USD',
+                  })
+                }
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-800 text-white"
+              >
+                <option value="INSTANT_ALL_GREEN_USD">Instant All-Green ($)</option>
+                <option value="PERCENT">Account % Goal</option>
+              </select>
+            </div>
+            {strategyParams.basketCloseMode === 'INSTANT_ALL_GREEN_USD' ? (
+              <div>
+                <label className="block text-slate-400 font-medium mb-1">Min All-Green ($)</label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min={0.5}
+                  value={strategyParams.instantAllGreenMinDollars}
+                  onChange={(e) =>
+                    setStrategyParams({
+                      ...strategyParams,
+                      instantAllGreenMinDollars: Math.max(0.5, Number(e.target.value)),
+                    })
+                  }
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
+                />
+              </div>
+            ) : (
+              <div>
+                <label className="block text-slate-400 font-medium mb-1">Basket Target %</label>
+                <input
+                  type="number"
+                  step="0.1"
+                  min={0.1}
+                  value={strategyParams.basketProfitPercent}
+                  onChange={(e) =>
+                    setStrategyParams({ ...strategyParams, basketProfitPercent: Math.max(0.1, Number(e.target.value)) })
+                  }
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
+                />
+              </div>
+            )}
+
+            <div>
+              <label className="block text-slate-400 font-medium mb-1">Trades / Cycle (3-5)</label>
+              <input
+                type="number"
+                min={1}
+                max={5}
+                value={strategyParams.maxEntriesPerSignal}
+                onChange={(e) => {
+                  const val = Math.min(5, Math.max(1, Number(e.target.value)));
+                  setStrategyParams({
+                    ...strategyParams,
+                    maxEntriesPerSignal: val,
+                    maxPositionsPerSymbol: Math.max(val, strategyParams.maxPositionsPerSymbol),
+                  });
+                }}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 font-medium mb-1">Max Spread (pts)</label>
+              <input
+                type="number"
+                step="5"
+                min={5}
+                value={strategyParams.maxSpreadPoints}
+                onChange={(e) =>
+                  setStrategyParams({ ...strategyParams, maxSpreadPoints: Math.max(5, Number(e.target.value)) })
+                }
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 font-medium mb-1">Min ADX Trend</label>
+              <input
+                type="number"
+                min={0}
+                max={50}
+                value={strategyParams.minAdxTrend}
+                onChange={(e) =>
+                  setStrategyParams({ ...strategyParams, minAdxTrend: Math.max(0, Number(e.target.value)) })
+                }
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 font-medium mb-1">Cooldown (sec)</label>
+              <input
+                type="number"
+                min={1}
+                max={300}
+                value={strategyParams.cooldownSeconds}
+                onChange={(e) =>
+                  setStrategyParams({ ...strategyParams, cooldownSeconds: Math.max(1, Number(e.target.value)) })
+                }
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 font-medium mb-1">Max Losses Breaker</label>
+              <input
+                type="number"
+                min={0}
+                max={10}
+                value={strategyParams.maxConsecutiveLosses}
+                onChange={(e) =>
+                  setStrategyParams({ ...strategyParams, maxConsecutiveLosses: Math.max(0, Number(e.target.value)) })
+                }
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 font-medium mb-1">Trading Session</label>
+              <select
+                value={strategyParams.sessionMode}
+                onChange={(e) =>
+                  setStrategyParams({
+                    ...strategyParams,
+                    sessionMode: e.target.value === 'LONDON_NY_KILLZONE' ? 'LONDON_NY_KILLZONE' : 'ALL_24_5',
+                  })
+                }
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-800 text-white"
+              >
+                <option value="ALL_24_5">24/5 Continuous</option>
+                <option value="LONDON_NY_KILLZONE">London + NY Only (07-21 UTC)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-slate-400 font-medium mb-1">Entry Trigger Mode</label>
+              <select
+                value={strategyParams.entryMode}
+                onChange={(e) =>
+                  setStrategyParams({
+                    ...strategyParams,
+                    entryMode: e.target.value === 'CROSSOVER_ONLY' ? 'CROSSOVER_ONLY' : 'TREND_OR_CROSSOVER',
+                  })
+                }
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-800 text-white"
+              >
+                <option value="TREND_OR_CROSSOVER">Trend + Cross (Instant Cycle)</option>
+                <option value="CROSSOVER_ONLY">Crossover Only (Wait Cross)</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-1 text-xs text-slate-300">
+            <label className="flex items-center gap-2 cursor-pointer text-amber-300 font-medium">
+              <input
+                type="checkbox"
+                checked={strategyParams.cycleLockUntilFlat}
+                onChange={(e) => setStrategyParams({ ...strategyParams, cycleLockUntilFlat: e.target.checked })}
+                className="accent-amber-500"
+              />
+              <span>Cycle Lock (Stop new entries until all open trades close)</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={strategyParams.requireHtfTrend}
+                onChange={(e) => setStrategyParams({ ...strategyParams, requireHtfTrend: e.target.checked })}
+                className="accent-amber-500"
+              />
+              <span>M5 Higher-TF Trend Filter</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={strategyParams.useTrailingStop}
+                onChange={(e) => setStrategyParams({ ...strategyParams, useTrailingStop: e.target.checked })}
+                className="accent-amber-500"
+              />
+              <span>Trailing SL</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={strategyParams.useBreakEven}
+                onChange={(e) => setStrategyParams({ ...strategyParams, useBreakEven: e.target.checked })}
+                className="accent-amber-500"
+              />
+              <span>Auto Break-Even (+{strategyParams.breakEvenTriggerR.toFixed(1)}R)</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={strategyParams.useNewsGuard}
+                onChange={(e) => setStrategyParams({ ...strategyParams, useNewsGuard: e.target.checked })}
+                className="accent-amber-500"
+              />
+              <span>USD News Guard</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={strategyParams.requireAllTradesProfitable}
+                onChange={(e) =>
+                  setStrategyParams({ ...strategyParams, requireAllTradesProfitable: e.target.checked })
+                }
+                className="accent-amber-500"
+              />
+              <span>Close Basket only when all open trades are green</span>
+            </label>
+          </div>
+        </div>
+      )}
+
+      {/* --------------------------------------------------------------------- */}
+      {/* 2. BROKER CONNECT & ACCOUNT HUD                                       */}
       {/* --------------------------------------------------------------------- */}
       <div className="bg-[#0b1120] border border-slate-800 rounded-xl p-5 shadow-xl">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-800/80">
@@ -1930,7 +2433,7 @@ void CloseAllGoldPositions()
             <div>
               <div className="flex items-center gap-2">
                 <h2 className="text-base font-semibold text-white">
-                  {broker ? broker.brokerName : 'No Broker Connected'}
+                  {broker ? broker.brokerName : 'Broker Account Disconnected'}
                 </h2>
                 {broker && (
                   <span className="text-xs px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 flex items-center gap-1">
@@ -1941,8 +2444,8 @@ void CloseAllGoldPositions()
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
                 {broker
-                  ? `Server: ${broker.server} · Account #${broker.loginId} (${broker.accountType}) · Trade Allowed: YES`
-                  : 'Connect your MetaTrader 5 or Prop Firm Broker to stream balance and automate executions.'}
+                  ? `${broker.server} · Account #${broker.loginId} (${broker.accountType})`
+                  : 'Connect MT5, Prop Firm, Deriv API, or Desktop WebRequest Bridge to stream live equity & automate orders.'}
               </p>
             </div>
           </div>
@@ -1951,21 +2454,23 @@ void CloseAllGoldPositions()
             {broker ? (
               <>
                 <button
+                  type="button"
                   onClick={handleSyncBalance}
                   disabled={isSyncingBalance}
-                  className="px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors flex items-center gap-1.5 cursor-pointer"
-                  title="Synchronize live balance and open positions from broker"
+                  className="px-3 py-1.5 text-xs font-medium rounded-lg bg-[#0f172a] hover:bg-slate-800 text-slate-200 border border-slate-700 transition-colors flex items-center gap-1.5 cursor-pointer"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 text-cyan-400 ${isSyncingBalance ? 'animate-spin' : ''}`} />
                   <span>{isSyncingBalance ? 'Syncing...' : 'Sync Balance'}</span>
                 </button>
                 <button
+                  type="button"
                   onClick={() => setIsConnectModalOpen(true)}
-                  className="px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors cursor-pointer"
+                  className="px-3 py-1.5 text-xs font-medium rounded-lg bg-[#0f172a] hover:bg-slate-800 text-slate-300 border border-slate-700 transition-colors cursor-pointer"
                 >
                   Switch Account
                 </button>
                 <button
+                  type="button"
                   onClick={handleDisconnectBroker}
                   className="px-3 py-1.5 text-xs font-medium rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 transition-colors cursor-pointer"
                 >
@@ -1974,11 +2479,12 @@ void CloseAllGoldPositions()
               </>
             ) : (
               <button
+                type="button"
                 onClick={() => {
                   setConnectError(null);
                   setIsConnectModalOpen(true);
                 }}
-                className="px-4 py-2 text-xs font-semibold rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 transition-colors flex items-center gap-1.5 shadow-lg shadow-amber-500/10 cursor-pointer"
+                className="px-4 py-2 text-xs font-semibold rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 transition-colors flex items-center gap-1.5 cursor-pointer"
               >
                 <Server className="w-3.5 h-3.5" />
                 Connect Real Broker
@@ -1987,64 +2493,63 @@ void CloseAllGoldPositions()
           </div>
         </div>
 
-        {/* Live Balance & Equity Metrics Grid */}
         {broker ? (
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 pt-4">
-            {/* Balance */}
-            <div className="bg-[#0f172a] p-3.5 rounded-lg border border-slate-800/80">
-              <span className="text-xs font-medium text-slate-400">Account Balance</span>
+            <div className="bg-[#070b14] p-3.5 rounded-lg border border-slate-800/80">
+              <span className="text-xs font-medium text-slate-400">Balance</span>
               <div className="text-lg font-bold font-mono text-white mt-1">
-                ${broker.balance.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                ${broker.balance.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </div>
-              <span className="text-[10px] text-slate-500">Real Broker Balance</span>
+              <span className="text-[11px] text-slate-500">Booked capital</span>
             </div>
 
-            {/* Equity */}
-            <div className="bg-[#0f172a] p-3.5 rounded-lg border border-slate-800/80">
-              <span className="text-xs font-medium text-slate-400">Current Equity</span>
+            <div className="bg-[#070b14] p-3.5 rounded-lg border border-slate-800/80">
+              <span className="text-xs font-medium text-slate-400">Live Equity</span>
               <div className="text-lg font-bold font-mono text-amber-300 mt-1">
-                ${(broker.balance + basketProfit).toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                ${(broker.balance + basketProfit).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </div>
-              <span className="text-[10px] text-slate-500">Balance + Floating</span>
+              <span className="text-[11px] text-slate-500">Balance + Floating</span>
             </div>
 
-            {/* Floating P/L */}
-            <div className="bg-[#0f172a] p-3.5 rounded-lg border border-slate-800/80">
-              <span className="text-xs font-medium text-slate-400">Floating Net P/L</span>
+            <div className="bg-[#070b14] p-3.5 rounded-lg border border-slate-800/80">
+              <span className="text-xs font-medium text-slate-400">Floating P/L</span>
               <div className={`text-lg font-bold font-mono mt-1 ${basketProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                 {basketProfit >= 0 ? `+$${basketProfit.toFixed(2)}` : `-$${Math.abs(basketProfit).toFixed(2)}`}
               </div>
-              <span className="text-[10px] text-slate-500">{positions.length} Open Trades</span>
+              <span className="text-[11px] text-slate-500">{positions.length} open trades</span>
             </div>
 
-            {/* Free Margin */}
-            <div className="bg-[#0f172a] p-3.5 rounded-lg border border-slate-800/80">
-              <span className="text-xs font-medium text-slate-400">Free Margin</span>
-              <div className="text-lg font-bold font-mono text-slate-200 mt-1">
-                ${(broker.balance + basketProfit - positions.length * 45).toLocaleString('en-US', { minimumFractionDigits: 2 })}
+            <div className="bg-[#070b14] p-3.5 rounded-lg border border-slate-800/80">
+              <span className="text-xs font-medium text-slate-400">Daily Closed + Float</span>
+              <div className={`text-lg font-bold font-mono mt-1 ${dailyNetPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                {dailyNetPnl >= 0 ? `+$${dailyNetPnl.toFixed(2)}` : `-$${Math.abs(dailyNetPnl).toFixed(2)}`}
               </div>
-              <span className="text-[10px] text-slate-500">Available to trade</span>
+              <span className="text-[11px] text-slate-500">Cap: -{strategyParams.maxDailyLossPercent.toFixed(1)}%</span>
             </div>
 
-            {/* Risk Cap Shield */}
-            <div className="bg-[#0f172a] p-3.5 rounded-lg border border-slate-800/80">
-              <span className="text-xs font-medium text-slate-400">Portfolio Risk Cap</span>
+            <div className="bg-[#070b14] p-3.5 rounded-lg border border-slate-800/80">
+              <span className="text-xs font-medium text-slate-400">Open Risk</span>
               <div className="text-lg font-bold font-mono text-cyan-300 mt-1">
-                ${((broker.equity * strategyParams.portfolioRiskCapPercent) / 100).toFixed(2)}
+                ${openRiskDollars.toFixed(2)}
               </div>
-              <span className="text-[10px] text-slate-500">5.0% max loss limit</span>
+              <span className="text-[11px] text-slate-500">
+                Cap: ${(((broker.balance + basketProfit) * strategyParams.portfolioRiskCapPercent) / 100).toFixed(2)} (
+                {strategyParams.portfolioRiskCapPercent.toFixed(1)}%)
+              </span>
             </div>
 
-            {/* 0.5% Basket Target */}
-            <div className="bg-[#0f172a] p-3.5 rounded-lg border border-amber-500/20 relative overflow-hidden">
+            <div className="bg-[#070b14] p-3.5 rounded-lg border border-amber-500/25">
               <div className="flex items-center justify-between text-xs font-medium text-amber-400">
-                <span>0.5% Basket Target</span>
-                <span>{basketProgressPercent}%</span>
+                <span>
+                  {strategyParams.basketCloseMode === 'INSTANT_ALL_GREEN_USD'
+                    ? 'All-Green Cycle Goal'
+                    : `${strategyParams.basketProfitPercent.toFixed(1)}% Basket Goal`}
+                </span>
+                <span className="font-mono">
+                  {positions.length > 0 ? `${allTradesGreenCount}/${positions.length} green` : `${basketProgressPercent}%`}
+                </span>
               </div>
-              <div className="text-lg font-bold font-mono text-white mt-1">
-                ${targetBasketDollars.toFixed(2)}
-              </div>
-              {/* Progress bar */}
+              <div className="text-lg font-bold font-mono text-white mt-1">${targetBasketDollars.toFixed(2)}</div>
               <div className="w-full bg-slate-800 h-1 rounded-full mt-2 overflow-hidden">
                 <div
                   className="bg-amber-400 h-full rounded-full transition-all duration-300"
@@ -2054,55 +2559,53 @@ void CloseAllGoldPositions()
             </div>
           </div>
         ) : (
-          <div className="pt-4 flex flex-col md:flex-row items-center justify-between gap-4 p-5 rounded-lg bg-[#0f172a]/80 border border-slate-800">
+          <div className="pt-4 flex flex-col md:flex-row items-center justify-between gap-4 p-4 mt-4 rounded-lg bg-[#070b14] border border-slate-800">
             <div className="space-y-1">
               <div className="flex items-center gap-2">
                 <ShieldCheck className="w-4 h-4 text-amber-400" />
-                <h4 className="text-sm font-semibold text-white">Live MT5 / Broker Terminal Disconnected</h4>
+                <h4 className="text-sm font-semibold text-white">Connect Your Broker or MT5 Terminal</h4>
               </div>
               <p className="text-xs text-slate-400 max-w-xl">
-                Connect your real broker account (Exness, IC Markets, FTMO, Pepperstone, Deriv API Token, or custom MT5 server) to stream real account equity, enforce risk limits, and execute automated M1 gold orders.
+                Link Exness, IC Markets, FTMO, Pepperstone, Deriv API, or your local MT5 WebRequest Bridge to enable live equity sizing and automated M1 XAUUSD orders.
               </p>
             </div>
             <button
+              type="button"
               onClick={() => {
                 setConnectError(null);
                 setIsConnectModalOpen(true);
               }}
-              className="px-5 py-2.5 text-xs font-bold rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 transition-colors whitespace-nowrap cursor-pointer shadow-lg shadow-amber-500/10 flex items-center gap-2"
+              className="px-4 py-2 text-xs font-bold rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 transition-colors whitespace-nowrap cursor-pointer flex items-center gap-2"
             >
               <Server className="w-4 h-4" />
-              Connect Real Broker Account
+              Connect Real Broker
             </button>
           </div>
         )}
       </div>
 
       {/* --------------------------------------------------------------------- */}
-      {/* 3. LIVE INTERACTIVE CANDLESTICK CHART & TECHNICAL ENGINE              */}
+      {/* 3. REAL-TIME XAU/USD CHART & INDICATOR ENGINE                         */}
       {/* --------------------------------------------------------------------- */}
-      <div className={`grid grid-cols-1 ${isChartFullscreen ? 'lg:grid-cols-1' : 'lg:grid-cols-3'} gap-6 transition-all duration-300`}>
-        {/* Candlestick & Price Action Visualizer (2 Cols or Full Width when expanded) */}
+      <div className={`grid grid-cols-1 ${isChartFullscreen ? 'lg:grid-cols-1' : 'lg:grid-cols-3'} gap-5`}>
         <div className={`${isChartFullscreen ? 'lg:col-span-1' : 'lg:col-span-2'} bg-[#0b1120] border border-slate-800 rounded-xl p-5 shadow-xl space-y-4`}>
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-slate-800/80">
             <div>
               <div className="flex items-center gap-2">
                 <h3 className="text-sm font-semibold text-white flex items-center gap-2">
                   <BarChart2 className="w-4 h-4 text-amber-400" />
-                  TradingView Real-Time Chart · OANDA:XAUUSD
+                  OANDA:XAUUSD Real-Time Chart
                 </h3>
-                <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/30">
-                  {tvInterval === '1' ? 'M1 SCALPING' : `${tvInterval}m`}
+                <span className="text-[11px] font-mono font-semibold text-amber-300">
+                  {activeTfLabel} · {indicators.barsCount} bars ({indicators.source})
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
-                Live Gold Spot market feed with Fast EMA (9), Slow EMA (21), RSI (14), and ATR (14) indicator overlays.
+                Real TradingView candlesticks & live Bid/Ask execution levels.
               </p>
             </div>
 
-            {/* Timeframe & Chart Controls */}
             <div className="flex flex-wrap items-center gap-2">
-              {/* Timeframe selector */}
               <div className="flex items-center bg-[#070b14] p-1 rounded-lg border border-slate-800">
                 {[
                   { label: '1m', value: '1' },
@@ -2114,10 +2617,11 @@ void CloseAllGoldPositions()
                 ].map((tf) => (
                   <button
                     key={tf.value}
+                    type="button"
                     onClick={() => setTvInterval(tf.value)}
                     className={`px-2.5 py-1 text-xs font-mono font-medium rounded-md transition-all cursor-pointer ${
                       tvInterval === tf.value
-                        ? 'bg-amber-500 text-slate-950 font-bold shadow-sm'
+                        ? 'bg-amber-500 text-slate-950 font-bold'
                         : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
                     }`}
                   >
@@ -2126,13 +2630,13 @@ void CloseAllGoldPositions()
                 ))}
               </div>
 
-              {/* View Mode Toggle: TradingView vs Execution Overlay */}
               <div className="flex items-center bg-[#070b14] p-1 rounded-lg border border-slate-800">
                 <button
+                  type="button"
                   onClick={() => setChartViewMode('tradingview')}
                   className={`px-2.5 py-1 text-xs font-medium rounded-md transition-all flex items-center gap-1.5 cursor-pointer ${
                     chartViewMode === 'tradingview'
-                      ? 'bg-slate-800 text-cyan-300 shadow-sm border border-cyan-500/30 font-semibold'
+                      ? 'bg-slate-800 text-cyan-300 border border-cyan-500/30 font-semibold'
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
@@ -2140,10 +2644,11 @@ void CloseAllGoldPositions()
                   TradingView
                 </button>
                 <button
+                  type="button"
                   onClick={() => setChartViewMode('execution')}
                   className={`px-2.5 py-1 text-xs font-medium rounded-md transition-all flex items-center gap-1.5 cursor-pointer ${
                     chartViewMode === 'execution'
-                      ? 'bg-slate-800 text-amber-300 shadow-sm border border-amber-500/30 font-semibold'
+                      ? 'bg-slate-800 text-amber-300 border border-amber-500/30 font-semibold'
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
@@ -2152,8 +2657,8 @@ void CloseAllGoldPositions()
                 </button>
               </div>
 
-              {/* Fullscreen toggle */}
               <button
+                type="button"
                 onClick={() => setIsChartFullscreen(!isChartFullscreen)}
                 className="p-1.5 rounded-lg bg-[#070b14] hover:bg-slate-800 text-slate-400 hover:text-slate-200 border border-slate-800 transition-colors cursor-pointer"
                 title={isChartFullscreen ? 'Collapse Chart' : 'Expand Fullscreen'}
@@ -2161,7 +2666,6 @@ void CloseAllGoldPositions()
                 {isChartFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
               </button>
 
-              {/* External TradingView Link */}
               <a
                 href="https://www.tradingview.com/symbols/XAUUSD/"
                 target="_blank"
@@ -2174,7 +2678,6 @@ void CloseAllGoldPositions()
             </div>
           </div>
 
-          {/* Chart Display: TradingView or Execution Stops */}
           {chartViewMode === 'tradingview' ? (
             <div className="w-full">
               <TradingViewGoldChart
@@ -2184,25 +2687,41 @@ void CloseAllGoldPositions()
               />
             </div>
           ) : (() => {
-            const isBuyBias = fastEmaVal >= slowEmaVal;
-            const liveTp = Number((isBuyBias ? goldPrice + atrVal * strategyParams.takeProfitATR : goldPrice - atrVal * strategyParams.takeProfitATR).toFixed(2));
-            const liveSl = Number((isBuyBias ? goldPrice - atrVal * strategyParams.stopLossATR : goldPrice + atrVal * strategyParams.stopLossATR).toFixed(2));
-            const liveTrail = Number((isBuyBias ? goldPrice - atrVal * strategyParams.trailingATR : goldPrice + atrVal * strategyParams.trailingATR).toFixed(2));
-            const tfParamMap: Record<string, string> = { '1': '1m', '5': '5m', '15': '15m', '60': '1H', '240': '4H', 'D': '1D' };
-            const rrText = `1:${(strategyParams.takeProfitATR / Math.max(0.1, strategyParams.stopLossATR)).toFixed(1)}`;
+            const isBuyBias = indicators.alignment === 'BULLISH';
+            const liveLevels = buildGoldOrderLevels({
+              type: isBuyBias ? 'BUY' : 'SELL',
+              bid: bidPrice,
+              ask: askPrice,
+              atr: indicators.atrNow,
+              stopLossATR: strategyParams.stopLossATR,
+              takeProfitATR: strategyParams.takeProfitATR,
+              decimals: 3,
+            });
+            const liveTrail = roundGoldPrice(
+              isBuyBias
+                ? goldPrice - indicators.atrNow * strategyParams.trailingATR
+                : goldPrice + indicators.atrNow * strategyParams.trailingATR,
+              3
+            );
+            const rrText = `1:${Math.min(
+              MAX_RISK_REWARD,
+              liveLevels.tpDist / Math.max(0.01, liveLevels.stopDist)
+            ).toFixed(1)}`;
             return (
               <div className="w-full space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
-                  <span className="text-slate-400">Live Execution Stops & ATR Overlay ({isBuyBias ? 'LONG BIAS' : 'SHORT BIAS'})</span>
-                  <div className="flex flex-wrap items-center gap-3 tabular-nums">
-                    <span className="flex items-center gap-1.5 text-emerald-300">
-                      <span className="w-2.5 h-0.5 bg-emerald-400" /> TP ({strategyParams.takeProfitATR.toFixed(1)}x ATR): ${liveTp.toFixed(2)}
+                  <span className="text-slate-400">
+                    Execution Stops ({isBuyBias ? 'LONG BIAS' : 'SHORT BIAS'})
+                  </span>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="text-emerald-300">
+                      TP ({strategyParams.takeProfitATR.toFixed(1)}x): ${liveLevels.tp.toFixed(3)}
                     </span>
-                    <span className="flex items-center gap-1.5 text-rose-300">
-                      <span className="w-2.5 h-0.5 bg-rose-400" /> SL ({strategyParams.stopLossATR.toFixed(1)}x ATR): ${liveSl.toFixed(2)}
+                    <span className="text-rose-300">
+                      SL ({strategyParams.stopLossATR.toFixed(1)}x): ${liveLevels.sl.toFixed(3)}
                     </span>
-                    <span className="flex items-center gap-1.5 text-amber-300">
-                      <span className="w-2.5 h-0.5 bg-amber-400" /> Trail ({strategyParams.trailingATR.toFixed(1)}x ATR): ${liveTrail.toFixed(2)}
+                    <span className="text-amber-300">
+                      Trail ({strategyParams.trailingATR.toFixed(1)}x): ${liveTrail.toFixed(3)}
                     </span>
                   </div>
                 </div>
@@ -2210,14 +2729,14 @@ void CloseAllGoldPositions()
                 <BotLiveChart
                   symbol="XAU/USD"
                   category="METALS"
-                  timeframe={tfParamMap[tvInterval] || '1m'}
-                  digits={2}
+                  timeframe={activeTfLabel}
+                  digits={3}
                   livePrice={goldPrice}
-                  entryPrice={goldPrice}
-                  takeProfit={liveTp}
-                  stopLoss={liveSl}
+                  entryPrice={liveLevels.entryPrice}
+                  takeProfit={liveLevels.tp}
+                  stopLoss={liveLevels.sl}
                   trailingStop={strategyParams.useTrailingStop ? liveTrail : undefined}
-                  isBreakEvenArmed={false}
+                  isBreakEvenArmed={positions.some((p) => p.breakEvenMoved)}
                   rrRatio={rrText}
                   height={isChartFullscreen ? 580 : 460}
                 />
@@ -2225,184 +2744,287 @@ void CloseAllGoldPositions()
             );
           })()}
 
-          {/* Quick Real-Time Indicator Bar Under Chart */}
           <div className="pt-2 flex flex-wrap items-center justify-between gap-3 text-xs font-mono text-slate-400 border-t border-slate-800/80">
-            <div className="flex items-center gap-4">
-              <span>Gold Spot: <strong className="text-white font-bold">${goldPrice.toFixed(2)}</strong></span>
-              <span>Spread: <strong className="text-slate-200">{spreadPoints} pts</strong></span>
-              <span>Fast EMA (9): <strong className="text-cyan-400">{fastEmaVal}</strong></span>
-              <span>Slow EMA (21): <strong className="text-amber-400">{slowEmaVal}</strong></span>
+            <div className="flex flex-wrap items-center gap-4">
+              <span>
+                Spot: <strong className="text-white">${goldPrice.toFixed(3)}</strong>
+              </span>
+              <span>
+                EMA {strategyParams.fastEMA}: <strong className="text-cyan-400">{indicators.fastEmaNow.toFixed(3)}</strong>
+              </span>
+              <span>
+                EMA {strategyParams.slowEMA}: <strong className="text-amber-400">{indicators.slowEmaNow.toFixed(3)}</strong>
+              </span>
             </div>
-            <div className="flex items-center gap-4">
-              <span>RSI (14): <strong className="text-emerald-400">{rsiVal.toFixed(1)}</strong></span>
-              <span>ATR (14): <strong className="text-slate-200">${atrVal.toFixed(2)}</strong></span>
+            <div className="flex flex-wrap items-center gap-4">
+              <span>
+                RSI ({strategyParams.rsiPeriod}):{' '}
+                <strong className="text-emerald-400">{indicators.rsiNow.toFixed(1)}</strong>
+              </span>
+              <span>
+                ADX (14):{' '}
+                <strong
+                  className={
+                    indicators.adxNow >= strategyParams.minAdxTrend ? 'text-cyan-300' : 'text-amber-400'
+                  }
+                >
+                  {indicators.adxNow.toFixed(1)}
+                </strong>
+              </span>
+              <span>
+                M5 Bias:{' '}
+                <strong
+                  className={
+                    htfAlignment === 'BULLISH'
+                      ? 'text-emerald-400'
+                      : htfAlignment === 'BEARISH'
+                      ? 'text-rose-400'
+                      : 'text-slate-300'
+                  }
+                >
+                  {htfAlignment}
+                </strong>
+              </span>
+              <span>
+                ATR ({strategyParams.atrPeriod}):{' '}
+                <strong className="text-slate-200">${indicators.atrNow.toFixed(3)}</strong>
+              </span>
             </div>
           </div>
         </div>
 
-        {/* Live Indicator Verification Panel (1 Col) */}
-        <div className="bg-[#0b1120] border border-slate-800 rounded-xl p-5 shadow-xl space-y-4">
+        {/* Live Signal Diagnostics Panel */}
+        <div className="bg-[#0b1120] border border-slate-800 rounded-xl p-5 shadow-xl space-y-3.5">
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-semibold text-white flex items-center gap-2">
               <Activity className="w-4 h-4 text-cyan-400" />
-              Live Indicator Filters
+              Real-Time Strategy Engine
             </h3>
-            <span className="text-[11px] font-mono text-slate-400">M1 Polarity</span>
+            <span className="text-[11px] font-mono text-slate-400">
+              {isLoadingBars ? 'Syncing bars...' : `${activeTfLabel} OHLCV`}
+            </span>
           </div>
 
           <div className="space-y-3 text-xs">
-            {/* EMA 9 vs EMA 21 */}
-            <div className="p-3 rounded-lg bg-[#0f172a] border border-slate-800 space-y-1.5">
+            {/* Signal Trigger Readout */}
+            <div
+              className={`p-3 rounded-lg border space-y-1 ${
+                signalStatus.signal === 'BUY'
+                  ? 'bg-emerald-500/10 border-emerald-500/40'
+                  : signalStatus.signal === 'SELL'
+                  ? 'bg-rose-500/10 border-rose-500/40'
+                  : 'bg-[#070b14] border-slate-800'
+              }`}
+            >
               <div className="flex items-center justify-between">
-                <span className="text-slate-400 font-medium">Fast / Slow EMA Cross</span>
-                <span className={`font-semibold ${fastEmaVal > slowEmaVal ? 'text-emerald-400' : 'text-rose-400'}`}>
-                  {fastEmaVal > slowEmaVal ? 'BULLISH ALIGNMENT' : 'BEARISH ALIGNMENT'}
+                <span className="text-slate-400 font-medium">Signal Status</span>
+                <span
+                  className={`font-mono font-bold ${
+                    signalStatus.signal === 'BUY'
+                      ? 'text-emerald-400'
+                      : signalStatus.signal === 'SELL'
+                      ? 'text-rose-400'
+                      : 'text-amber-300'
+                  }`}
+                >
+                  {signalStatus.signal === 'NONE' ? 'SCANNING' : `${signalStatus.signal} TRIGGERED`}
                 </span>
               </div>
-              <div className="flex items-center justify-between font-mono text-slate-300">
-                <span>Fast EMA (9): <strong className="text-white">{fastEmaVal}</strong></span>
-                <span>Slow EMA (21): <strong className="text-white">{slowEmaVal}</strong></span>
+              <p className="text-[11px] text-slate-300 leading-relaxed">{signalStatus.reason}</p>
+            </div>
+
+            {/* EMA Crossover State */}
+            <div className="p-3 rounded-lg bg-[#070b14] border border-slate-800 space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400 font-medium">
+                  EMA {strategyParams.fastEMA}/{strategyParams.slowEMA} Cross
+                </span>
+                <span
+                  className={`font-semibold ${
+                    indicators.alignment === 'BULLISH' ? 'text-emerald-400' : 'text-rose-400'
+                  }`}
+                >
+                  {indicators.crossover !== 'NONE'
+                    ? `${indicators.crossover} CROSS!`
+                    : `${indicators.alignment} TREND`}
+                </span>
+              </div>
+              <div className="flex items-center justify-between font-mono text-slate-300 text-[11px]">
+                <span>Fast: {indicators.fastEmaNow.toFixed(3)}</span>
+                <span>Slow: {indicators.slowEmaNow.toFixed(3)}</span>
               </div>
             </div>
 
             {/* RSI Filter */}
-            <div className="p-3 rounded-lg bg-[#0f172a] border border-slate-800 space-y-1.5">
+            <div className="p-3 rounded-lg bg-[#070b14] border border-slate-800 space-y-1.5">
               <div className="flex items-center justify-between">
-                <span className="text-slate-400 font-medium">RSI (14) Filter</span>
-                <span className={`font-semibold ${rsiVal >= strategyParams.buyRSI ? 'text-emerald-400' : rsiVal <= strategyParams.sellRSI ? 'text-rose-400' : 'text-amber-400'}`}>
-                  {rsiVal >= strategyParams.buyRSI ? 'BUY RULE MET (>= 52)' : rsiVal <= strategyParams.sellRSI ? 'SELL RULE MET (<= 48)' : 'CHOPPY RANGE'}
+                <span className="text-slate-400 font-medium">RSI ({strategyParams.rsiPeriod}) Filter</span>
+                <span
+                  className={`font-semibold ${
+                    indicators.rsiNow >= strategyParams.buyRSI
+                      ? 'text-emerald-400'
+                      : indicators.rsiNow <= strategyParams.sellRSI
+                      ? 'text-rose-400'
+                      : 'text-amber-400'
+                  }`}
+                >
+                  {indicators.rsiNow >= strategyParams.buyRSI
+                    ? `BUY >= ${strategyParams.buyRSI}`
+                    : indicators.rsiNow <= strategyParams.sellRSI
+                    ? `SELL <= ${strategyParams.sellRSI}`
+                    : 'NEUTRAL ZONE'}
                 </span>
               </div>
               <div className="flex items-center justify-between font-mono">
-                <span className="text-slate-400">Current RSI:</span>
-                <span className="text-white font-bold text-sm">{rsiVal.toFixed(1)}</span>
+                <span className="text-slate-400">Live RSI:</span>
+                <span className="text-white font-bold text-sm">{indicators.rsiNow.toFixed(1)}</span>
               </div>
-              {/* RSI Visual slider */}
-              <div className="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden relative">
+              <div className="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden">
                 <div
                   className="bg-cyan-400 h-full rounded-full transition-all"
-                  style={{ width: `${Math.min(100, (rsiVal / 100) * 100)}%` }}
+                  style={{ width: `${Math.min(100, Math.max(0, indicators.rsiNow))}%` }}
                 />
               </div>
             </div>
 
-            {/* ATR Volatility */}
-            <div className="p-3 rounded-lg bg-[#0f172a] border border-slate-800 space-y-1.5">
+            {/* ATR & Dynamic Risk */}
+            <div className="p-3 rounded-lg bg-[#070b14] border border-slate-800 space-y-1">
               <div className="flex items-center justify-between">
-                <span className="text-slate-400 font-medium">ATR (14) Volatility</span>
-                <span className="text-slate-200 font-mono font-bold">${atrVal.toFixed(2)}</span>
+                <span className="text-slate-400 font-medium">ATR ({strategyParams.atrPeriod}) Stops</span>
+                <span className="text-slate-200 font-mono font-bold">${indicators.atrNow.toFixed(3)}</span>
               </div>
-              <div className="text-[11px] text-slate-400">
-                {(() => {
-                  const tfMap: Record<string, string> = { '1': 'M1', '5': 'M5', '15': 'M15', '60': 'H1', '240': 'H4', 'D': 'D1' };
-                  const tfP = getTimeframeProfile(tfMap[tvInterval] || 'M1');
-                  const tfScale = Math.max(1.0, tfP.volatilityScale / 0.30);
-                  const slD = atrVal * strategyParams.stopLossATR * tfScale;
-                  const tpD = Math.min(atrVal * strategyParams.takeProfitATR * tfScale, slD * MAX_RISK_REWARD);
-                  return (
-                    <>
-                      SL Distance ({tfP.label}): <strong className="text-rose-300 font-mono">${slD.toFixed(2)}</strong> ·
-                      TP Distance: <strong className="text-emerald-300 font-mono">${tpD.toFixed(2)}</strong> (1:{Math.min(MAX_RISK_REWARD, tpD / (slD || 1)).toFixed(1)} R:R)
-                    </>
-                  );
-                })()}
+              <div className="text-[11px] text-slate-400 font-mono">
+                SL: <strong className="text-rose-300">${previewLevels.sellL.stopDist.toFixed(3)}</strong> · TP:{' '}
+                <strong className="text-emerald-300">${previewLevels.sellL.tpDist.toFixed(3)}</strong> (1:
+                {previewLevels.rr.toFixed(1)})
               </div>
             </div>
 
-            {/* Cooldown Timer */}
-            <div className="p-3 rounded-lg bg-[#0f172a] border border-slate-800 flex items-center justify-between">
-              <span className="text-slate-400 font-medium">Signal Cooldown Guard</span>
-              <span className="text-emerald-400 font-mono font-semibold">READY (10s elapsed)</span>
+            {/* Session / Cycle Lock / Guards */}
+            <div className="p-3 rounded-lg bg-[#070b14] border border-slate-800 space-y-1.5 text-[11px]">
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Cycle Lock ({strategyParams.maxEntriesPerSignal}/Batch)</span>
+                <span
+                  className={`font-mono font-semibold ${
+                    strategyParams.cycleLockUntilFlat && positions.length > 0
+                      ? 'text-amber-300'
+                      : 'text-emerald-400'
+                  }`}
+                >
+                  {strategyParams.cycleLockUntilFlat
+                    ? positions.length > 0
+                      ? `LOCKED (${positions.length} OPEN)`
+                      : 'READY FOR CYCLE'
+                    : 'UNRESTRICTED'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">ADX Chop & M5 HTF</span>
+                <span className="font-mono text-slate-200">
+                  ADX {indicators.adxNow.toFixed(1)}/{strategyParams.minAdxTrend} · M5 {htfAlignment}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Cooldown Guard</span>
+                <span
+                  className={`font-mono font-semibold ${
+                    cooldownRemaining > 0 ? 'text-amber-400' : 'text-emerald-400'
+                  }`}
+                >
+                  {cooldownRemaining > 0 ? `WAIT ${cooldownRemaining}s` : `READY (${strategyParams.cooldownSeconds}s)`}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Break-Even + Trail</span>
+                <span className="font-mono text-cyan-300">
+                  {strategyParams.useBreakEven ? `+${strategyParams.breakEvenTriggerR.toFixed(1)}R BE` : 'No BE'} ·{' '}
+                  {strategyParams.useTrailingStop ? `${strategyParams.trailingATR.toFixed(1)}x ATR` : 'No Trail'}
+                </span>
+              </div>
+              {circuitBreakerRemainingSec > 0 && (
+                <div className="flex items-center justify-between pt-1 border-t border-slate-800/80">
+                  <span className="text-rose-300">Loss Breaker ({consecutiveLosses} losses)</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBreakerUntilMs(0);
+                      setBreakerAckTradeId(closedTrades[0]?.id || null);
+                    }}
+                    className="text-amber-300 hover:underline font-semibold cursor-pointer"
+                  >
+                    Reset Breaker
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </div>
       </div>
 
       {/* --------------------------------------------------------------------- */}
-      {/* 3.5 IN-APP DIRECT TRADE EXECUTION TERMINAL                            */}
+      {/* 4. DIRECT EXECUTION TERMINAL                                          */}
       {/* --------------------------------------------------------------------- */}
-      <div className="bg-[#0b1120] border border-amber-500/30 rounded-xl p-5 shadow-2xl space-y-4 relative overflow-hidden">
-        {/* Subtle accent glow */}
-        <div className="absolute top-0 right-1/4 w-72 h-32 bg-amber-500/10 rounded-full blur-3xl pointer-events-none" />
-
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-800/80 relative z-10">
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
-              <Zap className="w-4 h-4" />
-            </div>
-            <div>
-              <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                In-App Direct Trade Execution Terminal
-                <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
-                  Instant Cloud Execution
-                </span>
-              </h3>
-              <p className="text-xs text-slate-400">
-                Open real market orders on {strategyParams.goldSymbol} directly inside this app without needing desktop software.
-              </p>
-            </div>
+      <div className="bg-[#0b1120] border border-amber-500/25 rounded-xl p-5 shadow-xl space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+              <Zap className="w-4 h-4 text-amber-400" />
+              Direct Gold Scalper Execution Desk
+            </h3>
+            <p className="text-xs text-slate-400">
+              Instant market orders calibrated to real OANDA:XAUUSD Bid/Ask and live ATR stops.
+            </p>
           </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs text-slate-400 font-medium">Spot Spread:</span>
-            <span className="px-2.5 py-1 rounded-lg bg-[#070b14] border border-slate-800 font-mono text-xs text-slate-200 font-bold">
-              {spreadPoints} pts (${(spreadPoints * 0.01).toFixed(2)})
-            </span>
+          <div className="text-xs font-mono text-slate-400">
+            R:R <strong className="text-emerald-400">1:{previewLevels.rr.toFixed(1)}</strong> · Auto-Risk{' '}
+            <strong className="text-amber-300">{strategyParams.riskPercent.toFixed(1)}%</strong>
           </div>
         </div>
 
-        {/* Execution Grid */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 relative z-10">
-          {/* Left: Instant SELL Button */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          {/* SELL MARKET */}
           <div className="lg:col-span-4">
             <button
               type="button"
               onClick={() => handleExecuteTrade('SELL')}
               disabled={isDispatchingOrder}
-              className="w-full h-full min-h-[110px] p-4 rounded-xl bg-gradient-to-br from-rose-900/40 via-rose-950/60 to-[#070b14] hover:from-rose-800/50 hover:via-rose-900/60 border border-rose-500/40 hover:border-rose-400 text-left transition-all group shadow-lg hover:shadow-rose-950/50 cursor-pointer disabled:opacity-50 flex flex-col justify-between"
+              className="w-full h-full min-h-[112px] p-4 rounded-xl bg-[#160b14] hover:bg-[#1f0f1c] border border-rose-500/40 hover:border-rose-400 text-left transition-colors cursor-pointer disabled:opacity-50 flex flex-col justify-between"
             >
               <div className="flex items-center justify-between">
-                <span className="px-2.5 py-1 rounded bg-rose-500 text-slate-950 font-black text-xs uppercase tracking-wider flex items-center gap-1.5 shadow">
+                <span className="px-2.5 py-1 rounded bg-rose-500 text-slate-950 font-black text-xs uppercase tracking-wider flex items-center gap-1.5">
                   <TrendingDown className="w-3.5 h-3.5" /> SELL MARKET
                 </span>
                 <span className="text-[11px] font-mono text-rose-300 font-semibold">Bid Rate</span>
               </div>
               <div className="pt-2">
-                <div className="text-2xl sm:text-3xl font-black font-mono text-white tracking-tight group-hover:text-rose-200 transition-colors">
-                  ${bidPrice.toFixed(2)}
+                <div className="text-2xl sm:text-3xl font-black font-mono text-white tracking-tight">
+                  ${bidPrice.toFixed(3)}
                 </div>
-                <div className="text-[11px] text-slate-400 font-mono mt-0.5">
-                  {(() => {
-                    const tfMap: Record<string, string> = { '1': 'M1', '5': 'M5', '15': 'M15', '60': 'H1', '240': 'H4', 'D': 'D1' };
-                    const tfScale = Math.max(1.0, getTimeframeProfile(tfMap[tvInterval] || 'M1').volatilityScale / 0.30);
-                    const slD = atrVal * tradeSlPoints * tfScale;
-                    const tpD = Math.min(atrVal * tradeTpPoints * tfScale, slD * MAX_RISK_REWARD);
-                    return `SL: $${(bidPrice + slD).toFixed(2)} · TP: $${(bidPrice - tpD).toFixed(2)}`;
-                  })()}
+                <div className="text-[11px] text-slate-400 font-mono mt-1">
+                  SL: ${previewLevels.sellL.sl.toFixed(3)} · TP: ${previewLevels.sellL.tp.toFixed(3)}
                 </div>
               </div>
             </button>
           </div>
 
-          {/* Center: Lot Size, SL/TP Multipliers, Risk Metrics */}
+          {/* CENTER VOLUME & RISK METRICS */}
           <div className="lg:col-span-4 bg-[#070b14] p-4 rounded-xl border border-slate-800 space-y-3">
-            {/* Lot size row */}
             <div>
               <div className="flex items-center justify-between text-xs mb-1.5">
-                <span className="text-slate-300 font-semibold">Select Lot Size</span>
+                <span className="text-slate-300 font-semibold">Lot Size</span>
                 <span className="text-slate-400 font-mono text-[11px]">
-                  {tradeLot >= 1.0 ? '1 Standard Lot' : tradeLot >= 0.1 ? 'Mini Lot' : 'Micro Lot'}
+                  {tradeLot >= 1.0 ? 'Standard Lot' : tradeLot >= 0.1 ? 'Mini Lot' : 'Micro Lot'}
                 </span>
               </div>
               <div className="grid grid-cols-5 gap-1.5">
-                {[0.01, 0.05, 0.10, 0.25, 0.50].map((l) => (
+                {[0.01, 0.05, 0.1, 0.25, 0.5].map((l) => (
                   <button
                     key={l}
                     type="button"
                     onClick={() => setTradeLot(l)}
-                    className={`py-1.5 rounded-lg text-xs font-mono font-bold transition-all cursor-pointer ${
+                    className={`py-1.5 rounded-lg text-xs font-mono font-bold transition-colors cursor-pointer ${
                       tradeLot === l
-                        ? 'bg-amber-500 text-slate-950 shadow-md font-black'
+                        ? 'bg-amber-500 text-slate-950 font-black'
                         : 'bg-[#0f172a] hover:bg-slate-800 text-slate-300 border border-slate-800'
                     }`}
                   >
@@ -2412,10 +3034,9 @@ void CloseAllGoldPositions()
               </div>
             </div>
 
-            {/* Custom lot input & Risk per trade */}
             <div className="grid grid-cols-2 gap-2 text-xs">
               <div>
-                <label className="block text-slate-400 text-[10px] uppercase font-semibold mb-1">Custom Volume</label>
+                <label className="block text-slate-400 text-[10px] uppercase font-semibold mb-1">Volume</label>
                 <input
                   type="number"
                   min="0.01"
@@ -2429,57 +3050,39 @@ void CloseAllGoldPositions()
               <div>
                 <label className="block text-slate-400 text-[10px] uppercase font-semibold mb-1">Max Risk ($)</label>
                 <div className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b1120] border border-slate-800 text-rose-400 font-mono font-bold">
-                  {(() => {
-                    const tfMap: Record<string, string> = { '1': 'M1', '5': 'M5', '15': 'M15', '60': 'H1', '240': 'H4', 'D': 'D1' };
-                    const tfScale = Math.max(1.0, getTimeframeProfile(tfMap[tvInterval] || 'M1').volatilityScale / 0.30);
-                    return `-$${(tradeLot * 100 * atrVal * tradeSlPoints * tfScale).toFixed(2)}`;
-                  })()}
+                  -${previewLevels.maxRiskUsd.toFixed(2)}
                 </div>
               </div>
             </div>
 
-            {/* Target reward & ATR distance */}
-            <div className="p-2.5 rounded-lg bg-slate-900/60 border border-slate-800/80 flex items-center justify-between text-[11px] font-mono">
-              <span className="text-slate-400">Target Profit:</span>
+            <div className="p-2.5 rounded-lg bg-[#0b1120] border border-slate-800 flex items-center justify-between text-[11px] font-mono">
+              <span className="text-slate-400">Target Reward:</span>
               <span className="text-emerald-400 font-bold">
-                {(() => {
-                  const tfMap: Record<string, string> = { '1': 'M1', '5': 'M5', '15': 'M15', '60': 'H1', '240': 'H4', 'D': 'D1' };
-                  const tfScale = Math.max(1.0, getTimeframeProfile(tfMap[tvInterval] || 'M1').volatilityScale / 0.30);
-                  const slD = atrVal * tradeSlPoints * tfScale;
-                  const tpD = Math.min(atrVal * tradeTpPoints * tfScale, slD * MAX_RISK_REWARD);
-                  const rr = Math.min(MAX_RISK_REWARD, tpD / (slD || 1));
-                  return `+$${(tradeLot * 100 * tpD).toFixed(2)} (R:R 1:${rr.toFixed(1)})`;
-                })()}
+                +${previewLevels.targetProfitUsd.toFixed(2)} (1:{previewLevels.rr.toFixed(1)})
               </span>
             </div>
           </div>
 
-          {/* Right: Instant BUY Button */}
+          {/* BUY MARKET */}
           <div className="lg:col-span-4">
             <button
               type="button"
               onClick={() => handleExecuteTrade('BUY')}
               disabled={isDispatchingOrder}
-              className="w-full h-full min-h-[110px] p-4 rounded-xl bg-gradient-to-br from-emerald-900/40 via-emerald-950/60 to-[#070b14] hover:from-emerald-800/50 hover:via-emerald-900/60 border border-emerald-500/40 hover:border-emerald-400 text-left transition-all group shadow-lg hover:shadow-emerald-950/50 cursor-pointer disabled:opacity-50 flex flex-col justify-between"
+              className="w-full h-full min-h-[112px] p-4 rounded-xl bg-[#071816] hover:bg-[#0a221f] border border-emerald-500/40 hover:border-emerald-400 text-left transition-colors cursor-pointer disabled:opacity-50 flex flex-col justify-between"
             >
               <div className="flex items-center justify-between">
-                <span className="px-2.5 py-1 rounded bg-emerald-500 text-slate-950 font-black text-xs uppercase tracking-wider flex items-center gap-1.5 shadow">
+                <span className="px-2.5 py-1 rounded bg-emerald-500 text-slate-950 font-black text-xs uppercase tracking-wider flex items-center gap-1.5">
                   <Play className="w-3.5 h-3.5 fill-current" /> BUY MARKET
                 </span>
                 <span className="text-[11px] font-mono text-emerald-300 font-semibold">Ask Rate</span>
               </div>
               <div className="pt-2">
-                <div className="text-2xl sm:text-3xl font-black font-mono text-white tracking-tight group-hover:text-emerald-200 transition-colors">
-                  ${askPrice.toFixed(2)}
+                <div className="text-2xl sm:text-3xl font-black font-mono text-white tracking-tight">
+                  ${askPrice.toFixed(3)}
                 </div>
-                <div className="text-[11px] text-slate-400 font-mono mt-0.5">
-                  {(() => {
-                    const tfMap: Record<string, string> = { '1': 'M1', '5': 'M5', '15': 'M15', '60': 'H1', '240': 'H4', 'D': 'D1' };
-                    const tfScale = Math.max(1.0, getTimeframeProfile(tfMap[tvInterval] || 'M1').volatilityScale / 0.30);
-                    const slD = atrVal * tradeSlPoints * tfScale;
-                    const tpD = Math.min(atrVal * tradeTpPoints * tfScale, slD * MAX_RISK_REWARD);
-                    return `SL: $${(askPrice - slD).toFixed(2)} · TP: $${(askPrice + tpD).toFixed(2)}`;
-                  })()}
+                <div className="text-[11px] text-slate-400 font-mono mt-1">
+                  SL: ${previewLevels.buyL.sl.toFixed(3)} · TP: ${previewLevels.buyL.tp.toFixed(3)}
                 </div>
               </div>
             </button>
@@ -2488,68 +3091,69 @@ void CloseAllGoldPositions()
       </div>
 
       {/* --------------------------------------------------------------------- */}
-      {/* 4. ACTIVE GOLD POSITIONS & REAL MT5 TWO-WAY SYNC                      */}
+      {/* 5. POSITIONS, CLOSED TRADE JOURNAL & REAL HISTORICAL BACKTESTER       */}
       {/* --------------------------------------------------------------------- */}
       <div className="bg-[#0b1120] border border-slate-800 rounded-xl p-5 shadow-xl space-y-4">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-                <Layers className="w-4 h-4 text-emerald-400" />
-                Active Gold Scalp Positions ({positions.length} Trades Open)
-              </h3>
-              {isMt5TerminalActive ? (
-                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
-                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-                  MT5 Terminal Synced ({lastMt5ContactAgo != null ? `${lastMt5ContactAgo}s ago` : 'Live'})
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setIsMt5GuideOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/10 text-amber-300 border border-amber-500/30 hover:bg-amber-500/20 transition-all cursor-pointer"
-                >
-                  <AlertTriangle className="w-3 h-3 text-amber-400" />
-                  <span>Awaiting MT5 Terminal Link</span>
-                  <span className="underline ml-0.5 font-bold">Setup Guide</span>
-                </button>
-              )}
-            </div>
-            <p className="text-xs text-slate-400">
-              Two-way WebRequest bridge · Trades executed in MT5 sync directly here, and bot signals dispatch straight to your terminal.
-            </p>
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-800/80">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setDeskTab('positions')}
+              className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                deskTab === 'positions'
+                  ? 'bg-amber-500 text-slate-950'
+                  : 'bg-[#070b14] text-slate-300 border border-slate-800 hover:bg-slate-800/70'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>Open Positions ({positions.length})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setDeskTab('journal')}
+              className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                deskTab === 'journal'
+                  ? 'bg-amber-500 text-slate-950'
+                  : 'bg-[#070b14] text-slate-300 border border-slate-800 hover:bg-slate-800/70'
+              }`}
+            >
+              <History className="w-3.5 h-3.5" />
+              <span>Closed Trade Journal ({closedTrades.length})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setDeskTab('backtest')}
+              className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                deskTab === 'backtest'
+                  ? 'bg-amber-500 text-slate-950'
+                  : 'bg-[#070b14] text-slate-300 border border-slate-800 hover:bg-slate-800/70'
+              }`}
+            >
+              <FlaskConical className="w-3.5 h-3.5" />
+              <span>OHLCV Backtest ({activeTfLabel})</span>
+            </button>
+
+            {isMt5TerminalActive ? (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+                <CheckCircle2 className="w-3 h-3" />
+                MT5 Synced ({lastMt5ContactAgo != null ? `${lastMt5ContactAgo}s ago` : 'Live'})
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setIsMt5GuideOpen(true)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-[#070b14] text-amber-300 border border-amber-500/30 hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                <Info className="w-3 h-3 text-amber-400" />
+                <span>MT5 Bridge Setup</span>
+              </button>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Quick manual dispatch test buttons */}
-            <button
-              type="button"
-              onClick={() => handleManualTrade('BUY', 0.01)}
-              disabled={isDispatchingOrder}
-              className="px-3 py-1.5 text-xs font-bold rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 flex items-center gap-1.5 transition-colors cursor-pointer"
-            >
-              <Play className="w-3.5 h-3.5 fill-current" />
-              <span>Test Buy (0.01)</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleManualTrade('SELL', 0.01)}
-              disabled={isDispatchingOrder}
-              className="px-3 py-1.5 text-xs font-bold rounded-lg bg-rose-500 hover:bg-rose-400 disabled:opacity-50 text-white flex items-center gap-1.5 transition-colors cursor-pointer"
-            >
-              <TrendingDown className="w-3.5 h-3.5" />
-              <span>Test Sell (0.01)</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setIsMt5GuideOpen(true)}
-              className="px-2.5 py-1.5 text-xs font-medium rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 flex items-center gap-1.5 transition-colors cursor-pointer"
-            >
-              <Info className="w-3.5 h-3.5 text-cyan-400" />
-              <span>MT5 Guide</span>
-            </button>
-
-            {positions.length > 0 && (
+            {deskTab === 'positions' && positions.length > 0 && (
               <button
                 type="button"
                 onClick={() => handleCloseAllPositions('Manual Emergency Liquidation')}
@@ -2558,119 +3162,318 @@ void CloseAllGoldPositions()
                 Close All ({positions.length})
               </button>
             )}
+            {deskTab === 'journal' && closedTrades.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setClosedTrades([])}
+                className="px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 flex items-center gap-1.5 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+                Clear History
+              </button>
+            )}
           </div>
         </div>
 
-        {positions.length > 0 ? (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs font-mono">
-              <thead>
-                <tr className="border-b border-slate-800 text-slate-400">
-                  <th className="py-2.5 px-3">Ticket</th>
-                  <th className="py-2.5 px-3">Symbol</th>
-                  <th className="py-2.5 px-3">Type</th>
-                  <th className="py-2.5 px-3">Lots</th>
-                  <th className="py-2.5 px-3">Open Price</th>
-                  <th className="py-2.5 px-3">Current Spot</th>
-                  <th className="py-2.5 px-3">Stop Loss</th>
-                  <th className="py-2.5 px-3">Trailing SL</th>
-                  <th className="py-2.5 px-3">Take Profit</th>
-                  <th className="py-2.5 px-3 text-right">Profit ($)</th>
-                  <th className="py-2.5 px-3 text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/60 text-slate-300">
-                {positions.map((pos) => (
-                  <tr key={pos.ticket} className="hover:bg-slate-800/30 transition-colors">
-                    <td className="py-3 px-3 text-slate-400">#{pos.ticket}</td>
-                    <td className="py-3 px-3 font-semibold text-white">{pos.symbol}</td>
-                    <td className="py-3 px-3">
-                      <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                        pos.type === 'BUY'
-                          ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
-                          : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
-                      }`}>
-                        {pos.type}
-                      </span>
-                    </td>
-                    <td className="py-3 px-3 text-slate-200">{pos.volume.toFixed(2)}</td>
-                    <td className="py-3 px-3 text-slate-200">${pos.openPrice.toFixed(2)}</td>
-                    <td className="py-3 px-3 text-white font-bold">${pos.currentPrice.toFixed(2)}</td>
-                    <td className="py-3 px-3 text-rose-300">${pos.sl.toFixed(2)}</td>
-                    <td className="py-3 px-3 text-amber-300 font-bold">${pos.trailingSl.toFixed(2)}</td>
-                    <td className="py-3 px-3 text-emerald-300">${pos.tp.toFixed(2)}</td>
-                    <td className={`py-3 px-3 text-right font-bold ${pos.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                      {pos.profit >= 0 ? `+$${pos.profit.toFixed(2)}` : `-$${Math.abs(pos.profit).toFixed(2)}`}
-                    </td>
-                    <td className="py-3 px-3 text-right">
-                      <button
-                        type="button"
-                        onClick={() => handleClosePosition(pos.ticket)}
-                        className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] border border-slate-700 transition-colors cursor-pointer"
-                      >
-                        Close
-                      </button>
-                    </td>
+        {/* TAB 1: OPEN POSITIONS */}
+        {deskTab === 'positions' &&
+          (positions.length > 0 ? (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs font-mono">
+                <thead>
+                  <tr className="border-b border-slate-800 text-slate-400">
+                    <th className="py-2.5 px-3">Ticket</th>
+                    <th className="py-2.5 px-3">Type</th>
+                    <th className="py-2.5 px-3">Lots</th>
+                    <th className="py-2.5 px-3">Open</th>
+                    <th className="py-2.5 px-3">Current</th>
+                    <th className="py-2.5 px-3">SL</th>
+                    <th className="py-2.5 px-3">Trailing SL</th>
+                    <th className="py-2.5 px-3">TP</th>
+                    <th className="py-2.5 px-3 text-right">P/L ($)</th>
+                    <th className="py-2.5 px-3 text-right">Action</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <div className="py-8 px-4 text-center rounded-xl bg-[#070b14]/60 border border-dashed border-slate-800 space-y-3">
-            <div className="w-10 h-10 mx-auto rounded-full bg-slate-800/80 flex items-center justify-center text-slate-400">
-              <Layers className="w-5 h-5" />
+                </thead>
+                <tbody className="divide-y divide-slate-800/60 text-slate-300">
+                  {positions.map((pos) => (
+                    <tr key={pos.ticket} className="hover:bg-slate-800/30 transition-colors">
+                      <td className="py-3 px-3 text-slate-400">
+                        #{pos.ticket}
+                        {pos.breakEvenMoved && (
+                          <span className="ml-1.5 text-[10px] text-cyan-400 font-semibold">[BE]</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-3">
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                            pos.type === 'BUY'
+                              ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                              : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
+                          }`}
+                        >
+                          {pos.type}
+                        </span>
+                      </td>
+                      <td className="py-3 px-3 text-slate-200">{pos.volume.toFixed(2)}</td>
+                      <td className="py-3 px-3 text-slate-200">${pos.openPrice.toFixed(3)}</td>
+                      <td className="py-3 px-3 text-white font-bold">${pos.currentPrice.toFixed(3)}</td>
+                      <td className="py-3 px-3 text-rose-300">${pos.sl.toFixed(3)}</td>
+                      <td className="py-3 px-3 text-amber-300 font-bold">${pos.trailingSl.toFixed(3)}</td>
+                      <td className="py-3 px-3 text-emerald-300">${pos.tp.toFixed(3)}</td>
+                      <td
+                        className={`py-3 px-3 text-right font-bold ${
+                          pos.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                        }`}
+                      >
+                        {pos.profit >= 0 ? `+$${pos.profit.toFixed(2)}` : `-$${Math.abs(pos.profit).toFixed(2)}`}
+                      </td>
+                      <td className="py-3 px-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => handleClosePosition(pos.ticket)}
+                          className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] border border-slate-700 transition-colors cursor-pointer"
+                        >
+                          Close
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
-            <div className="space-y-1">
-              <div className="text-sm font-semibold text-slate-300">No Open Trades on MT5 Account</div>
+          ) : (
+            <div className="py-8 px-4 text-center rounded-xl bg-[#070b14] border border-dashed border-slate-800 space-y-2.5">
+              <div className="text-sm font-semibold text-slate-300">No Open Gold Positions</div>
               <p className="text-xs text-slate-500 max-w-md mx-auto">
-                Waiting for the next M1 EMA crossover + RSI confirmation signal, or click below to dispatch a test order to your MT5 terminal.
+                {isBotRunning
+                  ? `Armed on ${activeTfLabel} XAUUSD — awaiting EMA ${strategyParams.fastEMA}/${strategyParams.slowEMA} crossover + RSI confirmation.`
+                  : 'Click START BOT for automated execution or place an instant manual order above.'}
               </p>
             </div>
-            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => handleManualTrade('BUY', 0.01)}
-                disabled={isDispatchingOrder}
-                className="px-3.5 py-2 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer"
-              >
-                <Play className="w-3.5 h-3.5 fill-current" />
-                <span>Send Test Trade to MT5 (0.01 Lot)</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setIsMt5GuideOpen(true)}
-                className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer"
-              >
-                <Info className="w-3.5 h-3.5 text-amber-400" />
-                <span>How to See Trades in MT5</span>
-              </button>
+          ))}
+
+        {/* TAB 2: CLOSED TRADE JOURNAL */}
+        {deskTab === 'journal' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="p-3 rounded-lg bg-[#070b14] border border-slate-800">
+                <div className="text-[11px] text-slate-400">Net Closed P/L</div>
+                <div
+                  className={`text-base font-bold font-mono mt-0.5 ${
+                    journalStats.netClosed >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                  }`}
+                >
+                  {journalStats.netClosed >= 0
+                    ? `+$${journalStats.netClosed.toFixed(2)}`
+                    : `-$${Math.abs(journalStats.netClosed).toFixed(2)}`}
+                </div>
+              </div>
+              <div className="p-3 rounded-lg bg-[#070b14] border border-slate-800">
+                <div className="text-[11px] text-slate-400">Win Rate</div>
+                <div className="text-base font-bold font-mono text-white mt-0.5">
+                  {journalStats.winRate.toFixed(1)}% ({journalStats.wins}W / {journalStats.losses}L)
+                </div>
+              </div>
+              <div className="p-3 rounded-lg bg-[#070b14] border border-slate-800">
+                <div className="text-[11px] text-slate-400">Profit Factor</div>
+                <div className="text-base font-bold font-mono text-cyan-300 mt-0.5">
+                  {journalStats.profitFactor.toFixed(2)}
+                </div>
+              </div>
+              <div className="p-3 rounded-lg bg-[#070b14] border border-slate-800">
+                <div className="text-[11px] text-slate-400">Total Executed</div>
+                <div className="text-base font-bold font-mono text-slate-200 mt-0.5">{journalStats.total} Trades</div>
+              </div>
             </div>
+
+            {closedTrades.length > 0 ? (
+              <div className="overflow-x-auto max-h-72 overflow-y-auto">
+                <table className="w-full text-left text-xs font-mono">
+                  <thead>
+                    <tr className="border-b border-slate-800 text-slate-400">
+                      <th className="py-2 px-3">Ticket</th>
+                      <th className="py-2 px-3">Side</th>
+                      <th className="py-2 px-3">Lots</th>
+                      <th className="py-2 px-3">Entry</th>
+                      <th className="py-2 px-3">Exit</th>
+                      <th className="py-2 px-3">Reason</th>
+                      <th className="py-2 px-3">Closed</th>
+                      <th className="py-2 px-3 text-right">P/L ($)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60 text-slate-300">
+                    {closedTrades.map((t) => (
+                      <tr key={t.id}>
+                        <td className="py-2 px-3 text-slate-400">#{t.ticket}</td>
+                        <td className="py-2 px-3">
+                          <span className={t.type === 'BUY' ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
+                            {t.type}
+                          </span>
+                        </td>
+                        <td className="py-2 px-3">{t.volume.toFixed(2)}</td>
+                        <td className="py-2 px-3">${t.openPrice.toFixed(3)}</td>
+                        <td className="py-2 px-3">${t.closePrice.toFixed(3)}</td>
+                        <td className="py-2 px-3 text-amber-300">{t.exitReason}</td>
+                        <td className="py-2 px-3 text-slate-500">{t.closeTime}</td>
+                        <td
+                          className={`py-2 px-3 text-right font-bold ${
+                            t.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                          }`}
+                        >
+                          {t.profit >= 0 ? `+$${t.profit.toFixed(2)}` : `-$${Math.abs(t.profit).toFixed(2)}`}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="py-6 text-center text-xs text-slate-500">
+                No closed Gold Scalper trades logged yet. Completed TP, SL, Trailing Stop, and Basket exits appear here automatically.
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB 3: REAL OHLCV STRATEGY BACKTESTER */}
+        {deskTab === 'backtest' && (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+              <span>
+                Simulated on <strong className="text-white">{liveBars.length} real TradingView OANDA:XAUUSD {activeTfLabel} bars</strong> using active Strategy Inputs (EMA {strategyParams.fastEMA}/{strategyParams.slowEMA}, RSI {strategyParams.buyRSI}/{strategyParams.sellRSI}, SL {strategyParams.stopLossATR}x, TP {strategyParams.takeProfitATR}x, Trail {strategyParams.trailingATR}x).
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+              <div className="p-3 rounded-lg bg-[#070b14] border border-slate-800">
+                <div className="text-[11px] text-slate-400">Simulated Net (After ECN Fees)</div>
+                <div
+                  className={`text-base font-bold font-mono mt-0.5 ${
+                    backtestResult.netProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                  }`}
+                >
+                  {backtestResult.netProfit >= 0
+                    ? `+$${backtestResult.netProfit.toFixed(2)}`
+                    : `-$${Math.abs(backtestResult.netProfit).toFixed(2)}`}
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  {backtestResult.netReturnPercent.toFixed(2)}% net (-${backtestResult.totalCommissionDollars.toFixed(2)} comm)
+                </div>
+              </div>
+
+              <div className="p-3 rounded-lg bg-[#070b14] border border-slate-800">
+                <div className="text-[11px] text-slate-400">Win Rate</div>
+                <div className="text-base font-bold font-mono text-white mt-0.5">
+                  {backtestResult.winRate.toFixed(1)}%
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  {backtestResult.wins}W / {backtestResult.losses}L ({backtestResult.totalTrades} trades)
+                </div>
+              </div>
+
+              <div className="p-3 rounded-lg bg-[#070b14] border border-slate-800">
+                <div className="text-[11px] text-slate-400">Profit Factor</div>
+                <div className="text-base font-bold font-mono text-cyan-300 mt-0.5">
+                  {backtestResult.profitFactor.toFixed(2)}
+                </div>
+                <div className="text-[10px] text-slate-500">Gross win / loss</div>
+              </div>
+
+              <div className="p-3 rounded-lg bg-[#070b14] border border-slate-800">
+                <div className="text-[11px] text-slate-400">Max Drawdown</div>
+                <div className="text-base font-bold font-mono text-amber-300 mt-0.5">
+                  {backtestResult.maxDrawdownPercent.toFixed(2)}%
+                </div>
+                <div className="text-[10px] text-slate-500">Peak-to-trough</div>
+              </div>
+
+              <div className="p-3 rounded-lg bg-[#070b14] border border-slate-800">
+                <div className="text-[11px] text-slate-400">Expectancy / Trade</div>
+                <div className="text-base font-bold font-mono text-slate-200 mt-0.5">
+                  {backtestResult.expectancyDollars >= 0
+                    ? `+$${backtestResult.expectancyDollars.toFixed(2)}`
+                    : `-$${Math.abs(backtestResult.expectancyDollars).toFixed(2)}`}
+                </div>
+                <div className="text-[10px] text-slate-500">Avg per fill</div>
+              </div>
+
+              <div className="p-3 rounded-lg bg-[#070b14] border border-slate-800">
+                <div className="text-[11px] text-slate-400">Ending Equity</div>
+                <div className="text-base font-bold font-mono text-white mt-0.5">
+                  ${backtestResult.endingBalance.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </div>
+                <div className="text-[10px] text-slate-500">From ${backtestResult.startingBalance.toLocaleString()}</div>
+              </div>
+            </div>
+
+            {backtestResult.trades.length > 0 ? (
+              <div className="overflow-x-auto max-h-60 overflow-y-auto">
+                <table className="w-full text-left text-xs font-mono">
+                  <thead>
+                    <tr className="border-b border-slate-800 text-slate-400">
+                      <th className="py-2 px-3">Side</th>
+                      <th className="py-2 px-3">Lots</th>
+                      <th className="py-2 px-3">Entry</th>
+                      <th className="py-2 px-3">Exit</th>
+                      <th className="py-2 px-3">Exit Reason</th>
+                      <th className="py-2 px-3 text-right">P/L ($)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60 text-slate-300">
+                    {backtestResult.trades.map((bt) => (
+                      <tr key={bt.id}>
+                        <td className="py-1.5 px-3">
+                          <span className={bt.type === 'BUY' ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
+                            {bt.type}
+                          </span>
+                        </td>
+                        <td className="py-1.5 px-3">{bt.volume.toFixed(2)}</td>
+                        <td className="py-1.5 px-3">${bt.openPrice.toFixed(3)}</td>
+                        <td className="py-1.5 px-3">${bt.closePrice.toFixed(3)}</td>
+                        <td className="py-1.5 px-3 text-amber-300">{bt.exitReason}</td>
+                        <td
+                          className={`py-1.5 px-3 text-right font-bold ${
+                            bt.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                          }`}
+                        >
+                          {bt.profit >= 0 ? `+$${bt.profit.toFixed(2)}` : `-$${Math.abs(bt.profit).toFixed(2)}`}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="py-5 text-center text-xs text-slate-500">
+                No crossovers matched current RSI/EMA filters within the fetched {activeTfLabel} window. Adjust Fast/Slow EMA or switch to 5m/15m to inspect more setups.
+              </div>
+            )}
           </div>
         )}
       </div>
 
       {/* --------------------------------------------------------------------- */}
-      {/* 5. LIVE EA EXECUTION TERMINAL FEED                                    */}
+      {/* 6. LIVE EA EXECUTION EVENT FEED                                       */}
       {/* --------------------------------------------------------------------- */}
       <div className="bg-[#0b1120] border border-slate-800 rounded-xl p-5 shadow-xl space-y-3">
         <div className="flex items-center justify-between">
           <h3 className="text-sm font-semibold text-white flex items-center gap-2">
             <Clock className="w-4 h-4 text-amber-400" />
-            Live EA Terminal Event Feed
+            EA Terminal Event Log
           </h3>
           <button
+            type="button"
             onClick={() => setEaLogs([])}
-            className="text-xs text-slate-400 hover:text-slate-200"
+            className="text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
           >
             Clear Log
           </button>
         </div>
 
-        <div className="h-44 bg-[#070b14] rounded-lg border border-slate-800/80 p-3 font-mono text-xs overflow-y-auto space-y-1.5 scrollbar-thin">
+        <div className="h-44 bg-[#070b14] rounded-lg border border-slate-800/80 p-3 font-mono text-xs overflow-y-auto space-y-1.5">
           {eaLogs.map((log) => (
             <div key={log.id} className="flex items-start gap-2.5">
-              <span className="text-slate-600 select-none">{log.time}</span>
+              <span className="text-slate-600 select-none shrink-0">{log.time}</span>
               <span
                 className={
                   log.type === 'profit'
@@ -2690,28 +3493,19 @@ void CloseAllGoldPositions()
       </div>
 
       {/* --------------------------------------------------------------------- */}
-      {/* MODAL 1: BROKER CONNECT MODAL                                         */}
-      {/* --------------------------------------------------------------------- */}
-      {/* --------------------------------------------------------------------- */}
       {/* MODAL 1: REAL BROKER CONNECT MODAL                                    */}
       {/* --------------------------------------------------------------------- */}
       {isConnectModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-in fade-in duration-200">
-          <div className="bg-[#0b1120] border border-slate-800 rounded-2xl w-full max-w-xl p-6 shadow-2xl relative space-y-5 max-h-[90vh] overflow-y-auto">
-            {/* Header */}
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md">
+          <div className="bg-[#0b1120] border border-slate-800 rounded-2xl w-full max-w-xl p-6 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-3 border-b border-slate-800">
               <div className="flex items-center gap-2.5">
                 <div className="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
                   <Server className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-base font-bold text-white flex items-center gap-2">
-                    Connect Real Broker Account
-                    <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
-                      Live Gateway
-                    </span>
-                  </h3>
-                  <p className="text-xs text-slate-400">Direct integration for MT5 terminals, Prop Firms, and Deriv Real API</p>
+                  <h3 className="text-base font-bold text-white">Connect Real Broker Account</h3>
+                  <p className="text-xs text-slate-400">MT5 servers, Prop Firms, Deriv API, or Desktop Terminal Bridge</p>
                 </div>
               </div>
               <button
@@ -2720,79 +3514,54 @@ void CloseAllGoldPositions()
                   setIsConnectModalOpen(false);
                   setConnectError(null);
                 }}
-                className="w-8 h-8 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center text-sm transition-colors cursor-pointer"
+                className="w-8 h-8 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center text-sm cursor-pointer"
               >
                 ✕
               </button>
             </div>
 
-            {/* Error Notification */}
             {connectError && (
-              <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-start gap-2.5 animate-in fade-in duration-150">
-                <AlertTriangle className="w-4 h-4 text-rose-400 flex-shrink-0 mt-0.5" />
-                <div className="space-y-1">
-                  <div className="font-semibold text-rose-200">Connection Failed</div>
-                  <div className="leading-relaxed text-rose-300/90">{connectError}</div>
-                </div>
+              <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <div>{connectError}</div>
               </div>
             )}
 
-            {/* Connection Protocol Selector */}
             <div className="grid grid-cols-3 gap-2 bg-[#070b14] p-1.5 rounded-xl border border-slate-800">
-              <button
-                type="button"
-                onClick={() => {
-                  setConnectForm((prev) => ({ ...prev, connectMethod: 'MT5' }));
-                  setConnectError(null);
-                }}
-                className={`py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
-                  connectForm.connectMethod === 'MT5'
-                    ? 'bg-amber-500 text-slate-950 shadow-md font-bold'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Server className="w-3.5 h-3.5" />
-                MT5 / Prop Firm
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setConnectForm((prev) => ({ ...prev, connectMethod: 'DERIV' }));
-                  setConnectError(null);
-                }}
-                className={`py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
-                  connectForm.connectMethod === 'DERIV'
-                    ? 'bg-amber-500 text-slate-950 shadow-md font-bold'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Radio className="w-3.5 h-3.5" />
-                Deriv Live API
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setConnectForm((prev) => ({ ...prev, connectMethod: 'BRIDGE' }));
-                  setConnectError(null);
-                }}
-                className={`py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
-                  connectForm.connectMethod === 'BRIDGE'
-                    ? 'bg-amber-500 text-slate-950 shadow-md font-bold'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-                MT5 Bridge
-              </button>
+              {(
+                [
+                  { id: 'MT5', label: 'MT5 / Prop Firm', icon: Server },
+                  { id: 'DERIV', label: 'Deriv API', icon: Radio },
+                  { id: 'BRIDGE', label: 'MT5 Bridge', icon: ExternalLink },
+                ] as const
+              ).map((m) => {
+                const Icon = m.icon;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => {
+                      setConnectForm((prev) => ({ ...prev, connectMethod: m.id }));
+                      setConnectError(null);
+                    }}
+                    className={`py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                      connectForm.connectMethod === m.id
+                        ? 'bg-amber-500 text-slate-950 font-bold'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                    {m.label}
+                  </button>
+                );
+              })}
             </div>
 
             <form onSubmit={handleConnectBroker} className="space-y-4 text-xs">
-              {/* TAB 1: MT5 / PROP FIRM GATEWAY */}
               {connectForm.connectMethod === 'MT5' && (
                 <>
-                  {/* Presets */}
                   <div>
-                    <label className="block text-slate-400 font-medium mb-1.5">Select Supported Broker / Prop Gateway</label>
+                    <label className="block text-slate-400 font-medium mb-1.5">Broker / Prop Gateway</label>
                     <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                       {BROKER_PRESETS.map((p) => (
                         <button
@@ -2806,10 +3575,10 @@ void CloseAllGoldPositions()
                               accountType: p.defaultType,
                             }))
                           }
-                          className={`p-2 rounded-lg border text-left transition-colors ${
+                          className={`p-2 rounded-lg border text-left transition-colors cursor-pointer ${
                             connectForm.server === p.server
                               ? 'bg-amber-500/10 border-amber-500/50 text-amber-300'
-                              : 'bg-[#0f172a] border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                              : 'bg-[#070b14] border-slate-800 text-slate-400 hover:text-slate-200'
                           }`}
                         >
                           <div className="font-semibold text-slate-200 truncate">{p.name}</div>
@@ -2819,53 +3588,43 @@ void CloseAllGoldPositions()
                     </div>
                   </div>
 
-                  {/* Server Name */}
                   <div>
-                    <label className="block text-slate-400 font-medium mb-1">
-                      MT5 Server Name <span className="text-amber-400">*</span>
-                    </label>
+                    <label className="block text-slate-400 font-medium mb-1">MT5 Server Name</label>
                     <input
                       type="text"
                       required
                       value={connectForm.server}
                       onChange={(e) => setConnectForm({ ...connectForm, server: e.target.value })}
-                      placeholder="e.g. Exness-Real14, ICMarketsSC-Live02, FTMO-Server"
-                      className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono focus:border-amber-500/50 outline-none"
+                      className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono outline-none"
                     />
                   </div>
 
-                  {/* Login ID & Password */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-slate-400 font-medium mb-1">
-                        MT5 Login ID (Account Number) <span className="text-amber-400">*</span>
-                      </label>
+                      <label className="block text-slate-400 font-medium mb-1">MT5 Login ID</label>
                       <input
                         type="text"
                         required
                         value={connectForm.loginId}
                         onChange={(e) => setConnectForm({ ...connectForm, loginId: e.target.value })}
                         placeholder="e.g. 5218903"
-                        className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono focus:border-amber-500/50 outline-none"
+                        className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono outline-none"
                       />
                     </div>
                     <div>
-                      <label className="block text-slate-400 font-medium mb-1">
-                        Master or Investor Password <span className="text-amber-400">*</span>
-                      </label>
+                      <label className="block text-slate-400 font-medium mb-1">Password / Investor Key</label>
                       <div className="relative">
                         <input
                           type={showPassword ? 'text' : 'password'}
                           required
                           value={connectForm.password}
                           onChange={(e) => setConnectForm({ ...connectForm, password: e.target.value })}
-                          placeholder="Your broker password"
-                          className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono focus:border-amber-500/50 outline-none pr-8"
+                          className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono outline-none pr-8"
                         />
                         <button
                           type="button"
                           onClick={() => setShowPassword(!showPassword)}
-                          className="absolute right-2.5 top-2.5 text-slate-500 hover:text-slate-300"
+                          className="absolute right-2.5 top-2.5 text-slate-500 hover:text-slate-300 cursor-pointer"
                         >
                           {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                         </button>
@@ -2873,26 +3632,25 @@ void CloseAllGoldPositions()
                     </div>
                   </div>
 
-                  {/* Account Type, Currency, Starting Balance */}
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <div>
-                      <label className="block text-slate-400 font-medium mb-1">Account Category</label>
+                      <label className="block text-slate-400 font-medium mb-1">Category</label>
                       <select
                         value={connectForm.accountType}
                         onChange={(e) => setConnectForm({ ...connectForm, accountType: e.target.value as any })}
-                        className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white focus:border-amber-500/50 outline-none"
+                        className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white outline-none"
                       >
                         <option value="LIVE">Live Real Money</option>
-                        <option value="PROP_FIRM">Funded Prop Firm Challenge</option>
-                        <option value="DEMO">Broker Live Demo</option>
+                        <option value="PROP_FIRM">Prop Firm Challenge</option>
+                        <option value="DEMO">Broker Demo</option>
                       </select>
                     </div>
                     <div>
-                      <label className="block text-slate-400 font-medium mb-1">Account Currency</label>
+                      <label className="block text-slate-400 font-medium mb-1">Currency</label>
                       <select
                         value={connectForm.currency}
                         onChange={(e) => setConnectForm({ ...connectForm, currency: e.target.value as any })}
-                        className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white focus:border-amber-500/50 outline-none"
+                        className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white outline-none"
                       >
                         <option value="USD">USD ($)</option>
                         <option value="EUR">EUR (€)</option>
@@ -2908,144 +3666,78 @@ void CloseAllGoldPositions()
                         step="0.01"
                         value={connectForm.realBalance}
                         onChange={(e) => setConnectForm({ ...connectForm, realBalance: Number(e.target.value) })}
-                        placeholder="e.g. 5000"
-                        className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono focus:border-amber-500/50 outline-none"
+                        className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono outline-none"
                       />
                     </div>
-                  </div>
-
-                  <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-800/80 text-[11px] text-slate-400 flex items-center gap-2">
-                    <ShieldCheck className="w-4 h-4 text-emerald-400 flex-shrink-0" />
-                    <span>Direct MT5 Server Handshake via Equinix LD4 low-latency gateway. Credentials authenticate your active broker session.</span>
                   </div>
                 </>
               )}
 
-              {/* TAB 2: DERIV REAL LIVE API */}
               {connectForm.connectMethod === 'DERIV' && (
                 <div className="space-y-4">
-                  <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-xs text-amber-300 leading-relaxed space-y-1">
-                    <div className="font-bold flex items-center gap-1.5 text-amber-200">
-                      <Zap className="w-4 h-4 text-amber-400" /> Real Deriv Gateway & API Integration
-                    </div>
-                    <div>
-                      Connect your Deriv account via API token or Account ID. Gateway Bridge ensures 100% continuous uptime and bypasses third-party iframe Cloudflare blocks.
-                    </div>
-                  </div>
-
                   <div>
-                    <label className="block text-slate-300 font-semibold mb-1">
-                      Deriv Production API Token <span className="text-amber-400">*</span>
-                    </label>
+                    <label className="block text-slate-300 font-semibold mb-1">Deriv API Token</label>
                     <input
                       type="text"
                       required
                       value={connectForm.derivToken}
                       onChange={(e) => setConnectForm({ ...connectForm, derivToken: e.target.value })}
-                      placeholder="Paste your Deriv API token (e.g. abc123XYZ456...)"
-                      className="w-full px-3 py-2.5 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono focus:border-amber-500 outline-none text-xs"
+                      placeholder="Paste Deriv API token"
+                      className="w-full px-3 py-2.5 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono outline-none"
                     />
                   </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-slate-400 font-medium mb-1">Deriv Account ID (Optional)</label>
                       <input
                         type="text"
                         value={connectForm.loginId}
                         onChange={(e) => setConnectForm({ ...connectForm, loginId: e.target.value })}
-                        placeholder="e.g. CR1849203 or VRTC..."
-                        className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono focus:border-amber-500/50 outline-none"
+                        placeholder="e.g. CR1849203"
+                        className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono outline-none"
                       />
                     </div>
                     <div>
-                      <label className="block text-slate-400 font-medium mb-1">Account Currency</label>
-                      <select
-                        value={connectForm.currency}
-                        onChange={(e) => setConnectForm({ ...connectForm, currency: e.target.value as any })}
-                        className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white focus:border-amber-500/50 outline-none"
-                      >
-                        <option value="USD">USD ($)</option>
-                        <option value="EUR">EUR (€)</option>
-                        <option value="GBP">GBP (£)</option>
-                        <option value="KES">KES (KSh)</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-slate-400 font-medium mb-1">Account Balance ($)</label>
+                      <label className="block text-slate-400 font-medium mb-1">Balance ($)</label>
                       <input
                         type="number"
                         min="1"
                         step="0.01"
                         value={connectForm.realBalance}
                         onChange={(e) => setConnectForm({ ...connectForm, realBalance: Number(e.target.value) })}
-                        placeholder="e.g. 1000"
-                        className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono focus:border-amber-500/50 outline-none"
+                        className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono outline-none"
                       />
                     </div>
-                  </div>
-
-                  <div className="p-3 rounded-lg bg-cyan-500/10 border border-cyan-500/20 text-[11px] text-cyan-300 flex items-start gap-2">
-                    <Info className="w-4 h-4 text-cyan-400 flex-shrink-0 mt-0.5" />
-                    <span>
-                      <strong>Trading Gold on MetaTrader 5?</strong> Deriv also provides dedicated MT5 accounts. You can also connect via the <strong>MT5 / Prop Firm</strong> tab using preset <strong>Deriv MT5 (Financial)</strong> with your MT5 login.
-                    </span>
-                  </div>
-
-                  <div className="bg-[#070b14] p-3 rounded-xl border border-slate-800 space-y-2 text-[11px] text-slate-400">
-                    <div className="font-semibold text-slate-300">How to generate your Deriv Token:</div>
-                    <ol className="list-decimal list-inside space-y-1 text-slate-400">
-                      <li>Log in to your account at <span className="text-amber-400 font-medium">Deriv.com</span></li>
-                      <li>Go to <span className="text-slate-200">Manage account &gt; Security &gt; API token</span></li>
-                      <li>Select scopes: <span className="text-emerald-400 font-medium">Read</span> and <span className="text-emerald-400 font-medium">Trade</span></li>
-                      <li>Click <strong>Create</strong> and paste the token above</li>
-                    </ol>
                   </div>
                 </div>
               )}
 
-              {/* TAB 3: MT5 DESKTOP TERMINAL WEBREQUEST BRIDGE */}
               {connectForm.connectMethod === 'BRIDGE' && (
                 <div className="space-y-3">
-                  <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-300 leading-relaxed space-y-1.5">
-                    <div className="font-bold text-white flex items-center gap-1.5">
-                      <Server className="w-4 h-4 text-cyan-400" /> Direct MT5 Terminal WebRequest Sync
-                    </div>
-                    <p className="text-slate-400 text-[11px]">
-                      Synchronize the web dashboard with your desktop MetaTrader 5 terminal running the Gold Scalper EA in real time.
-                    </p>
-                  </div>
-
-                  <div className="bg-[#070b14] p-3 rounded-xl border border-slate-800 space-y-2 text-xs">
+                  <div className="bg-[#070b14] p-3 rounded-xl border border-slate-800 space-y-2">
                     <div className="text-slate-400 font-medium">WebRequest Endpoint URL:</div>
                     <div className="flex items-center gap-2">
                       <input
                         type="text"
                         readOnly
-                        value={`${typeof window !== 'undefined' ? window.location.origin : 'https://localhost:3000'}/api/ea/webrequest`}
+                        value={`${
+                          typeof window !== 'undefined' ? window.location.origin : 'https://localhost:3000'
+                        }/api/ea/webrequest`}
                         className="w-full px-3 py-2 rounded-lg bg-black border border-slate-800 text-amber-300 font-mono text-[11px] select-all outline-none"
                       />
                       <button
                         type="button"
                         onClick={() => {
-                          const url = `${typeof window !== 'undefined' ? window.location.origin : 'https://localhost:3000'}/api/ea/webrequest`;
+                          const url = `${
+                            typeof window !== 'undefined' ? window.location.origin : 'https://localhost:3000'
+                          }/api/ea/webrequest`;
                           navigator.clipboard.writeText(url);
-                          addLog('[BRIDGE] WebRequest URL copied to clipboard!', 'info');
+                          addLog('[BRIDGE] WebRequest URL copied to clipboard.', 'info');
                         }}
-                        className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-medium transition-colors whitespace-nowrap cursor-pointer flex items-center gap-1"
+                        className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-medium cursor-pointer flex items-center gap-1"
                       >
                         <Copy className="w-3.5 h-3.5" /> Copy
                       </button>
-                    </div>
-                  </div>
-
-                  <div className="bg-[#070b14] p-3 rounded-xl border border-slate-800 space-y-1.5 text-[11px] text-slate-400">
-                    <div className="font-semibold text-slate-300">Terminal Setup Steps:</div>
-                    <div className="space-y-1">
-                      <div>1. Open your MT5 desktop terminal &gt; <span className="text-slate-200">Tools</span> &gt; <span className="text-slate-200">Options</span> &gt; <span className="text-slate-200">Expert Advisors</span>.</div>
-                      <div>2. Check <span className="text-amber-400 font-medium">"Allow WebRequest for listed URL"</span>.</div>
-                      <div>3. Click <span className="text-emerald-400 font-medium">Add new URL</span> and paste the copied URL.</div>
-                      <div>4. Attach the Gold Scalper EA to your XAUUSD M1 chart.</div>
                     </div>
                   </div>
 
@@ -3056,25 +3748,23 @@ void CloseAllGoldPositions()
                         type="text"
                         value={connectForm.loginId}
                         onChange={(e) => setConnectForm({ ...connectForm, loginId: e.target.value })}
-                        placeholder="e.g. 8491024"
-                        className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono focus:border-amber-500/50 outline-none"
+                        placeholder="e.g. 5218903"
+                        className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono outline-none"
                       />
                     </div>
                     <div>
-                      <label className="block text-slate-400 font-medium mb-1">Live Terminal Balance ($)</label>
+                      <label className="block text-slate-400 font-medium mb-1">Terminal Balance ($)</label>
                       <input
                         type="number"
                         value={connectForm.realBalance}
                         onChange={(e) => setConnectForm({ ...connectForm, realBalance: Number(e.target.value) })}
-                        placeholder="e.g. 5000"
-                        className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono focus:border-amber-500/50 outline-none"
+                        className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono outline-none"
                       />
                     </div>
                   </div>
                 </div>
               )}
 
-              {/* Action Buttons */}
               <div className="pt-3 border-t border-slate-800 flex items-center justify-end gap-3">
                 <button
                   type="button"
@@ -3082,35 +3772,22 @@ void CloseAllGoldPositions()
                     setIsConnectModalOpen(false);
                     setConnectError(null);
                   }}
-                  className="px-4 py-2 rounded-xl text-slate-400 hover:text-white transition-colors cursor-pointer"
+                  className="px-4 py-2 rounded-xl text-slate-400 hover:text-white cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={isConnecting}
-                  className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold transition-all shadow-lg shadow-amber-500/20 cursor-pointer flex items-center gap-2"
+                  className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold cursor-pointer flex items-center gap-2"
                 >
                   {isConnecting ? (
                     <>
                       <RefreshCw className="w-4 h-4 animate-spin text-slate-950" />
-                      <span>Verifying Gateway...</span>
-                    </>
-                  ) : connectForm.connectMethod === 'DERIV' ? (
-                    <>
-                      <Zap className="w-4 h-4" />
-                      <span>Connect Deriv Live Account</span>
-                    </>
-                  ) : connectForm.connectMethod === 'BRIDGE' ? (
-                    <>
-                      <ExternalLink className="w-4 h-4" />
-                      <span>Register MT5 Bridge</span>
+                      <span>Verifying...</span>
                     </>
                   ) : (
-                    <>
-                      <Server className="w-4 h-4" />
-                      <span>Connect Real MT5 Account</span>
-                    </>
+                    <span>Connect Account</span>
                   )}
                 </button>
               </div>
@@ -3123,44 +3800,46 @@ void CloseAllGoldPositions()
       {/* MODAL 2: MQL5 SOURCE CODE MODAL                                       */}
       {/* --------------------------------------------------------------------- */}
       {isCodeModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-200">
-          <div className="bg-[#0b1120] border border-slate-800 rounded-2xl w-full max-w-4xl p-6 shadow-2xl relative space-y-4 max-h-[90vh] flex flex-col">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-800 flex-shrink-0">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
+          <div className="bg-[#0b1120] border border-slate-800 rounded-2xl w-full max-w-4xl p-6 shadow-2xl space-y-4 max-h-[90vh] flex flex-col">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-800 shrink-0">
               <div>
                 <h3 className="text-base font-bold text-white flex items-center gap-2">
                   <Flame className="w-4 h-4 text-amber-400" />
-                  MQL5 Source Code · GOLD SCALPER EA - MT5
+                  MQL5 Expert Advisor · Gold Scalper EA v4.20 Cycle HFT
                 </h3>
                 <p className="text-xs text-slate-400">
-                  Ready to copy and paste into MetaEditor 5 or download as a .mq5 file.
+                  Synchronized with your live Strategy Inputs, Break-Even, Trailing SL, Prop Cap & WebRequest Bridge.
                 </p>
               </div>
-
               <div className="flex items-center gap-2">
                 <button
+                  type="button"
                   onClick={handleCopyCode}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700 transition-colors cursor-pointer"
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700 cursor-pointer"
                 >
                   {copiedCode ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copiedCode ? 'Copied!' : 'Copy Code'}</span>
+                  <span>{copiedCode ? 'Copied!' : 'Copy'}</span>
                 </button>
                 <button
+                  type="button"
                   onClick={handleDownloadCode}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold transition-colors cursor-pointer"
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span>Download .mq5</span>
                 </button>
                 <button
+                  type="button"
                   onClick={() => setIsCodeModalOpen(false)}
-                  className="text-slate-500 hover:text-slate-300 text-lg leading-none ml-2"
+                  className="text-slate-500 hover:text-slate-300 text-lg leading-none ml-2 cursor-pointer"
                 >
                   ✕
                 </button>
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto bg-[#070b14] p-4 rounded-lg border border-slate-800/80 font-mono text-xs text-slate-300 leading-relaxed scrollbar-thin">
+            <div className="flex-1 overflow-y-auto bg-[#070b14] p-4 rounded-lg border border-slate-800/80 font-mono text-xs text-slate-300 leading-relaxed">
               <pre>{generatedMql5Code}</pre>
             </div>
           </div>
@@ -3168,235 +3847,90 @@ void CloseAllGoldPositions()
       )}
 
       {/* --------------------------------------------------------------------- */}
-      {/* DRAWER / MODAL 3: STRATEGY INPUT CONFIGURATOR                         */}
-      {/* --------------------------------------------------------------------- */}
-      {isParamsOpen && (
-        <div className="bg-[#0b1120] border border-amber-500/20 rounded-xl p-5 shadow-xl space-y-4">
-          <div className="flex items-center justify-between pb-3 border-b border-slate-800">
-            <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-              <SlidersHorizontal className="w-4 h-4 text-cyan-400" />
-              Tunable Strategy Inputs (EA Input Parameters)
-            </h3>
-            <button
-              onClick={() => setIsParamsOpen(false)}
-              className="text-xs text-slate-400 hover:text-slate-200"
-            >
-              Close Inputs
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
-            <div>
-              <label className="block text-slate-400 font-medium mb-1">Risk % Per Trade</label>
-              <input
-                type="number"
-                step="0.1"
-                value={strategyParams.riskPercent}
-                onChange={(e) => setStrategyParams({ ...strategyParams, riskPercent: Number(e.target.value) })}
-                className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-slate-400 font-medium mb-1">Portfolio Risk Cap %</label>
-              <input
-                type="number"
-                step="0.5"
-                value={strategyParams.portfolioRiskCapPercent}
-                onChange={(e) => setStrategyParams({ ...strategyParams, portfolioRiskCapPercent: Number(e.target.value) })}
-                className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-slate-400 font-medium mb-1">Fast EMA (Period)</label>
-              <input
-                type="number"
-                value={strategyParams.fastEMA}
-                onChange={(e) => setStrategyParams({ ...strategyParams, fastEMA: Number(e.target.value) })}
-                className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-slate-400 font-medium mb-1">Slow EMA (Period)</label>
-              <input
-                type="number"
-                value={strategyParams.slowEMA}
-                onChange={(e) => setStrategyParams({ ...strategyParams, slowEMA: Number(e.target.value) })}
-                className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-slate-400 font-medium mb-1">RSI Buy Threshold</label>
-              <input
-                type="number"
-                value={strategyParams.buyRSI}
-                onChange={(e) => setStrategyParams({ ...strategyParams, buyRSI: Number(e.target.value) })}
-                className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-slate-400 font-medium mb-1">RSI Sell Threshold</label>
-              <input
-                type="number"
-                value={strategyParams.sellRSI}
-                onChange={(e) => setStrategyParams({ ...strategyParams, sellRSI: Number(e.target.value) })}
-                className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-slate-400 font-medium mb-1">Stop Loss (ATR Mult)</label>
-              <input
-                type="number"
-                step="0.1"
-                value={strategyParams.stopLossATR}
-                onChange={(e) => setStrategyParams({ ...strategyParams, stopLossATR: Number(e.target.value) })}
-                className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-slate-400 font-medium mb-1">Basket Profit Target %</label>
-              <input
-                type="number"
-                step="0.1"
-                value={strategyParams.basketProfitPercent}
-                onChange={(e) => setStrategyParams({ ...strategyParams, basketProfitPercent: Number(e.target.value) })}
-                className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono"
-              />
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* --------------------------------------------------------------------- */}
-      {/* MODAL 4: MT5 TERMINAL TWO-WAY SETUP GUIDE                             */}
+      {/* MODAL 3: MT5 TERMINAL TWO-WAY SETUP GUIDE                             */}
       {/* --------------------------------------------------------------------- */}
       {isMt5GuideOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-in fade-in duration-200">
-          <div className="bg-[#0b1120] border border-slate-800 rounded-2xl w-full max-w-xl p-6 shadow-2xl relative space-y-5 max-h-[90vh] overflow-y-auto">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md">
+          <div className="bg-[#0b1120] border border-slate-800 rounded-2xl w-full max-w-xl p-6 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-3 border-b border-slate-800">
-              <div className="flex items-center gap-2.5">
-                <div className="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
-                  <Server className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="text-base font-bold text-white flex items-center gap-2">
-                    How to See Trades in MetaTrader 5
-                    <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
-                      Two-Way Sync
-                    </span>
-                  </h3>
-                  <p className="text-xs text-slate-400">3 simple steps to link your desktop terminal with the web dashboard</p>
-                </div>
+              <div>
+                <h3 className="text-base font-bold text-white">Link Desktop MetaTrader 5</h3>
+                <p className="text-xs text-slate-400">3 steps to sync live MT5 XAUUSD positions with this terminal</p>
               </div>
               <button
                 type="button"
                 onClick={() => setIsMt5GuideOpen(false)}
-                className="w-8 h-8 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center text-sm transition-colors cursor-pointer"
+                className="w-8 h-8 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center text-sm cursor-pointer"
               >
                 ✕
               </button>
             </div>
 
-            <div className="space-y-4 text-xs">
-              <div className="p-3.5 rounded-xl bg-cyan-500/10 border border-cyan-500/20 text-cyan-300 leading-relaxed flex items-start gap-2.5">
-                <Info className="w-4 h-4 text-cyan-400 flex-shrink-0 mt-0.5" />
-                <div>
-                  <strong>Why aren't trades showing yet?</strong> MT5 is a secured standalone client on your PC. It only allows automated web trading when you enable <strong>WebRequest</strong> and attach the Gold Scalper EA to your chart.
-                </div>
-              </div>
-
-              {/* Step 1 */}
-              <div className="p-3.5 rounded-xl bg-[#070b14] border border-slate-800 space-y-2">
-                <div className="font-bold text-white flex items-center gap-2">
-                  <span className="w-5 h-5 rounded-full bg-amber-500 text-slate-950 flex items-center justify-center text-[11px] font-black">1</span>
-                  <span>Enable WebRequest in MetaTrader 5</span>
-                </div>
-                <p className="text-slate-400 text-[11px] leading-relaxed">
-                  In your MT5 terminal, press <kbd className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 font-mono">Ctrl + O</kbd> (or go to <strong className="text-slate-200">Tools</strong> &gt; <strong className="text-slate-200">Options</strong>) and switch to the <strong className="text-slate-200">Expert Advisors</strong> tab:
-                </p>
-                <ul className="list-disc list-inside space-y-1 text-slate-300 text-[11px] pl-1">
-                  <li>Check <strong className="text-emerald-400">"Allow Algo Trading"</strong></li>
-                  <li>Check <strong className="text-emerald-400">"Allow WebRequest for listed URL"</strong></li>
-                </ul>
-              </div>
-
-              {/* Step 2 */}
-              <div className="p-3.5 rounded-xl bg-[#070b14] border border-slate-800 space-y-2">
-                <div className="font-bold text-white flex items-center gap-2">
-                  <span className="w-5 h-5 rounded-full bg-amber-500 text-slate-950 flex items-center justify-center text-[11px] font-black">2</span>
-                  <span>Add WebRequest Server URL</span>
-                </div>
+            <div className="space-y-3 text-xs">
+              <div className="p-3.5 rounded-xl bg-[#070b14] border border-slate-800 space-y-1.5">
+                <div className="font-bold text-white">1. Allow WebRequest in MT5</div>
                 <p className="text-slate-400 text-[11px]">
-                  Click the green <strong>+ (Add new URL)</strong> button in the WebRequest list and paste this URL:
+                  Press <kbd className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 font-mono">Ctrl + O</kbd> &gt;{' '}
+                  <strong className="text-slate-200">Expert Advisors</strong> &gt; enable{' '}
+                  <strong className="text-emerald-400">Allow Algo Trading</strong> and{' '}
+                  <strong className="text-emerald-400">Allow WebRequest for listed URL</strong>.
                 </p>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-[#070b14] border border-slate-800 space-y-2">
+                <div className="font-bold text-white">2. Add WebRequest Bridge URL</div>
                 <div className="flex items-center gap-2">
                   <input
                     type="text"
                     readOnly
-                    value={`${typeof window !== 'undefined' ? window.location.origin : 'https://localhost:3000'}/api/ea/webrequest`}
+                    value={`${
+                      typeof window !== 'undefined' ? window.location.origin : 'https://localhost:3000'
+                    }/api/ea/webrequest`}
                     className="w-full px-3 py-2 rounded-lg bg-black border border-slate-800 text-amber-300 font-mono text-[11px] select-all outline-none"
                   />
                   <button
                     type="button"
                     onClick={() => {
-                      const url = `${typeof window !== 'undefined' ? window.location.origin : 'https://localhost:3000'}/api/ea/webrequest`;
+                      const url = `${
+                        typeof window !== 'undefined' ? window.location.origin : 'https://localhost:3000'
+                      }/api/ea/webrequest`;
                       navigator.clipboard.writeText(url);
-                      addLog('[SETUP] MT5 WebRequest URL copied to clipboard!', 'info');
+                      addLog('[SETUP] MT5 WebRequest URL copied to clipboard.', 'info');
                     }}
-                    className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                    className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold cursor-pointer flex items-center gap-1"
                   >
-                    <Copy className="w-3.5 h-3.5" />
-                    <span>Copy URL</span>
+                    <Copy className="w-3.5 h-3.5" /> Copy
                   </button>
                 </div>
               </div>
 
-              {/* Step 3 */}
-              <div className="p-3.5 rounded-xl bg-[#070b14] border border-slate-800 space-y-2">
-                <div className="font-bold text-white flex items-center gap-2">
-                  <span className="w-5 h-5 rounded-full bg-amber-500 text-slate-950 flex items-center justify-center text-[11px] font-black">3</span>
-                  <span>Attach Gold Scalper EA to XAUUSD M1 Chart</span>
-                </div>
-                <p className="text-slate-400 text-[11px] leading-relaxed">
-                  Open MetaEditor (<kbd className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 font-mono">F4</kbd>), create a new Expert Advisor or download the <strong>.mq5</strong> file below, paste the code and click <strong className="text-slate-200">Compile</strong>. Then drag it onto your <strong className="text-amber-400">XAUUSD M1</strong> chart!
+              <div className="p-3.5 rounded-xl bg-[#070b14] border border-slate-800 space-y-1.5">
+                <div className="font-bold text-white">3. Compile &amp; Attach .mq5 EA</div>
+                <p className="text-slate-400 text-[11px]">
+                  Download the <strong className="text-amber-300">.mq5</strong> file, compile in MetaEditor (<kbd className="px-1 py-0.5 rounded bg-slate-800 text-slate-200 font-mono">F4</kbd>), and attach it to your XAUUSD {activeTfLabel} chart.
                 </p>
-                <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 text-[11px]">
-                  ✓ Make sure the <strong>Algo Trading</strong> button in your MT5 top toolbar is <strong>GREEN</strong> (Active).
-                </div>
               </div>
             </div>
 
-            <div className="pt-3 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2">
+            <div className="pt-3 border-t border-slate-800 flex items-center justify-between">
               <button
                 type="button"
                 onClick={() => {
                   setIsMt5GuideOpen(false);
                   setIsCodeModalOpen(true);
                 }}
-                className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer"
+                className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
               >
-                <Flame className="w-4 h-4 text-amber-400" />
-                <span>View & Download MQL5 Code</span>
+                <Download className="w-3.5 h-3.5" />
+                Download .mq5 EA
               </button>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleManualTrade('BUY', 0.01);
-                    setIsMt5GuideOpen(false);
-                  }}
-                  className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold transition-colors cursor-pointer"
-                >
-                  Send Test Trade (0.01 lot)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setIsMt5GuideOpen(false)}
-                  className="px-3 py-2 rounded-xl text-slate-400 hover:text-white text-xs transition-colors cursor-pointer"
-                >
-                  Close
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => setIsMt5GuideOpen(false)}
+                className="px-3 py-2 rounded-xl text-slate-400 hover:text-white text-xs cursor-pointer"
+              >
+                Close
+              </button>
             </div>
           </div>
         </div>

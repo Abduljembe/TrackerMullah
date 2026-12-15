@@ -374,7 +374,7 @@ export const DashboardView: React.FC = () => {
             onClick={() => setActiveTab('gold-scalper')}
             className="flex-1 md:flex-none flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-300 font-semibold text-xs transition-colors"
           >
-            <Flame className="w-3.5 h-3.5 text-amber-400 animate-pulse" />
+            <Flame className="w-3.5 h-3.5 text-amber-400" />
             <span>Gold Scalper Bot</span>
           </button>
           <button

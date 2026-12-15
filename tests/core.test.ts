@@ -26,6 +26,20 @@ import {
   mapTimeframeToDerivGranularity,
   type ServerOhlcBar,
 } from '../server/services/derivFeedService.ts';
+import {
+  DEFAULT_GOLD_STRATEGY_PARAMS,
+  computeGoldIndicators,
+  computeAdxSeries,
+  computeHtfTrendAlignment,
+  evaluateGoldEntrySignal,
+  evaluateBasketClose,
+  calculateOpenGoldRiskDollars,
+  calculateGoldLotSize,
+  evaluateGoldPositionTick,
+  runGoldHistoricalBacktest,
+  type GoldOhlcBar,
+  type GoldPosition,
+} from '../src/utils/goldScalperEngine.ts';
 
 function buildTrendingCandles(direction: 'up' | 'down', startPrice = 1.1, count = 60): SignalCandleInput[] {
   const candles: SignalCandleInput[] = [];
@@ -775,6 +789,356 @@ test('derivFeedService resolves Deriv aliases, computes OHLC technicals, and bui
   assert.equal(signal.feedStatus, 'OHLCV');
   assert.equal(signal.direction, 'BUY');
   assert.ok(signal.sl < signal.entryPrice);
+});
+
+test('goldScalperEngine detects real EMA9/21 crossovers and enforces spread, cooldown, daily cap, killzone, and news guards', () => {
+  // Build downtrend bars then upside rally and stop on the exact bar where EMA9 crosses above EMA21
+  const bars: GoldOhlcBar[] = [];
+  let price = 3700;
+  for (let i = 0; i < 30; i++) {
+    const open = price;
+    const close = open - 1.4;
+    bars.push({ open, high: open + 0.6, low: close - 0.6, close, timeLabel: `Bar-${i}` });
+    price = close;
+  }
+  let indicators = computeGoldIndicators(bars, DEFAULT_GOLD_STRATEGY_PARAMS, price);
+  for (let i = 0; i < 12 && indicators.crossover !== 'BULLISH'; i++) {
+    const open = price;
+    const close = open + 3.2;
+    bars.push({ open, high: close + 0.8, low: open - 0.4, close, timeLabel: `Surge-${i}` });
+    price = close;
+    indicators = computeGoldIndicators(bars, DEFAULT_GOLD_STRATEGY_PARAMS, price);
+  }
+
+  assert.equal(indicators.source, 'OHLCV');
+  assert.equal(indicators.crossover, 'BULLISH');
+  assert.ok(indicators.rsiNow >= DEFAULT_GOLD_STRATEGY_PARAMS.buyRSI);
+  assert.ok(indicators.atrNow > 0);
+
+  const baseEval = {
+    indicators,
+    params: DEFAULT_GOLD_STRATEGY_PARAMS,
+    isMarketOpen: true,
+    spreadPoints: 18,
+    secondsSinceLastEntry: 30,
+    openPositionsCount: 0,
+    openRiskDollars: 0,
+    accountEquity: 10000,
+    dailyNetPnl: 0,
+    utcHour: 13,
+    isNewsBlocked: false,
+  };
+
+  // Fires BUY when all guards pass
+  const allowed = evaluateGoldEntrySignal(baseEval);
+  assert.equal(allowed.signal, 'BUY');
+  assert.equal(allowed.blockedBy, null);
+
+  // Blocked by wide spread
+  assert.equal(
+    evaluateGoldEntrySignal({ ...baseEval, spreadPoints: 150 }).blockedBy,
+    'SPREAD_TOO_HIGH'
+  );
+
+  // Blocked by cooldown
+  assert.equal(
+    evaluateGoldEntrySignal({ ...baseEval, secondsSinceLastEntry: 4 }).blockedBy,
+    'COOLDOWN'
+  );
+
+  // Blocked by prop-firm daily loss limit
+  assert.equal(
+    evaluateGoldEntrySignal({ ...baseEval, dailyNetPnl: -450 }).blockedBy,
+    'DAILY_LOSS_CAP'
+  );
+
+  // Blocked by USD high-impact news guard
+  assert.equal(
+    evaluateGoldEntrySignal({ ...baseEval, isNewsBlocked: true, newsTitle: 'US CPI' }).blockedBy,
+    'NEWS_BLACKOUT'
+  );
+
+  // Blocked outside London/NY Killzone when sessionMode === LONDON_NY_KILLZONE
+  assert.equal(
+    evaluateGoldEntrySignal({
+      ...baseEval,
+      utcHour: 2,
+      params: { ...DEFAULT_GOLD_STRATEGY_PARAMS, sessionMode: 'LONDON_NY_KILLZONE' },
+    }).blockedBy,
+    'SESSION_FILTER'
+  );
+});
+
+test('goldScalperEngine calculates risk-capped XAUUSD lot sizes and respects portfolio open-risk ceiling', () => {
+  const openPos: GoldPosition = {
+    ticket: 9001,
+    symbol: 'XAUUSD',
+    type: 'BUY',
+    volume: 0.4,
+    openPrice: 3650.0,
+    currentPrice: 3652.0,
+    sl: 3640.0, // $10 * 0.4 * 100 = $400 risk
+    tp: 3670.0,
+    trailingSl: 3640.0,
+    profit: 80,
+    openTime: '12:00:00',
+  };
+
+  const openRisk = calculateOpenGoldRiskDollars([openPos]);
+  assert.equal(openRisk, 400);
+
+  // $10,000 equity, 5% portfolio cap = $500 -> only $100 remaining cap; 1% trade risk = $100
+  const sized = calculateGoldLotSize({
+    equity: 10000,
+    riskPercent: 1.0,
+    portfolioRiskCapPercent: 5.0,
+    openRiskDollars: openRisk,
+    stopDistDollars: 10, // $1,000/lot -> $100 / $1,000 = 0.10 lots
+  });
+  assert.equal(sized.lot, 0.1);
+  assert.equal(sized.remainingCapDollars, 100);
+
+  // At or above portfolio cap -> 0 lots
+  const blocked = calculateGoldLotSize({
+    equity: 10000,
+    riskPercent: 1.0,
+    portfolioRiskCapPercent: 5.0,
+    openRiskDollars: 500,
+    stopDistDollars: 10,
+  });
+  assert.equal(blocked.lot, 0);
+});
+
+test('goldScalperEngine applies +1R Break-Even protection, ratchets Trailing SL, and closes on Trailing SL hit', () => {
+  const pos: GoldPosition = {
+    ticket: 9002,
+    symbol: 'XAUUSD',
+    type: 'BUY',
+    volume: 0.2,
+    openPrice: 3600.0,
+    currentPrice: 3600.0,
+    sl: 3594.0, // 1R = $6.00
+    tp: 3630.0,
+    trailingSl: 3594.0,
+    profit: 0,
+    openTime: '13:00:00',
+  };
+
+  // Price moves +$10 (well past +1R = +$6): Break-Even moves SL to 3600.15 and Trailing SL trails by 1.0 * ATR(4) = 4.0 -> 3606.0
+  const tick1 = evaluateGoldPositionTick(
+    pos,
+    3610.0,
+    3610.2,
+    4.0,
+    { useTrailingStop: true, trailingATR: 1.0, useBreakEven: true, breakEvenTriggerR: 1.0 },
+    3
+  );
+  assert.equal(tick1.closed, undefined);
+  assert.equal(tick1.updatedPosition.breakEvenMoved, true);
+  assert.equal(tick1.updatedPosition.sl, 3600.15);
+  assert.equal(tick1.updatedPosition.trailingSl, 3606.0);
+
+  // Price pulls back to 3605.5 -> hits Trailing SL (3606.0) and closes profitably with TRAILING_SL exitReason
+  const tick2 = evaluateGoldPositionTick(
+    tick1.updatedPosition,
+    3605.5,
+    3605.7,
+    4.0,
+    { useTrailingStop: true, trailingATR: 1.0, useBreakEven: true, breakEvenTriggerR: 1.0 },
+    3
+  );
+  assert.ok(tick2.closed);
+  assert.equal(tick2.closed.exitReason, 'TRAILING_SL');
+  assert.equal(tick2.closed.closePrice, 3606.0);
+  assert.equal(tick2.closed.profit, 120); // $6 * 0.2 * 100 = $120
+});
+
+test('runGoldHistoricalBacktest simulates crossover trades, drawdown, and equity curve on OHLCV bars', () => {
+  const bars: GoldOhlcBar[] = [];
+  let price = 3650;
+  // Wave 1 down, wave 2 strong up, wave 3 strong down -> multiple clean EMA9/21 crossovers
+  for (let i = 0; i < 90; i++) {
+    const delta = i < 28 ? -1.1 : i < 58 ? 2.4 : -2.2;
+    const open = price;
+    const close = open + delta;
+    bars.push({
+      open,
+      high: Math.max(open, close) + 1.2,
+      low: Math.min(open, close) - 1.2,
+      close,
+      timeLabel: `Bar-${i}`,
+    });
+    price = close;
+  }
+
+  const bt = runGoldHistoricalBacktest(bars, DEFAULT_GOLD_STRATEGY_PARAMS, 10000);
+  assert.ok(bt.totalTrades >= 2);
+  assert.ok(bt.equityCurve.length > 20);
+  assert.ok(bt.maxDrawdownPercent >= 0);
+  assert.ok(Number.isFinite(bt.profitFactor));
+  assert.equal(bt.startingBalance, 10000);
+  assert.ok(bt.totalCommissionDollars >= 0);
+});
+
+test('goldScalperEngine enforces Cycle Lock, Instant All-Green USD close, ADX chop filter, M5 HTF alignment, and circuit breaker', () => {
+  const bullishIndicators = {
+    fastEmaNow: 3655,
+    fastEmaPrev: 3650,
+    slowEmaNow: 3652,
+    slowEmaPrev: 3651,
+    rsiNow: 58,
+    rsiPrev: 53,
+    atrNow: 3.2,
+    adxNow: 24,
+    crossover: 'BULLISH' as const,
+    alignment: 'BULLISH' as const,
+    barsCount: 60,
+    source: 'OHLCV' as const,
+  };
+
+  // 1. Cycle Lock halts new entries while a 4-trade batch is still open
+  const lockedEval = evaluateGoldEntrySignal({
+    indicators: bullishIndicators,
+    params: { ...DEFAULT_GOLD_STRATEGY_PARAMS, cycleLockUntilFlat: true },
+    isMarketOpen: true,
+    spreadPoints: 20,
+    secondsSinceLastEntry: 45,
+    openPositionsCount: 4,
+    openRiskDollars: 150,
+    accountEquity: 10000,
+    dailyNetPnl: 0,
+    utcHour: 14,
+    htfAlignment: 'BULLISH',
+  });
+  assert.equal(lockedEval.blockedBy, 'CYCLE_LOCKED');
+
+  // 2. Chop Filter blocks low-ADX sideways markets
+  const chopEval = evaluateGoldEntrySignal({
+    indicators: { ...bullishIndicators, adxNow: 12 },
+    params: { ...DEFAULT_GOLD_STRATEGY_PARAMS, minAdxTrend: 18 },
+    isMarketOpen: true,
+    spreadPoints: 20,
+    secondsSinceLastEntry: 45,
+    openPositionsCount: 0,
+    openRiskDollars: 0,
+    accountEquity: 10000,
+    dailyNetPnl: 0,
+    utcHour: 14,
+    htfAlignment: 'BULLISH',
+  });
+  assert.equal(chopEval.blockedBy, 'CHOP_FILTER');
+
+  // 3. M5 HTF Trend Filter blocks counter-trend BUY
+  const htfBlocked = evaluateGoldEntrySignal({
+    indicators: bullishIndicators,
+    params: { ...DEFAULT_GOLD_STRATEGY_PARAMS, requireHtfTrend: true },
+    isMarketOpen: true,
+    spreadPoints: 20,
+    secondsSinceLastEntry: 45,
+    openPositionsCount: 0,
+    openRiskDollars: 0,
+    accountEquity: 10000,
+    dailyNetPnl: 0,
+    utcHour: 14,
+    htfAlignment: 'BEARISH',
+  });
+  assert.equal(htfBlocked.blockedBy, 'HTF_TREND_CONFLICT');
+
+  // 4. Consecutive-Loss Circuit Breaker blocks entries during cooldown pause
+  const breakerBlocked = evaluateGoldEntrySignal({
+    indicators: bullishIndicators,
+    params: { ...DEFAULT_GOLD_STRATEGY_PARAMS, maxConsecutiveLosses: 3 },
+    isMarketOpen: true,
+    spreadPoints: 20,
+    secondsSinceLastEntry: 45,
+    openPositionsCount: 0,
+    openRiskDollars: 0,
+    accountEquity: 10000,
+    dailyNetPnl: -60,
+    utcHour: 14,
+    htfAlignment: 'BULLISH',
+    consecutiveLosses: 3,
+    circuitBreakerRemainingSec: 600,
+  });
+  assert.equal(breakerBlocked.blockedBy, 'CIRCUIT_BREAKER');
+
+  // 5. Instant All-Green USD close waits until ALL open trades are positive
+  const basePos = (ticket: number, profit: number): GoldPosition => ({
+    ticket,
+    symbol: 'XAUUSD',
+    type: 'BUY',
+    volume: 0.05,
+    openPrice: 3650,
+    currentPrice: 3651,
+    sl: 3645,
+    tp: 3660,
+    trailingSl: 3645,
+    profit,
+    openTime: '14:00:00',
+  });
+
+  const partialRed = evaluateBasketClose(
+    [basePos(1, 4.0), basePos(2, 3.0), basePos(3, 2.0), basePos(4, -0.5)],
+    10000,
+    { ...DEFAULT_GOLD_STRATEGY_PARAMS, basketCloseMode: 'INSTANT_ALL_GREEN_USD', instantAllGreenMinDollars: 5.0 }
+  );
+  assert.equal(partialRed.shouldClose, false);
+  assert.equal(partialRed.allGreen, false);
+
+  const allGreenReady = evaluateBasketClose(
+    [basePos(1, 2.2), basePos(2, 1.8), basePos(3, 1.4), basePos(4, 0.9)],
+    10000,
+    { ...DEFAULT_GOLD_STRATEGY_PARAMS, basketCloseMode: 'INSTANT_ALL_GREEN_USD', instantAllGreenMinDollars: 5.0 }
+  );
+  assert.equal(allGreenReady.shouldClose, true);
+  assert.equal(allGreenReady.allGreen, true);
+
+  // 6. Verify ADX and M5 HTF helpers produce directional readings
+  const upBars: GoldOhlcBar[] = [];
+  let p = 3600;
+  for (let i = 0; i < 40; i++) {
+    upBars.push({ open: p, high: p + 2.5, low: p - 0.5, close: p + 1.8 });
+    p += 1.8;
+  }
+  const adx = computeAdxSeries(upBars, 14);
+  assert.ok(adx[adx.length - 1] > 25);
+  assert.equal(computeHtfTrendAlignment(upBars, 8, 21), 'BULLISH');
+
+  // 7. Verify TREND_OR_CROSSOVER triggers immediately on aligned trend even without fresh crossover
+  const trendOnlySnapshot = {
+    ...bullishIndicators,
+    crossover: 'NONE' as const,
+    alignment: 'BULLISH' as const,
+  };
+  const immediateBuy = evaluateGoldEntrySignal({
+    indicators: trendOnlySnapshot,
+    params: { ...DEFAULT_GOLD_STRATEGY_PARAMS, entryMode: 'TREND_OR_CROSSOVER' },
+    isMarketOpen: true,
+    spreadPoints: 20,
+    secondsSinceLastEntry: 45,
+    openPositionsCount: 0,
+    openRiskDollars: 0,
+    accountEquity: 10000,
+    dailyNetPnl: 0,
+    utcHour: 2, // Also confirms 24/5 default works during Asian hours
+    htfAlignment: 'BULLISH',
+  });
+  assert.equal(immediateBuy.signal, 'BUY');
+
+  const waitCross = evaluateGoldEntrySignal({
+    indicators: trendOnlySnapshot,
+    params: { ...DEFAULT_GOLD_STRATEGY_PARAMS, entryMode: 'CROSSOVER_ONLY' },
+    isMarketOpen: true,
+    spreadPoints: 20,
+    secondsSinceLastEntry: 45,
+    openPositionsCount: 0,
+    openRiskDollars: 0,
+    accountEquity: 10000,
+    dailyNetPnl: 0,
+    utcHour: 2,
+    htfAlignment: 'BULLISH',
+  });
+  assert.equal(waitCross.blockedBy, 'NO_CROSSOVER');
 });
 
 

@@ -21,9 +21,7 @@ export type TabType =
   | 'chama'
   | 'cashflow'
   | 'milestones'
-  | 'mt5-ea'
   | 'forex-suite'
-  | 'bot-studio'
   | 'gold-scalper';
 
 export type CurrencyCode = 'KES' | 'USD' | 'EUR' | 'GBP' | 'TZS' | 'UGX';

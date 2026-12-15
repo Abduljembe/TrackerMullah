@@ -396,11 +396,11 @@ export const ForexPowerSuiteView: React.FC = () => {
           </button>
           <button
             type="button"
-            onClick={() => setActiveTab('mt5-ea')}
+            onClick={() => setActiveTab('gold-scalper')}
             className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0df2c9] hover:bg-[#19f7d0] text-slate-950 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap"
           >
             <Zap className="w-3.5 h-3.5" />
-            <span>Launch Bot EA</span>
+            <span>Gold Scalper Bot</span>
           </button>
         </div>
       </div>

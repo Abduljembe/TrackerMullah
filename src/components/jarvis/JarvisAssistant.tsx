@@ -128,9 +128,7 @@ const VALID_TABS = new Set<TabType>([
   'chama',
   'cashflow',
   'milestones',
-  'mt5-ea',
   'forex-suite',
-  'bot-studio',
   'gold-scalper',
 ]);
 
@@ -479,9 +477,7 @@ function parseSpokenFastCommand(
       [/^stocks?|markets?|radar|charts?$/, 'stocks', 'Markets Radar'],
       [/^order\s*flow$/, 'orderflow', 'Order Flow'],
       [/^live\s*tv|tv$/, 'livetv', 'Live TV'],
-      [/^bot\s*studio|bots?$/, 'bot-studio', 'Bot Studio'],
-      [/^mt5(\s*ea)?|ea$/, 'mt5-ea', 'MT5 EA Studio'],
-      [/^gold\s*scalper$/, 'gold-scalper', 'Gold Scalper'],
+      [/^gold\s*scalper|bot\s*studio|bots?|mt5(\s*ea)?|ea$/, 'gold-scalper', 'Gold Scalper Bot'],
       [/^forex(\s*suite)?$/, 'forex-suite', 'Forex Suite'],
     ];
     for (const [re, tab, label] of tabAliases) {
@@ -577,11 +573,9 @@ function parseSpokenFastCommand(
   }
 
   // 5. Bot & Position & Currency Fast-Path
-  if (/^stop\s+all\s+bots?$/i.test(lower)) return { kind: 'bot', action: 'STOP', target: 'ALL' };
-  if (/^start\s+bot\s*studio$/i.test(lower)) return { kind: 'bot', action: 'START', target: 'BOT_STUDIO' };
-  if (/^stop\s+bot\s*studio$/i.test(lower)) return { kind: 'bot', action: 'STOP', target: 'BOT_STUDIO' };
-  if (/^start\s+mt5(\s*ea)?$/i.test(lower)) return { kind: 'bot', action: 'START', target: 'MT5_EA' };
-  if (/^stop\s+mt5(\s*ea)?$/i.test(lower)) return { kind: 'bot', action: 'STOP', target: 'MT5_EA' };
+  if (/^stop\s+(all\s+)?bots?$/i.test(lower)) return { kind: 'bot', action: 'STOP', target: 'GOLD_SCALPER' };
+  if (/^start\s+(gold\s*scalper|bot(\s*studio)?|mt5(\s*ea)?)$/i.test(lower)) return { kind: 'bot', action: 'START', target: 'GOLD_SCALPER' };
+  if (/^stop\s+(gold\s*scalper|bot(\s*studio)?|mt5(\s*ea)?)$/i.test(lower)) return { kind: 'bot', action: 'STOP', target: 'GOLD_SCALPER' };
   if (/^close\s+all(\s+paper)?\s+(positions?|trades?)$/i.test(lower)) {
     return { kind: 'closeTrades', symbol: 'ALL' };
   }
@@ -2243,11 +2237,11 @@ export const JarvisAssistant: React.FC = () => {
             } catch {}
           }
         } else if (action.type === 'controlBot') {
-          const target = String(p.target || 'ALL').toUpperCase();
+          const target = 'GOLD_SCALPER';
           const botAction = String(p.action || 'START').toUpperCase().includes('STOP') ? 'STOP' : 'START';
-          const symbol = p.symbol ? String(p.symbol).toUpperCase() : undefined;
+          const symbol = p.symbol ? String(p.symbol).toUpperCase() : 'XAU/USD';
           if (botAction === 'START') {
-            setActiveTab(target === 'MT5_EA' ? 'mt5-ea' : 'bot-studio');
+            setActiveTab('gold-scalper');
           }
           setTimeout(() => {
             window.dispatchEvent(
@@ -2256,7 +2250,7 @@ export const JarvisAssistant: React.FC = () => {
               })
             );
           }, 80);
-          executedLabels.push(`${target} -> ${botAction}`);
+          executedLabels.push(`Gold Scalper -> ${botAction}`);
         } else if (action.type === 'logTransaction') {
           const txType = p.transactionType === 'income' ? 'income' : 'expense';
           const title = String(p.title || 'Mullah Entry');

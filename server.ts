@@ -3066,11 +3066,33 @@ app.all('/api/ea/webrequest', (req, res) => {
 });
 
 // Endpoint: Queue a trade order from Web Dashboard to execute on MT5 terminal
-app.post('/api/ea/queue-order', requireApiAuth, (req, res) => {
-  const { action = 'BUY', symbol = 'XAUUSD', volume = 0.01, sl, tp, magic = 445566, ticket } = req.body || {};
-  const isBuy = String(action).toUpperCase() === 'BUY';
-  const cleanSymbol = String(symbol).toUpperCase();
-  const vol = Number(volume) || 0.01;
+app.post('/api/ea/queue-order', requireApiAuth, async (req, res) => {
+  const { action = 'BUY', symbol = 'XAUUSD', volume = 0.01, sl, tp, magic = 445566, ticket, openPrice } = req.body || {};
+  const normAction = String(action).toUpperCase();
+  if (normAction === 'CLOSE' && ticket) {
+    const closeTicket = Number(ticket);
+    mt5QueuedOrders.push({
+      id: `CLOSE_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+      action: 'CLOSE',
+      symbol: String(symbol).toUpperCase(),
+      volume: 0,
+      sl: 0,
+      tp: 0,
+      magic: Number(magic) || 445566,
+      ticket: closeTicket,
+      timestamp: Date.now(),
+    });
+    realMt5Positions = realMt5Positions.filter((p) => p.ticket !== closeTicket);
+    return res.json({
+      success: true,
+      message: `Dispatched CLOSE order for Ticket #${closeTicket} to MT5 terminal queue.`,
+      positions: realMt5Positions,
+    });
+  }
+
+  const isBuy = normAction === 'BUY';
+  const cleanSymbol = String(symbol).toUpperCase().replace('/', '');
+  const vol = Math.max(0.01, Number(volume) || 0.01);
 
   const newOrder: MT5QueuedOrder = {
     id: `ORD_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
@@ -3086,19 +3108,36 @@ app.post('/api/ea/queue-order', requireApiAuth, (req, res) => {
 
   mt5QueuedOrders.push(newOrder);
 
-  // Instantly reflect in realMt5Positions list at live TradingView price
-  const estOpen = cleanSymbol.includes('XAU') ? 3620.00 : cleanSymbol.includes('JPY') ? 159.86 : cleanSymbol.includes('GBP') ? 1.3222 : 1.1032;
-  const newTicket = Math.floor(Math.random() * 8000000 + 1000000);
+  // Anchor open price strictly to live TradingView quote or validated request openPrice
+  let estOpen = typeof openPrice === 'number' && Number.isFinite(openPrice) && openPrice > 0 ? openPrice : 0;
+  if (estOpen <= 0) {
+    try {
+      const liveQuotes = await fetchLiveTradingViewQuotes();
+      const q = liveQuotes[cleanSymbol] || liveQuotes[`OANDA:${cleanSymbol}`] || liveQuotes['XAU/USD'] || liveQuotes['OANDA:XAUUSD'];
+      if (q && q.price > 0) {
+        estOpen = isBuy && typeof q.ask === 'number' && q.ask > 0 ? q.ask : !isBuy && typeof q.bid === 'number' && q.bid > 0 ? q.bid : q.price;
+      }
+    } catch {}
+  }
+  if (estOpen <= 0) {
+    estOpen = cleanSymbol.includes('XAU') ? 3620.00 : cleanSymbol.includes('JPY') ? 159.86 : cleanSymbol.includes('GBP') ? 1.3222 : 1.1032;
+  }
+
+  const decimals = cleanSymbol.includes('XAU') ? 3 : cleanSymbol.includes('JPY') ? 3 : 5;
+  const roundedOpen = Number(estOpen.toFixed(decimals));
+  const resolvedSl = Number((Number(sl) || (isBuy ? roundedOpen - 8.0 : roundedOpen + 8.0)).toFixed(decimals));
+  const resolvedTp = Number((Number(tp) || (isBuy ? roundedOpen + 12.0 : roundedOpen - 12.0)).toFixed(decimals));
+  const newTicket = ticket ? Number(ticket) : Math.floor(Math.random() * 8000000 + 1000000);
   const immediatePosition = {
     ticket: newTicket,
     symbol: cleanSymbol,
     type: (isBuy ? 'BUY' : 'SELL') as 'BUY' | 'SELL',
     volume: vol,
-    openPrice: estOpen,
-    currentPrice: estOpen,
-    sl: Number(sl) || (isBuy ? estOpen - 15.0 : estOpen + 15.0),
-    tp: Number(tp) || (isBuy ? estOpen + 20.0 : estOpen - 20.0),
-    trailingSl: Number(sl) || (isBuy ? estOpen - 15.0 : estOpen + 15.0),
+    openPrice: roundedOpen,
+    currentPrice: roundedOpen,
+    sl: resolvedSl,
+    tp: resolvedTp,
+    trailingSl: resolvedSl,
     profit: 0.00,
     openTime: new Date().toLocaleTimeString(),
   };
@@ -6598,7 +6637,7 @@ const JARVIS_TOOLS: FunctionDeclaration[] = [
         tab: {
           type: Type.STRING,
           description:
-            'Target view ID: dashboard, insights, income, expenses, budget, wallets, bills, savings, emergency, investments, stocks, orderflow, livetv, mt5-ea, forex-suite, bot-studio, gold-scalper, sacco-mmf, debt, mpesa, tax, chama, cashflow, milestones, calculator, or reports.',
+            'Target view ID: dashboard, insights, income, expenses, budget, wallets, bills, savings, emergency, investments, stocks, orderflow, livetv, forex-suite, gold-scalper, sacco-mmf, debt, mpesa, tax, chama, cashflow, milestones, calculator, or reports.',
         },
       },
       required: ['tab'],
@@ -6695,13 +6734,13 @@ const JARVIS_TOOLS: FunctionDeclaration[] = [
   {
     name: 'control_trading_bot',
     description:
-      'Start or stop the automated algorithmic trading bot (Bot Studio Auto-Pilot or MT5 EA Master Engine) by voice command.',
+      'Start or stop the automated Gold Scalper Bot (XAU/USD MT5 EA) by voice command.',
     parameters: {
       type: Type.OBJECT,
       properties: {
         target: {
           type: Type.STRING,
-          description: 'Which bot engine to control: BOT_STUDIO, MT5_EA, or ALL.',
+          description: 'Which bot engine to control: GOLD_SCALPER or ALL.',
         },
         action: {
           type: Type.STRING,
@@ -6709,7 +6748,7 @@ const JARVIS_TOOLS: FunctionDeclaration[] = [
         },
         symbol: {
           type: Type.STRING,
-          description: 'Optional symbol focus such as XAU/USD or R_75.',
+          description: 'Optional symbol focus (XAU/USD).',
         },
       },
       required: ['action'],
