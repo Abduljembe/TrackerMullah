@@ -1344,7 +1344,29 @@ test('goldScalperEngine supports lot-scaled commission-aware target, high-water 
   const opt = optimizeGoldStrategyParams(optBars, DEFAULT_GOLD_STRATEGY_PARAMS, 10000);
   assert.ok(opt.testedCount >= 70);
   assert.ok(Number.isFinite(opt.bestResult.profitFactor));
+  assert.equal(opt.walkForwardSummary.enabled, true);
+  assert.ok(opt.walkForwardSummary.inSampleBars > 0 && opt.walkForwardSummary.outOfSampleBars > 0);
+  assert.ok(opt.walkForwardSummary.inSampleBars + opt.walkForwardSummary.outOfSampleBars >= optBars.length);
+  assert.ok(Number.isFinite(opt.walkForwardSummary.outOfSampleProfitFactor));
+
+  // 6. Realistic execution slippage cost lowers net profit proportionally when slippagePoints > 0
+  const slipBaseParams = {
+    ...DEFAULT_GOLD_STRATEGY_PARAMS,
+    lotSizingMode: 'RISK_PERCENT' as const,
+    riskPercent: 0.5,
+    useBasketTrailing: false,
+    basketProfitPerLotDollars: 0,
+    instantAllGreenMinDollars: 0,
+    basketProfitPercent: 0,
+  };
+  const zeroSlip = runGoldHistoricalBacktest(optBars, { ...slipBaseParams, slippagePoints: 0 }, 10000);
+  const highSlip = runGoldHistoricalBacktest(optBars, { ...slipBaseParams, slippagePoints: 25 }, 10000);
+  assert.equal(zeroSlip.totalSlippageDollars, 0);
+  assert.ok(highSlip.totalTrades > 0);
+  assert.ok(highSlip.totalSlippageDollars > 0);
+  assert.ok(highSlip.netProfit < zeroSlip.netProfit);
 });
+
 
 
 

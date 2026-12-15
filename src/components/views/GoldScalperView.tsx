@@ -24,8 +24,6 @@ import {
   AlertTriangle,
   RefreshCw,
   Server,
-  Eye,
-  EyeOff,
   CheckCircle2,
   Info,
   BarChart2,
@@ -38,7 +36,6 @@ import {
   Minimize2,
   RotateCcw,
   History,
-  FlaskConical,
   Trash2,
   Sparkles,
 } from 'lucide-react';
@@ -52,6 +49,10 @@ import { MAX_RISK_REWARD } from '../../utils/signalEngine.ts';
 import { useNewsGuard } from '../../utils/newsGuard.ts';
 import { BotLiveChart } from '../trading/BotLiveChart.tsx';
 import { apiFetch } from '../../utils/apiClient.ts';
+import {
+  GOLD_SCALPER_HYDRATED_EVENT,
+  scheduleTradingCloudPush,
+} from '../../utils/tradingCloudSync.ts';
 import {
   DEFAULT_GOLD_STRATEGY_PARAMS,
   GoldStrategyParams,
@@ -148,19 +149,12 @@ export interface BrokerAccount {
   marginLevel: number;
   connectedAt: string;
   pingMs: number;
+  bridge?: 'oanda' | 'metaapi' | 'mt5_ea' | 'paper';
 }
-
-const BROKER_PRESETS = [
-  { name: 'IC Markets (Raw Spread)', server: 'ICMarketsSC-Live02', defaultType: 'LIVE' as const },
-  { name: 'Exness (Zero / Raw)', server: 'Exness-Real14', defaultType: 'LIVE' as const },
-  { name: 'FTMO Challenge ($100k)', server: 'FTMO-Server2', defaultType: 'PROP_FIRM' as const },
-  { name: 'FundedNext ($50k Stellar)', server: 'FundedNext-Live01', defaultType: 'PROP_FIRM' as const },
-  { name: 'Deriv MT5 (Financial)', server: 'Deriv-Server', defaultType: 'LIVE' as const },
-  { name: 'Pepperstone (Razor)', server: 'Pepperstone-Live03', defaultType: 'LIVE' as const },
-];
 
 const PARAMS_STORAGE_KEY = 'njia_gold_scalper_params_v4';
 const HISTORY_STORAGE_KEY = 'njia_gold_scalper_history_v1';
+const POSITIONS_STORAGE_KEY = 'njia_gold_scalper_positions_v1';
 
 const TV_TO_HISTORY_TF: Record<string, string> = {
   '1': '1m',
@@ -184,7 +178,7 @@ let sessionGoldBotRunning = false;
 
 export const GoldScalperView: React.FC = () => {
   // -------------------------------------------------------------------------
-  // 1. BROKER CONNECTION STATE (Persisted in localStorage)
+  // 1. BROKER CONNECTION & 24/7 SERVER DAEMON STATE
   // -------------------------------------------------------------------------
   const [broker, setBroker] = useState<BrokerAccount | null>(() => {
     try {
@@ -202,21 +196,33 @@ export const GoldScalperView: React.FC = () => {
   });
 
   const [isConnectModalOpen, setIsConnectModalOpen] = useState(false);
-  const [connectForm, setConnectForm] = useState({
-    connectMethod: 'MT5' as 'MT5' | 'DERIV' | 'BRIDGE',
-    brokerName: 'Exness',
-    server: 'Exness-Real14',
-    loginId: '',
-    password: '',
-    derivToken: '',
-    accountType: 'LIVE' as 'LIVE' | 'DEMO' | 'PROP_FIRM',
-    currency: 'USD' as 'USD' | 'EUR' | 'GBP' | 'KES',
-    realBalance: 1000,
-  });
+  const [connectMethod, setConnectMethod] = useState<'oanda' | 'metaapi' | 'mt5_ea' | 'paper'>('oanda');
+  const [paperVaultBalance, setPaperVaultBalance] = useState<number>(10000);
+  const [mt5LoginInput, setMt5LoginInput] = useState<string>('');
+  const [mt5BalInput, setMt5BalInput] = useState<number>(5000);
   const [isConnecting, setIsConnecting] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
   const [isSyncingBalance, setIsSyncingBalance] = useState(false);
-  const [showPassword, setShowPassword] = useState(false);
+
+  const [daemonState, setDaemonState] = useState<{
+    activeBridge: 'oanda' | 'metaapi' | 'mt5_ea' | 'paper';
+    oandaConfigured: boolean;
+    oandaEnv: 'live' | 'practice';
+    metaApiConfigured: boolean;
+    mt5DesktopActive: boolean;
+    brokerEnvironment: string;
+    ticksProcessed: number;
+    serverRunning: boolean;
+  }>({
+    activeBridge: 'paper',
+    oandaConfigured: false,
+    oandaEnv: 'practice',
+    metaApiConfigured: false,
+    mt5DesktopActive: false,
+    brokerEnvironment: '24/7 Server Paper',
+    ticksProcessed: 0,
+    serverRunning: false,
+  });
 
   useEffect(() => {
     if (broker) {
@@ -227,7 +233,7 @@ export const GoldScalperView: React.FC = () => {
   }, [broker]);
 
   // -------------------------------------------------------------------------
-  // 2. STRATEGY PARAMETERS (Persisted in localStorage) & UI STATE
+  // 2. STRATEGY PARAMETERS (Persisted in localStorage + Firestore) & UI STATE
   // -------------------------------------------------------------------------
   const [strategyParams, setStrategyParams] = useState<GoldStrategyParams>(() => {
     try {
@@ -241,12 +247,30 @@ export const GoldScalperView: React.FC = () => {
     return DEFAULT_GOLD_STRATEGY_PARAMS;
   });
 
+  const paramsMountedRef = useRef(false);
   useEffect(() => {
     try {
       localStorage.setItem(PARAMS_STORAGE_KEY, JSON.stringify(strategyParams));
+      if (paramsMountedRef.current) {
+        scheduleTradingCloudPush();
+      } else {
+        paramsMountedRef.current = true;
+      }
     } catch {
       // ignore
     }
+  }, [strategyParams]);
+
+  // Debounced sync of strategyParams to the 24/7 Server Gold Daemon
+  useEffect(() => {
+    const t = setTimeout(() => {
+      apiFetch('/api/ea/gold-daemon/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ params: strategyParams }),
+      }).catch(() => {});
+    }, 600);
+    return () => clearTimeout(t);
   }, [strategyParams]);
 
   const [isBotRunning, setIsBotRunning] = useState<boolean>(() => sessionGoldBotRunning);
@@ -376,16 +400,66 @@ export const GoldScalperView: React.FC = () => {
     return () => clearInterval(timer);
   }, [fetchGoldHistory, tvInterval]);
 
+  const [sseGoldQuote, setSseGoldQuote] = useState<{
+    price: number;
+    bid: number;
+    ask: number;
+    spreadPoints: number;
+    source: string;
+    ts: number;
+  } | null>(null);
+
+  // Sub-second SSE XAU/USD stream (OANDA streaming + TV WS ticks)
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof EventSource === 'undefined') return;
+    const es = new EventSource('/api/gold/stream');
+    es.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(evt.data);
+        if (msg && typeof msg.price === 'number' && msg.price > 0) {
+          setSseGoldQuote({
+            price: msg.price,
+            bid: typeof msg.bid === 'number' && msg.bid > 0 ? msg.bid : msg.price - 0.1,
+            ask: typeof msg.ask === 'number' && msg.ask >= (msg.bid || 0) ? msg.ask : msg.price + 0.1,
+            spreadPoints: typeof msg.spreadPoints === 'number' ? msg.spreadPoints : 20,
+            source: String(msg.source || 'LIVE_FEED'),
+            ts: Date.now(),
+          });
+        }
+      } catch {
+        // ignore malformed tick
+      }
+    };
+    return () => {
+      es.close();
+    };
+  }, []);
+
   const tvGold = useMemo(() => lookupTradingViewQuote(liveTvQuotes, 'XAU/USD'), [liveTvQuotes]);
-  const goldMarketSession = useMemo(() => getMarketSession('METALS'), [tvGold?.price]);
+  const goldMarketSession = useMemo(() => getMarketSession('METALS'), [tvGold?.price, sseGoldQuote?.price]);
+
+  const sseIsFresh = Boolean(sseGoldQuote && sseGoldQuote.price > 0 && Date.now() - sseGoldQuote.ts < 8000);
 
   const goldPrice = useMemo(() => {
+    if (sseIsFresh && sseGoldQuote) return roundGoldPrice(sseGoldQuote.price, 3);
     if (tvGold && tvGold.price > 0) return roundGoldPrice(tvGold.price, 3);
     if (ohlcvBars.length > 0) return roundGoldPrice(ohlcvBars[ohlcvBars.length - 1].close, 3);
     return 3620.0;
-  }, [tvGold, ohlcvBars]);
+  }, [sseIsFresh, sseGoldQuote, tvGold, ohlcvBars]);
 
   const { bidPrice, askPrice, spreadDollars, spreadPoints, spreadSource } = useMemo(() => {
+    if (sseIsFresh && sseGoldQuote && sseGoldQuote.bid > 0 && sseGoldQuote.ask >= sseGoldQuote.bid) {
+      const bid = roundGoldPrice(sseGoldQuote.bid, 3);
+      const ask = roundGoldPrice(sseGoldQuote.ask, 3);
+      const diff = Math.max(0.01, Number((ask - bid).toFixed(3)));
+      return {
+        bidPrice: bid,
+        askPrice: ask,
+        spreadDollars: diff,
+        spreadPoints: Math.max(1, Math.round(diff * 100)),
+        spreadSource: sseGoldQuote.source === 'OANDA_STREAM' ? ('OANDA STREAM' as const) : ('SSE LIVE' as const),
+      };
+    }
     if (
       tvGold &&
       typeof tvGold.bid === 'number' &&
@@ -414,7 +488,7 @@ export const GoldScalperView: React.FC = () => {
       spreadPoints: estPts,
       spreadSource: 'EST' as const,
     };
-  }, [tvGold, goldPrice]);
+  }, [sseIsFresh, sseGoldQuote, tvGold, goldPrice]);
 
   // Update the live forming bar with live TradingView tick price so indicators react immediately
   const liveBars = useMemo(() => {
@@ -470,7 +544,18 @@ export const GoldScalperView: React.FC = () => {
   // -------------------------------------------------------------------------
   // 4. POSITIONS, CLOSED TRADE JOURNAL, BACKTEST & MT5 SYNC
   // -------------------------------------------------------------------------
-  const [positions, setPositions] = useState<GoldPosition[]>([]);
+  const [positions, setPositions] = useState<GoldPosition[]>(() => {
+    try {
+      const raw = localStorage.getItem(POSITIONS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
   const [closedTrades, setClosedTrades] = useState<ClosedGoldTrade[]>(() => {
     try {
       const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
@@ -484,13 +569,59 @@ export const GoldScalperView: React.FC = () => {
     return [];
   });
 
+  const historyMountedRef = useRef(false);
   useEffect(() => {
     try {
       localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(closedTrades.slice(0, 150)));
+      if (historyMountedRef.current) {
+        scheduleTradingCloudPush();
+      } else {
+        historyMountedRef.current = true;
+      }
     } catch {
       // ignore
     }
   }, [closedTrades]);
+
+  const positionsMountedRef = useRef(false);
+  useEffect(() => {
+    try {
+      localStorage.setItem(POSITIONS_STORAGE_KEY, JSON.stringify(positions.slice(0, 30)));
+      if (positionsMountedRef.current) {
+        scheduleTradingCloudPush();
+      } else {
+        positionsMountedRef.current = true;
+      }
+    } catch {
+      // ignore
+    }
+  }, [positions]);
+
+  // Hydrate Gold Scalper state when Firestore cloud snapshot loads/updates across devices
+  useEffect(() => {
+    const onCloudHydrated = () => {
+      try {
+        const rawParams = localStorage.getItem(PARAMS_STORAGE_KEY);
+        if (rawParams) {
+          setStrategyParams({ ...DEFAULT_GOLD_STRATEGY_PARAMS, ...JSON.parse(rawParams) });
+        }
+        const rawTrades = localStorage.getItem(HISTORY_STORAGE_KEY);
+        if (rawTrades) {
+          const parsed = JSON.parse(rawTrades);
+          if (Array.isArray(parsed)) setClosedTrades(parsed);
+        }
+        const rawPos = localStorage.getItem(POSITIONS_STORAGE_KEY);
+        if (rawPos) {
+          const parsedPos = JSON.parse(rawPos);
+          if (Array.isArray(parsedPos)) setPositions(parsedPos);
+        }
+      } catch {
+        // ignore hydration parse error
+      }
+    };
+    window.addEventListener(GOLD_SCALPER_HYDRATED_EVENT, onCloudHydrated);
+    return () => window.removeEventListener(GOLD_SCALPER_HYDRATED_EVENT, onCloudHydrated);
+  }, []);
 
   const [isMt5TerminalActive, setIsMt5TerminalActive] = useState<boolean>(false);
   const [lastMt5ContactAgo, setLastMt5ContactAgo] = useState<number | null>(null);
@@ -543,41 +674,127 @@ export const GoldScalperView: React.FC = () => {
   const basketPeakNetRef = useRef<number>(0);
   const isMt5ActiveRef = useRef(isMt5TerminalActive);
   isMt5ActiveRef.current = isMt5TerminalActive;
+  const daemonStateRef = useRef(daemonState);
+  daemonStateRef.current = daemonState;
+  const manualControlTimestampRef = useRef<number>(0);
+  const seenServerLogIdsRef = useRef<Set<string>>(new Set());
 
-  // Poll backend for desktop MT5 positions & WebRequest heartbeat safely
-  useEffect(() => {
-    let isMounted = true;
-    const syncPositions = async () => {
-      try {
-        const res = await fetch('/api/ea/positions');
-        if (!res.ok) return;
-        const data = await res.json();
-        if (!isMounted || !data?.success) return;
+  const applyDaemonSnapshot = useCallback((data: any) => {
+    if (!data || !data.success) return;
 
-        setIsMt5TerminalActive(Boolean(data.isMt5Active));
-        setLastMt5ContactAgo(data.lastContactSecondsAgo ?? null);
+    const bridge = (data.activeBridge || 'paper') as 'oanda' | 'metaapi' | 'mt5_ea' | 'paper';
+    setDaemonState({
+      activeBridge: bridge,
+      oandaConfigured: Boolean(data.oandaConfigured),
+      oandaEnv: data.oandaEnv === 'live' ? 'live' : 'practice',
+      metaApiConfigured: Boolean(data.metaApiConfigured),
+      mt5DesktopActive: Boolean(data.mt5DesktopActive),
+      brokerEnvironment: String(data.brokerEnvironment || '24/7 Server Paper'),
+      ticksProcessed: Number(data.ticksProcessed) || 0,
+      serverRunning: Boolean(data.isRunning),
+    });
 
-        if (Array.isArray(data.positions)) {
-          if (data.isMt5Active) {
-            // Desktop MT5 terminal is authoritative when actively posting heartbeats
-            setPositions(data.positions);
-          } else if (data.positions.length > 0 && positionsRef.current.length === 0) {
-            // Adopt queued positions cleanly on mount/reload without overwriting live local P/L & trailing SL
-            setPositions(data.positions);
-          }
-        }
-      } catch {
-        // silent
+    setIsMt5TerminalActive(Boolean(data.mt5DesktopActive));
+    if (data.dailyLossTripped) setDailyLossTripped(true);
+
+    // Sync running state if changed outside or persisted across refresh (respect recent manual click)
+    if (Date.now() - manualControlTimestampRef.current > 3000 && typeof data.isRunning === 'boolean') {
+      sessionGoldBotRunning = data.isRunning;
+      setIsBotRunning(data.isRunning);
+    }
+
+    // Bind/refresh broker telemetry automatically for live server bridges or when 24/7 daemon owns account
+    if (bridge === 'oanda' || bridge === 'metaapi') {
+      const bal = Number(data.balance) || 0;
+      const eq = Number(data.equity) || bal;
+      setBroker((prev) => ({
+        brokerName:
+          bridge === 'oanda'
+            ? `OANDA v20 (${data.oandaEnv === 'live' ? 'LIVE' : 'PRACTICE'})`
+            : String(data.brokerEnvironment || 'MetaApi Cloud MT5'),
+        server: bridge === 'oanda' ? (data.oandaEnv === 'live' ? 'api-fxtrade.oanda.com' : 'api-fxpractice.oanda.com') : 'MetaApi Cloud Gateway',
+        loginId: prev?.loginId && prev.loginId !== 'SERVER-VAULT' ? prev.loginId : bridge === 'oanda' ? 'OANDA-API' : 'METAAPI-MT5',
+        accountType: bridge === 'oanda' && data.oandaEnv === 'practice' ? 'DEMO' : 'LIVE',
+        currency: (data.currency || 'USD') as 'USD' | 'EUR' | 'GBP' | 'KES',
+        balance: bal,
+        equity: eq,
+        margin: prev?.margin || 0,
+        freeMargin: eq,
+        marginLevel: prev?.marginLevel || 0,
+        connectedAt: prev?.connectedAt || new Date().toLocaleTimeString(),
+        pingMs: bridge === 'oanda' ? 18 : 28,
+        bridge,
+      }));
+    } else if (data.isRunning || bridge === 'mt5_ea') {
+      // Update balance/equity if server daemon or MT5 EA is authoritative
+      setBroker((prev) =>
+        prev
+          ? {
+              ...prev,
+              balance: typeof data.balance === 'number' && (bridge !== 'paper' || prev.bridge === 'paper') ? data.balance : prev.balance,
+              equity: typeof data.equity === 'number' && (bridge !== 'paper' || prev.bridge === 'paper') ? data.equity : prev.equity,
+              bridge,
+            }
+          : null
+      );
+    }
+
+    // Adopt server daemon authoritative positions whenever a real broker bridge or 24/7 server engine is active
+    if (Array.isArray(data.positions) && (bridge !== 'paper' || data.isRunning || brokerRef.current?.bridge === 'paper')) {
+      setPositions(data.positions);
+    }
+
+    // Merge server daemon closed trades into local + Firestore trade journal
+    if (Array.isArray(data.closedTrades) && data.closedTrades.length > 0) {
+      setClosedTrades((prev) => {
+        const seen = new Set(prev.map((t) => t.id));
+        const additions = (data.closedTrades as ClosedGoldTrade[]).filter((t) => t?.id && !seen.has(t.id));
+        if (additions.length === 0) return prev;
+        return [...additions, ...prev].slice(0, 150);
+      });
+    }
+
+    // Pipe unseen server daemon log lines into live EA telemetry log
+    if (Array.isArray(data.logs) && data.logs.length > 0) {
+      const freshLogs = [...data.logs].reverse().filter((l: any) => {
+        if (!l?.id || seenServerLogIdsRef.current.has(l.id)) return false;
+        seenServerLogIdsRef.current.add(l.id);
+        return true;
+      });
+      if (freshLogs.length > 0) {
+        setEaLogs((prev) => [...freshLogs.reverse(), ...prev].slice(0, 60));
       }
-    };
-
-    syncPositions();
-    const interval = setInterval(syncPositions, 2500);
-    return () => {
-      isMounted = false;
-      clearInterval(interval);
-    };
+    }
   }, []);
+
+  const refreshDaemonStatus = useCallback(async () => {
+    try {
+      const [daemonRes, posRes] = await Promise.all([
+        fetch('/api/ea/gold-daemon/status'),
+        fetch('/api/ea/positions'),
+      ]);
+      if (posRes.ok) {
+        const posData = await posRes.json();
+        if (posData?.success) {
+          setIsMt5TerminalActive(Boolean(posData.isMt5Active));
+          setLastMt5ContactAgo(posData.lastContactSecondsAgo ?? null);
+        }
+      }
+      if (daemonRes.ok) {
+        const daemonData = await daemonRes.json();
+        applyDaemonSnapshot(daemonData);
+      }
+    } catch {
+      // silent
+    }
+  }, [applyDaemonSnapshot]);
+
+  // Poll 24/7 Gold Server Daemon & Desktop MT5 WebRequest heartbeat cleanly
+  useEffect(() => {
+    refreshDaemonStatus();
+    const interval = setInterval(refreshDaemonStatus, 1500);
+    return () => clearInterval(interval);
+  }, [refreshDaemonStatus]);
 
   // Audio feedback helper
   const playAlertTone = useCallback(
@@ -781,10 +998,36 @@ export const GoldScalperView: React.FC = () => {
 
   // Close all open positions (Basket liquidation or manual close)
   const handleCloseAllPositions = useCallback(
-    (reason?: string) => {
+    async (reason?: string) => {
       const snapshot = positionsRef.current;
       if (snapshot.length === 0 || basketClosingRef.current) return;
       basketClosingRef.current = true;
+
+      const serverOwned =
+        daemonStateRef.current.activeBridge !== 'paper' ||
+        daemonStateRef.current.serverRunning ||
+        brokerRef.current?.bridge === 'paper';
+
+      if (serverOwned) {
+        try {
+          const res = await apiFetch('/api/ea/gold-daemon/close', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ticket: 'ALL', reason: reason || 'MANUAL_CLOSE' }),
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (data?.snapshot) applyDaemonSnapshot(data.snapshot);
+            playAlertTone((data?.netPnl ?? 0) >= 0 ? 'profit' : 'order');
+            setTimeout(() => {
+              basketClosingRef.current = false;
+            }, 400);
+            return;
+          }
+        } catch {
+          // fallback below only if local
+        }
+      }
 
       apiFetch('/api/ea/close-all', { method: 'POST' }).catch(() => {});
 
@@ -827,22 +1070,33 @@ export const GoldScalperView: React.FC = () => {
         basketClosingRef.current = false;
       }, 400);
     },
-    [addLog, playAlertTone]
+    [addLog, playAlertTone, applyDaemonSnapshot]
   );
 
-  // Check Basket Profit Target immediately whenever live positions or ticks update
+  // Check Basket Profit Target immediately for offline browser-only fallback mode
   useEffect(() => {
+    const serverOwned =
+      daemonState.activeBridge !== 'paper' ||
+      daemonState.serverRunning ||
+      broker?.bridge === 'paper';
+    if (serverOwned) return;
     if (!isBotRunning || !broker || positions.length === 0 || basketClosingRef.current) return;
     if (basketEval.shouldClose) {
       handleCloseAllPositions(basketEval.reason);
     }
-  }, [basketEval, positions.length, isBotRunning, broker, handleCloseAllPositions]);
+  }, [basketEval, positions.length, isBotRunning, broker, handleCloseAllPositions, daemonState.activeBridge, daemonState.serverRunning]);
 
-  // Evaluate Entry Signal & Execute Cycle Entries (runs on Start, 2s flat scan in Trend mode, & Bar Close)
+  // Evaluate Entry Signal & Execute Cycle Entries (browser fallback when server daemon is not authoritative)
   const lastAutoScanMsRef = useRef<number>(0);
 
   const evaluateBarCloseSignal = useCallback(
     (logIfBlocked = false) => {
+      const serverOwned =
+        daemonStateRef.current.activeBridge !== 'paper' ||
+        daemonStateRef.current.serverRunning ||
+        brokerRef.current?.bridge === 'paper';
+      if (serverOwned) return;
+
       const p = paramsRef.current;
       const b = brokerRef.current;
       const ind = indicatorsRef.current;
@@ -982,7 +1236,7 @@ export const GoldScalperView: React.FC = () => {
   }, [addLog, playAlertTone]);
 
   // -------------------------------------------------------------------------
-  // 5. DETERMINISTIC 500MS HFT EXECUTION & TRAILING ENGINE LOOP (NO STATE SIDE-EFFECTS)
+  // 5. DETERMINISTIC 500MS HFT TICKER & LOCAL FALLBACK ENGINE LOOP
   // -------------------------------------------------------------------------
   const prevTimerRef = useRef<number>(getUtcBarRemainingSeconds(TV_TO_HISTORY_TF[tvInterval] || '1m'));
 
@@ -1004,12 +1258,18 @@ export const GoldScalperView: React.FC = () => {
       const session = getMarketSession('METALS');
       if (!session.isOpen) return;
 
+      const serverOwned =
+        daemonStateRef.current.activeBridge !== 'paper' ||
+        daemonStateRef.current.serverRunning ||
+        brokerRef.current?.bridge === 'paper';
+
       // Detect UTC bar rollover (timer wraps back up)
       if (remainingSec > prevTimerRef.current) {
         fetchGoldHistory(false);
-        evaluateBarCloseSignal(false);
+        if (!serverOwned) evaluateBarCloseSignal(false);
         lastAutoScanMsRef.current = Date.now();
       } else if (
+        !serverOwned &&
         isBotRunningRef.current &&
         paramsRef.current.entryMode === 'TREND_OR_CROSSOVER' &&
         positionsRef.current.length === 0 &&
@@ -1021,7 +1281,9 @@ export const GoldScalperView: React.FC = () => {
       }
       prevTimerRef.current = remainingSec;
 
-      // Update open positions cleanly at 500ms HFT tick speed outside state updater
+      if (serverOwned) return;
+
+      // Update open positions cleanly at 500ms HFT tick speed only in offline browser-only fallback mode
       const currentPositions = positionsRef.current;
       if (currentPositions.length > 0 && !isMt5ActiveRef.current) {
         const bid = bidRef.current;
@@ -1102,14 +1364,14 @@ export const GoldScalperView: React.FC = () => {
     return () => clearInterval(tickInterval);
   }, [tvInterval, fetchGoldHistory, evaluateBarCloseSignal, addLog, playAlertTone]);
 
-  // Manual One-Click Order Execution
+  // Manual One-Click Order Execution (routed through 24/7 server daemon / live broker bridge)
   const handleExecuteTrade = async (action: 'BUY' | 'SELL', lotOverride?: number) => {
     if (!goldMarketSession.isOpen) {
       addLog(`[MARKET CLOSED] XAU/USD is currently closed (${goldMarketSession.nextSessionText}).`, 'alert');
       return;
     }
     setIsDispatchingOrder(true);
-    const lot = Number(Math.max(0.01, lotOverride || tradeLot || 0.05).toFixed(2));
+    const lot = Number(Math.max(0.01, lotOverride || tradeLot || 0.01).toFixed(2));
     const levels = buildGoldOrderLevels({
       type: action,
       bid: bidPrice,
@@ -1119,62 +1381,85 @@ export const GoldScalperView: React.FC = () => {
       takeProfitATR: tradeTpPoints,
       decimals: 3,
     });
-    const newTicket = 1000000 + (Date.now() % 8000000);
-
-    const localPosition: GoldPosition = {
-      ticket: newTicket,
-      symbol: strategyParams.goldSymbol || 'XAUUSD',
-      type: action,
-      volume: lot,
-      openPrice: levels.entryPrice,
-      currentPrice: levels.entryPrice,
-      sl: levels.sl,
-      tp: levels.tp,
-      trailingSl: levels.sl,
-      profit: 0,
-      openTime: new Date().toLocaleTimeString(),
-      openedAtMs: Date.now(),
-      breakEvenMoved: false,
-    };
-
-    const nowMs = Date.now();
-    lastEntryMsRef.current = nowMs;
-    setLastEntryMs(nowMs);
-    setPositions((prev) => [localPosition, ...prev]);
-    playAlertTone('order');
 
     try {
-      await apiFetch('/api/ea/queue-order', {
+      const res = await apiFetch('/api/ea/gold-daemon/order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          action,
-          symbol: strategyParams.goldSymbol || 'XAUUSD',
-          volume: lot,
-          openPrice: levels.entryPrice,
+          type: action,
+          lots: lot,
           sl: levels.sl,
           tp: levels.tp,
-          magic: strategyParams.magicNumber,
-          ticket: newTicket,
         }),
       });
-      addLog(
-        `[TRADE OPENED] ${action} ${lot.toFixed(2)} ${strategyParams.goldSymbol} @ $${levels.entryPrice.toFixed(
-          3
-        )} (Ticket #${newTicket}) · SL $${levels.sl.toFixed(3)} · TP $${levels.tp.toFixed(3)}`,
-        'trade'
-      );
+
+      if (res.status === 401) {
+        addLog('[AUTH REQUIRED] Sign in to execute orders via the 24/7 server engine or connected broker.', 'alert');
+        return;
+      }
+
+      const data = await res.json();
+      if (res.ok && data.success) {
+        const nowMs = Date.now();
+        lastEntryMsRef.current = nowMs;
+        setLastEntryMs(nowMs);
+        if (data.snapshot) applyDaemonSnapshot(data.snapshot);
+        playAlertTone('order');
+        if (!broker) {
+          setBroker({
+            brokerName: data.snapshot?.brokerEnvironment || '24/7 Server Paper Vault',
+            server: 'Node Autonomous Daemon',
+            loginId: 'SERVER-VAULT',
+            accountType: 'DEMO',
+            currency: 'USD',
+            balance: Number(data.snapshot?.balance) || 10000,
+            equity: Number(data.snapshot?.equity) || 10000,
+            margin: 0,
+            freeMargin: Number(data.snapshot?.equity) || 10000,
+            marginLevel: 0,
+            connectedAt: new Date().toLocaleTimeString(),
+            pingMs: 4,
+            bridge: data.snapshot?.activeBridge || 'paper',
+          });
+        }
+      } else {
+        addLog(`[ORDER REJECTED] ${data?.error || 'Broker rejected order.'}`, 'alert');
+      }
     } catch (err: any) {
-      addLog(`[TRADE OPENED] Active in terminal (Ticket #${newTicket}) · Sync note: ${err.message}`, 'info');
+      addLog(`[EXECUTION ERROR] ${err.message || 'Network failure'}`, 'alert');
     } finally {
       setIsDispatchingOrder(false);
     }
   };
 
-  // Close single position
-  const handleClosePosition = (ticket: number) => {
+  // Close single position (routed through 24/7 server daemon / live broker bridge)
+  const handleClosePosition = async (ticket: number) => {
     const target = positions.find((p) => p.ticket === ticket);
     if (!target) return;
+
+    const serverOwned =
+      daemonStateRef.current.activeBridge !== 'paper' ||
+      daemonStateRef.current.serverRunning ||
+      brokerRef.current?.bridge === 'paper';
+
+    if (serverOwned) {
+      try {
+        const res = await apiFetch('/api/ea/gold-daemon/close', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ticket, reason: 'MANUAL_CLOSE' }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.snapshot) applyDaemonSnapshot(data.snapshot);
+          playAlertTone((data?.netPnl ?? 0) >= 0 ? 'profit' : 'order');
+          return;
+        }
+      } catch {
+        // fallback below
+      }
+    }
 
     apiFetch('/api/ea/queue-order', {
       method: 'POST',
@@ -1217,156 +1502,126 @@ export const GoldScalperView: React.FC = () => {
     );
   };
 
-  // Real Broker Connect Handshake
+  // Real Broker / Bridge Activation Handshake (zero raw password/key forms in browser)
   const handleConnectBroker = async (e: React.FormEvent) => {
     e.preventDefault();
     setConnectError(null);
     setIsConnecting(true);
 
     try {
-      if (connectForm.connectMethod === 'DERIV') {
-        const token = connectForm.derivToken.trim();
-        const login = connectForm.loginId.trim();
-        const inputBalance = Number(connectForm.realBalance) || 1000;
-        const cur = connectForm.currency || 'USD';
-
-        if (!token && !login) {
-          setConnectError('Please enter your Deriv API Token or Deriv Account ID.');
-          setIsConnecting(false);
-          return;
-        }
-
-        const res = await apiFetch('/api/ea/deriv/verify', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ token, loginId: login, balance: inputBalance, currency: cur }),
-        });
+      if (connectMethod === 'oanda' || connectMethod === 'metaapi') {
+        const res = await apiFetch('/api/broker/status');
         const data = await res.json();
-        if (res.ok && data.success && data.broker) {
-          const b = data.broker;
-          const newAcc: BrokerAccount = {
-            brokerName: b.brokerName,
-            server: b.server,
-            loginId: b.loginId,
-            accountType: b.accountType,
-            currency: b.currency || cur,
-            balance: b.balance,
-            equity: b.equity,
-            margin: 0,
-            freeMargin: b.balance,
-            marginLevel: 0,
-            connectedAt: new Date().toLocaleTimeString(),
-            pingMs: b.pingMs || 12,
-          };
-          setBroker(newAcc);
+        await refreshDaemonStatus();
+
+        if (!res.ok) {
+          setConnectError(data?.error || 'Sign in required to inspect live broker bridge status.');
           setIsConnecting(false);
-          setIsConnectModalOpen(false);
-          playAlertTone('profit');
-          addLog(
-            `[BROKER] Connected to ${newAcc.brokerName} (${newAcc.server}) · Account #${newAcc.loginId} · Balance: $${newAcc.balance.toFixed(2)}`,
-            'profit'
-          );
           return;
         }
-        setConnectError(data.error || 'Failed to authenticate Deriv account.');
+
+        const isConfigured = connectMethod === 'oanda' ? data.oandaConfigured : data.metaApiConfigured;
+        if (!isConfigured) {
+          setConnectError(
+            connectMethod === 'oanda'
+              ? 'OANDA Server Secrets not detected. Add OANDA_API_KEY, OANDA_ACCOUNT_ID, and OANDA_ENV in your server secrets, then click Verify.'
+              : 'MetaApi Cloud Secrets not detected. Add METAAPI_TOKEN and METAAPI_ACCOUNT_ID in your server secrets, then click Verify.'
+          );
+          setIsConnecting(false);
+          return;
+        }
+
+        if (data.errorDetail) {
+          setConnectError(data.errorDetail);
+          setIsConnecting(false);
+          return;
+        }
+
+        const summary = data.accountSummary;
+        const newAcc: BrokerAccount = {
+          brokerName:
+            connectMethod === 'oanda'
+              ? `OANDA v20 (${String(data.oandaEnv || 'practice').toUpperCase()})`
+              : String(summary?.environment || 'MetaApi Cloud MT5'),
+          server: connectMethod === 'oanda' ? 'OANDA v20 REST + Stream' : 'MetaApi Cloud Gateway',
+          loginId: summary?.maskedAccount || (connectMethod === 'oanda' ? 'OANDA-API' : 'METAAPI-MT5'),
+          accountType: connectMethod === 'oanda' && data.oandaEnv === 'practice' ? 'DEMO' : 'LIVE',
+          currency: (summary?.currency || 'USD') as 'USD' | 'EUR' | 'GBP' | 'KES',
+          balance: Number(summary?.balance) || 0,
+          equity: Number(summary?.equity || summary?.balance) || 0,
+          margin: Number(summary?.marginUsed) || 0,
+          freeMargin: Number(summary?.equity || summary?.balance) || 0,
+          marginLevel: 0,
+          connectedAt: new Date().toLocaleTimeString(),
+          pingMs: connectMethod === 'oanda' ? 18 : 28,
+          bridge: connectMethod,
+        };
+        setBroker(newAcc);
         setIsConnecting(false);
+        setIsConnectModalOpen(false);
+        playAlertTone('profit');
+        addLog(`[BRIDGE LIVE] Verified ${newAcc.brokerName} (${newAcc.loginId}) · Equity: $${newAcc.equity.toFixed(2)}`, 'profit');
         return;
       }
 
-      if (connectForm.connectMethod === 'BRIDGE') {
-        const cleanLogin = connectForm.loginId.trim() || 'MT5-Terminal';
-        const bal = Number(connectForm.realBalance) || 5000;
+      if (connectMethod === 'mt5_ea') {
+        const cleanLogin = mt5LoginInput.trim() || 'MT5-Desktop';
+        const bal = Math.max(10, Number(mt5BalInput) || 5000);
         const bridgeAccount: BrokerAccount = {
-          brokerName: 'MetaTrader 5 Terminal Bridge',
-          server: 'Local WebRequest (Active)',
+          brokerName: 'Desktop MetaTrader 5 EA',
+          server: daemonState.mt5DesktopActive ? 'WebRequest Heartbeat LIVE' : 'WebRequest Ready (Attach .mq5)',
           loginId: cleanLogin,
           accountType: 'LIVE',
-          currency: connectForm.currency || 'USD',
+          currency: 'USD',
           balance: bal,
           equity: bal,
           margin: 0,
           freeMargin: bal,
           marginLevel: 0,
           connectedAt: new Date().toLocaleTimeString(),
-          pingMs: 2,
+          pingMs: 3,
+          bridge: 'mt5_ea',
         };
-
-        await apiFetch('/api/ea/broker/connect', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            brokerName: 'MetaTrader 5 Terminal Bridge',
-            server: 'Local WebRequest',
-            loginId: cleanLogin,
-            password: 'terminal-bridge-sync',
-            accountType: 'LIVE',
-            realBalance: bal,
-            realCurrency: connectForm.currency || 'USD',
-          }),
-        }).catch(() => {});
-
         setBroker(bridgeAccount);
         setIsConnecting(false);
         setIsConnectModalOpen(false);
         playAlertTone('profit');
-        addLog(`[BRIDGE] MT5 Terminal Bridge registered for Account #${cleanLogin} · Balance: $${bal.toFixed(2)}`, 'profit');
+        addLog(`[MT5 BRIDGE] Desktop MT5 WebRequest Bridge armed (#${cleanLogin}). Attach Gold_Scalper_EA_MT5.mq5 in MetaTrader 5.`, 'profit');
         return;
       }
 
-      const cleanLogin = connectForm.loginId.trim();
-      const cleanPass = connectForm.password.trim();
-      if (!cleanLogin || !cleanPass) {
-        setConnectError('Please enter both your MT5 Account Login Number and password.');
-        setIsConnecting(false);
-        return;
-      }
-
-      const res = await apiFetch('/api/ea/broker/connect', {
+      // 24/7 Server Paper Vault
+      const startBal = Math.max(50, Math.min(1000000, Number(paperVaultBalance) || 10000));
+      const snapRes = await apiFetch('/api/ea/gold-daemon/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          brokerName: connectForm.brokerName,
-          server: connectForm.server,
-          loginId: cleanLogin,
-          password: cleanPass,
-          accountType: connectForm.accountType,
-          realBalance: Number(connectForm.realBalance) || 0,
-          realCurrency: connectForm.currency,
-        }),
+        body: JSON.stringify({ params: strategyParams }),
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        setConnectError(data.error || 'Connection failed: Unable to verify MT5 account on broker gateway.');
-        setIsConnecting(false);
-        return;
-      }
+      const snapData = snapRes.ok ? await snapRes.json() : null;
+      if (snapData) applyDaemonSnapshot(snapData);
 
-      const brokerData = data.broker;
-      const newAccount: BrokerAccount = {
-        brokerName: brokerData.brokerName,
-        server: brokerData.server,
-        loginId: brokerData.loginId,
-        accountType: brokerData.accountType,
-        currency: brokerData.currency || 'USD',
-        balance: brokerData.balance,
-        equity: brokerData.equity,
+      const vaultAccount: BrokerAccount = {
+        brokerName: '24/7 Server Paper Vault',
+        server: 'Node Autonomous Engine',
+        loginId: 'SERVER-VAULT',
+        accountType: 'DEMO',
+        currency: 'USD',
+        balance: typeof snapData?.balance === 'number' ? snapData.balance : startBal,
+        equity: typeof snapData?.equity === 'number' ? snapData.equity : startBal,
         margin: 0,
-        freeMargin: brokerData.balance,
+        freeMargin: typeof snapData?.equity === 'number' ? snapData.equity : startBal,
         marginLevel: 0,
         connectedAt: new Date().toLocaleTimeString(),
-        pingMs: brokerData.pingMs || 12,
+        pingMs: 2,
+        bridge: snapRes.ok ? 'paper' : undefined,
       };
-
-      setBroker(newAccount);
+      setBroker(vaultAccount);
       setIsConnecting(false);
       setIsConnectModalOpen(false);
       playAlertTone('profit');
-      addLog(
-        `[BROKER] Connected to ${newAccount.brokerName} (${newAccount.server}) · Login #${newAccount.loginId} · Balance: $${newAccount.balance.toFixed(2)}`,
-        'profit'
-      );
+      addLog(`[SERVER VAULT] Activated 24/7 Server Paper execution with realistic commission & slippage ($${vaultAccount.balance.toFixed(2)}).`, 'profit');
     } catch (err: any) {
-      setConnectError(`Connection failed: ${err.message || 'Network error'}`);
+      setConnectError(`Verification failed: ${err.message || 'Network error'}`);
       setIsConnecting(false);
     }
   };
@@ -1375,12 +1630,8 @@ export const GoldScalperView: React.FC = () => {
     if (!broker) return;
     setIsSyncingBalance(true);
     try {
-      await apiFetch('/api/ea/broker/sync', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ server: broker.server, loginId: broker.loginId }),
-      });
-      addLog(`[SYNC] Broker balance verified: $${broker.balance.toFixed(2)} ${broker.currency} (${broker.pingMs}ms)`, 'info');
+      await refreshDaemonStatus();
+      addLog(`[SYNC] Broker & 24/7 Daemon state synced ($${broker.equity.toFixed(2)} ${broker.currency} · ${daemonState.activeBridge.toUpperCase()}).`, 'info');
     } catch {
       // silent
     } finally {
@@ -1389,43 +1640,83 @@ export const GoldScalperView: React.FC = () => {
   };
 
   const handleDisconnectBroker = async () => {
-    await apiFetch('/api/ea/broker/disconnect', { method: 'POST' }).catch(() => {});
+    manualControlTimestampRef.current = Date.now();
+    await apiFetch('/api/ea/gold-daemon/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'STOP' }),
+    }).catch(() => {});
+    sessionGoldBotRunning = false;
+    setIsBotRunning(false);
     setBroker(null);
     localStorage.removeItem('njia_gold_scalper_broker');
-    addLog('[BROKER] Broker account disconnected.', 'alert');
+    addLog('[BROKER] Execution bridge disconnected and daemon disarmed.', 'alert');
   };
 
-  const toggleBotRunning = () => {
+  const toggleBotRunning = async () => {
+    manualControlTimestampRef.current = Date.now();
     if (isBotRunning) {
       sessionGoldBotRunning = false;
+      isBotRunningRef.current = false;
       setIsBotRunning(false);
-      apiFetch('/api/ea/control', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'STOP' }),
-      }).catch(() => {});
-      addLog('[CONTROL] Gold Scalper EA paused. No new automated orders will be placed.', 'alert');
+      try {
+        const res = await apiFetch('/api/ea/gold-daemon/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'STOP' }),
+        });
+        if (res.ok) {
+          const snap = await res.json();
+          applyDaemonSnapshot(snap);
+        }
+      } catch {
+        // ignore
+      }
+      addLog('[CONTROL] Gold Scalper EA paused on both terminal and 24/7 server daemon.', 'alert');
     } else {
       if (dailyLossTripped) {
         addLog('[PROP GUARD] Reset the Daily Drawdown Guard before re-arming the bot.', 'alert');
         return;
       }
-      if (!broker) {
-        addLog('[BROKER REQUIRED] Connect a Broker, Deriv API, or MT5 Bridge account first so the bot can place trades.', 'alert');
+      if (!broker && !daemonState.oandaConfigured && !daemonState.metaApiConfigured && !daemonState.mt5DesktopActive) {
+        addLog('[BRIDGE REQUIRED] Choose a live broker bridge (OANDA / MetaApi / Desktop MT5) or 24/7 Server Paper Vault.', 'alert');
         setConnectError(null);
         setIsConnectModalOpen(true);
         return;
       }
+
       sessionGoldBotRunning = true;
       isBotRunningRef.current = true;
       setIsBotRunning(true);
-      apiFetch('/api/ea/control', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'START' }),
-      }).catch(() => {});
       playAlertTone('start');
-      addLog(`[CONTROL] Gold Scalper EA ARMED on ${strategyParams.goldSymbol} (${TV_TO_HISTORY_TF[tvInterval] || '1m'}) · Running instant cycle check...`, 'trade');
+
+      try {
+        const res = await apiFetch('/api/ea/gold-daemon/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'START', params: strategyParams }),
+        });
+        if (res.status === 401) {
+          addLog('[AUTH NOTE] Local offline mode armed — sign in anytime to sync 24/7 background server execution.', 'info');
+          setTimeout(() => {
+            lastAutoScanMsRef.current = Date.now();
+            evaluateBarCloseSignal(true);
+          }, 60);
+          return;
+        }
+        if (res.ok) {
+          const snap = await res.json();
+          applyDaemonSnapshot(snap);
+          addLog(
+            `[24/7 SERVER ARMED] Autonomous Gold Daemon active on ${strategyParams.goldSymbol} (${String(snap.activeBridge || daemonState.activeBridge).toUpperCase()}) · Runs even if browser closes.`,
+            'trade'
+          );
+          return;
+        }
+      } catch {
+        // fallback if local
+      }
+
       setTimeout(() => {
         lastAutoScanMsRef.current = Date.now();
         evaluateBarCloseSignal(true);
@@ -1458,13 +1749,13 @@ export const GoldScalperView: React.FC = () => {
   const generatedMql5Code = useMemo(() => {
     const activeMqlTf = TV_TO_MQL5_TF[tvInterval] || 'PERIOD_M1';
     return `//+------------------------------------------------------------------+
-//| GOLD SCALPER EA - MT5 (Pro Cycle HFT Edition v4.40)              |
+//| GOLD SCALPER EA - MT5 (Pro Cycle HFT Edition v4.50 Two-Way)      |
 //| Dedicated XAU/USD Cycle-Basket Scalping EA                       |
 //| EMA ${strategyParams.fastEMA}/${strategyParams.slowEMA} + M5 HTF + ADX(${strategyParams.minAdxTrend}) + Anti-Chase(${strategyParams.maxEmaExtensionATR.toFixed(1)}x) + ATR(${strategyParams.atrPeriod})     |
-//| +0.01 Profit-Step + Lot-Scaled Basket Trail + Trend-Flip Escape  |
+//| +0.01 Profit-Step + Lot-Scaled Basket Trail + Full 2-Way Bridge  |
 //+------------------------------------------------------------------+
 #property strict
-#property version "4.40"
+#property version "4.50"
 
 #include <Trade/Trade.mqh>
 CTrade trade;
@@ -1494,7 +1785,7 @@ input int             InpMaxEntriesPerSignal      = ${strategyParams.maxEntriesP
 input bool            InpLondonNyKillzoneOnly     = ${strategyParams.sessionMode === 'LONDON_NY_KILLZONE'};
 input bool            InpAllowTrendContinuation   = ${strategyParams.entryMode === 'TREND_OR_CROSSOVER'};
 input int             InpMaxSpreadPoints          = ${strategyParams.maxSpreadPoints};
-input int             InpSlippagePoints           = 30;
+input int             InpSlippagePoints           = ${strategyParams.slippagePoints};
 input double          InpMinAdxTrend              = ${strategyParams.minAdxTrend.toFixed(1)};
 input double          InpMaxEmaExtensionATR       = ${strategyParams.maxEmaExtensionATR.toFixed(1)};
 input bool            InpRequireHtfTrend          = ${strategyParams.requireHtfTrend};
@@ -1525,11 +1816,12 @@ input bool            InpCloseOnHtfFlip           = ${strategyParams.closeOnHtfF
 input double          InpBasketProfitPercent      = ${strategyParams.basketProfitPercent.toFixed(1)};
 input bool            InpRequireAllTradesProfitable = ${strategyParams.requireAllTradesProfitable};
 
-// Web Dashboard Two-Way Live Bridge
+// Web Dashboard Full Two-Way Live Bridge
 input bool            InpEnableWebBridge          = true;
 input string          InpBridgeUrl                = "${
       typeof window !== 'undefined' ? window.location.origin : 'https://localhost:3000'
     }/api/ea/webrequest";
+input string          InpBridgeSecret             = "";
 
 //====================================================================
 // GLOBAL VARIABLES
@@ -1880,6 +2172,23 @@ void CloseAllGoldPositions()
    }
 }
 
+double ExtractJsonNumber(string json, string key, double fallback)
+{
+   string needle = "\\"" + key + "\\":";
+   int pos = StringFind(json, needle);
+   if(pos < 0) return fallback;
+   int start = pos + StringLen(needle);
+   int len = StringLen(json);
+   string numStr = "";
+   for(int i = start; i < len; i++)
+   {
+      ushort ch = StringGetCharacter(json, i);
+      if((ch >= '0' && ch <= '9') || ch == '.' || ch == '-') numStr += ShortToString(ch);
+      else if(StringLen(numStr) > 0) break;
+   }
+   return (StringLen(numStr) > 0) ? StringToDouble(numStr) : fallback;
+}
+
 void SyncWithWebBridge()
 {
    if(StringLen(InpBridgeUrl) == 0) return;
@@ -1908,13 +2217,33 @@ void SyncWithWebBridge()
       }
    }
    payload += "]}";
+   string headers = "Content-Type: application/json\\r\\n";
+   if(StringLen(InpBridgeSecret) > 0) headers += "X-EA-Bridge-Secret: " + InpBridgeSecret + "\\r\\n";
    char postData[]; StringToCharArray(payload, postData, 0, WHOLE_ARRAY, CP_UTF8);
    ArrayResize(postData, ArraySize(postData) - 1);
    char resData[]; string resHeaders;
-   if(WebRequest("POST", InpBridgeUrl, "Content-Type: application/json\\r\\n", 2000, postData, resData, resHeaders) == 200)
+   if(WebRequest("POST", InpBridgeUrl, headers, 2000, postData, resData, resHeaders) == 200)
    {
       string resp = CharArrayToString(resData, 0, WHOLE_ARRAY, CP_UTF8);
       if(StringFind(resp, "\\"action\\":\\"CLOSE_ALL\\"") >= 0) CloseAllGoldPositions();
+      else if(StringFind(resp, "\\"action\\":\\"CLOSE\\"") >= 0)
+      {
+         ulong targetTk = (ulong)ExtractJsonNumber(resp, "ticket", 0);
+         if(targetTk > 0) trade.PositionClose(targetTk);
+      }
+      else if(StringFind(resp, "\\"action\\":\\"BUY\\"") >= 0 || StringFind(resp, "\\"action\\":\\"SELL\\"") >= 0)
+      {
+         bool isBuyCmd = StringFind(resp, "\\"action\\":\\"BUY\\"") >= 0;
+         double vol = MathMax(SymbolInfoDouble(goldSymbol, SYMBOL_VOLUME_MIN), ExtractJsonNumber(resp, "volume", InpBaseLotSize));
+         double sl  = NormalizeDouble(ExtractJsonNumber(resp, "sl", 0), digits);
+         double tp  = NormalizeDouble(ExtractJsonNumber(resp, "tp", 0), digits);
+         MqlTick t;
+         if(SymbolInfoTick(goldSymbol, t))
+         {
+            if(isBuyCmd) trade.Buy(vol, goldSymbol, t.ask, sl, tp, "Web Bridge BUY");
+            else trade.Sell(vol, goldSymbol, t.bid, sl, tp, "Web Bridge SELL");
+         }
+      }
    }
 }
 `;
@@ -2121,7 +2450,10 @@ void SyncWithWebBridge()
                 }`}
               />
               <div>
-                <div className="text-[9px] uppercase tracking-[0.14em] text-slate-400">BOT STATUS</div>
+                <div className="text-[9px] uppercase tracking-[0.14em] text-slate-400">
+                  BOT STATUS · {daemonState.activeBridge.toUpperCase()}
+                  {daemonState.serverRunning && daemonState.ticksProcessed > 0 ? ` (${daemonState.ticksProcessed}t)` : ''}
+                </div>
                 <div
                   className={`font-bold leading-tight ${
                     !goldMarketSession.isOpen
@@ -2145,7 +2477,14 @@ void SyncWithWebBridge()
               {dailyLossTripped && (
                 <button
                   type="button"
-                  onClick={() => setDailyLossTripped(false)}
+                  onClick={() => {
+                    setDailyLossTripped(false);
+                    apiFetch('/api/ea/gold-daemon/config', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ action: 'RESET_BREAKER' }),
+                    }).catch(() => {});
+                  }}
                   className="ml-1 px-2 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-rose-200 text-[10px] font-bold hover:bg-rose-500/30 cursor-pointer"
                 >
                   Reset
@@ -2714,6 +3053,40 @@ void SyncWithWebBridge()
                 className="w-full px-2.5 py-1.5 rounded-lg bg-[#041022] border border-cyan-500/25 text-white font-mono"
               />
             </div>
+            <div>
+              <label className="block text-slate-400 font-medium mb-1">Commission ($/lot)</label>
+              <input
+                type="number"
+                step="0.5"
+                min={0}
+                max={30}
+                value={strategyParams.commissionPerLotDollars}
+                onChange={(e) =>
+                  setStrategyParams({
+                    ...strategyParams,
+                    commissionPerLotDollars: Math.max(0, Number(e.target.value)),
+                  })
+                }
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#041022] border border-cyan-500/25 text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 font-medium mb-1">Slippage (pts)</label>
+              <input
+                type="number"
+                step="2"
+                min={0}
+                max={100}
+                value={strategyParams.slippagePoints ?? 12}
+                onChange={(e) =>
+                  setStrategyParams({
+                    ...strategyParams,
+                    slippagePoints: Math.max(0, Number(e.target.value)),
+                  })
+                }
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#041022] border border-cyan-500/25 text-white font-mono"
+              />
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-1 text-xs text-slate-300">
@@ -2948,9 +3321,18 @@ void SyncWithWebBridge()
                     ok: !newsGuard.isHazardWindow,
                   },
                   {
-                    name: 'Broker / MT5 Link',
-                    status: broker ? `${broker.pingMs}ms Live` : 'Disconnected',
-                    ok: Boolean(broker),
+                    name: 'Execution Bridge',
+                    status:
+                      daemonState.activeBridge === 'oanda'
+                        ? `OANDA ${daemonState.oandaEnv.toUpperCase()}`
+                        : daemonState.activeBridge === 'metaapi'
+                        ? 'MetaApi MT5'
+                        : daemonState.mt5DesktopActive
+                        ? 'MT5 EA Live'
+                        : broker
+                        ? `${broker.pingMs}ms Paper Vault`
+                        : 'Disconnected',
+                    ok: Boolean(broker) || daemonState.activeBridge !== 'paper' || daemonState.serverRunning,
                   },
                 ].map((mod) => (
                   <div key={mod.name} className="flex items-center justify-between py-0.5">
@@ -3020,6 +3402,11 @@ void SyncWithWebBridge()
                       onClick={() => {
                         setBreakerUntilMs(0);
                         setBreakerAckTradeId(closedTrades[0]?.id || null);
+                        apiFetch('/api/ea/gold-daemon/config', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ action: 'RESET_BREAKER' }),
+                        }).catch(() => {});
                       }}
                       className="px-2 py-1 rounded bg-amber-500 text-[#020a18] text-[10px] font-bold cursor-pointer"
                     >
@@ -3553,7 +3940,11 @@ void SyncWithWebBridge()
                         <strong>{backtestResult.winRate.toFixed(1)}%</strong> · Net{' '}
                         <strong className={backtestResult.netProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
                           {backtestResult.netProfit >= 0 ? `+$${backtestResult.netProfit.toFixed(2)}` : `-$${Math.abs(backtestResult.netProfit).toFixed(2)}`}
-                        </strong>
+                        </strong>{' '}
+                        <span className="text-[10px] text-slate-400">
+                          (-${backtestResult.totalCommissionDollars.toFixed(2)} comm · -$
+                          {(backtestResult.totalSlippageDollars ?? 0).toFixed(2)} slip)
+                        </span>
                       </span>
                       <button
                         type="button"
@@ -3563,7 +3954,7 @@ void SyncWithWebBridge()
                           setOptResult(res);
                           setStrategyParams(res.bestParams);
                           addLog(
-                            `[AUTO-TUNE] Tested ${res.testedCount} setups on ${liveBars.length} ${activeTfLabel} bars -> Best EMA ${res.bestParams.fastEMA}/${res.bestParams.slowEMA}, ADX ${res.bestParams.minAdxTrend}, BE ${res.bestParams.breakEvenTriggerR}R, Trail ${res.bestParams.trailingATR}x, Ext ${res.bestParams.maxEmaExtensionATR}x (PF ${res.bestResult.profitFactor.toFixed(2)}, Net $${res.bestResult.netProfit.toFixed(2)}).`,
+                            `[AUTO-TUNE] Tested ${res.testedCount} setups (70/30 Walk-Forward) on ${liveBars.length} ${activeTfLabel} bars -> Best EMA ${res.bestParams.fastEMA}/${res.bestParams.slowEMA}, ADX ${res.bestParams.minAdxTrend}, BE ${res.bestParams.breakEvenTriggerR}R, Trail ${res.bestParams.trailingATR}x (PF ${res.bestResult.profitFactor.toFixed(2)}, OOS PF ${res.walkForwardSummary.outOfSampleProfitFactor.toFixed(2)}, Net $${res.bestResult.netProfit.toFixed(2)}).`,
                             'profit'
                           );
                         }}
@@ -3577,7 +3968,11 @@ void SyncWithWebBridge()
                     {optResult && (
                       <div className="p-2 rounded bg-emerald-500/10 border border-emerald-500/30 text-[11px] text-emerald-200 font-mono">
                         Applied EMA {optResult.bestParams.fastEMA}/{optResult.bestParams.slowEMA} · ADX {optResult.bestParams.minAdxTrend} · PF{' '}
-                        {optResult.bestResult.profitFactor.toFixed(2)} ({optResult.testedCount} runs)
+                        {optResult.bestResult.profitFactor.toFixed(2)}
+                        {optResult.walkForwardSummary?.enabled
+                          ? ` · OOS 30%: PF ${optResult.walkForwardSummary.outOfSampleProfitFactor.toFixed(2)} (${optResult.walkForwardSummary.outOfSampleWinRate.toFixed(1)}% win)`
+                          : ''}{' '}
+                        ({optResult.testedCount} runs)
                       </div>
                     )}
                   </div>
@@ -3594,9 +3989,15 @@ void SyncWithWebBridge()
                 <span className="text-[11px] font-bold tracking-[0.16em] text-cyan-300 uppercase">
                   ACTIVE OPERATIONS
                 </span>
-                <span className="text-[10px] font-mono text-amber-300">
-                  {positions.length}/{strategyParams.maxEntriesPerSignal} TRADES
-                </span>
+                <div className="flex items-center gap-2 text-[10px] font-mono">
+                  <span className="text-cyan-400/80 uppercase">
+                    {daemonState.brokerEnvironment}
+                    {daemonState.serverRunning ? ` · ${daemonState.ticksProcessed}t` : ''}
+                  </span>
+                  <span className="text-amber-300">
+                    {positions.length}/{strategyParams.maxEntriesPerSignal} TRADES
+                  </span>
+                </div>
               </div>
 
               {/* Account Summary */}
@@ -4104,17 +4505,33 @@ void SyncWithWebBridge()
 
           {optResult && (
             <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/30 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="text-emerald-200">
-                <strong className="text-emerald-300">Auto-Tuned & Applied ({optResult.testedCount} runs):</strong>{' '}
-                EMA {optResult.bestParams.fastEMA}/{optResult.bestParams.slowEMA} · ADX {optResult.bestParams.minAdxTrend} · BE{' '}
-                {optResult.bestParams.breakEvenTriggerR}R · Trail {optResult.bestParams.trailingATR}x · Max Stretch{' '}
-                {optResult.bestParams.maxEmaExtensionATR}x —{' '}
-                <span className="font-mono text-white font-semibold">
-                  PF {optResult.bestResult.profitFactor.toFixed(2)} · Win {optResult.bestResult.winRate.toFixed(1)}% · Net{' '}
-                  {optResult.bestResult.netProfit >= 0
-                    ? `+$${optResult.bestResult.netProfit.toFixed(2)}`
-                    : `-$${Math.abs(optResult.bestResult.netProfit).toFixed(2)}`}
-                </span>
+              <div className="text-emerald-200 space-y-1">
+                <div>
+                  <strong className="text-emerald-300">Auto-Tuned & Applied ({optResult.testedCount} runs):</strong>{' '}
+                  EMA {optResult.bestParams.fastEMA}/{optResult.bestParams.slowEMA} · ADX {optResult.bestParams.minAdxTrend} · BE{' '}
+                  {optResult.bestParams.breakEvenTriggerR}R · Trail {optResult.bestParams.trailingATR}x · Max Stretch{' '}
+                  {optResult.bestParams.maxEmaExtensionATR}x —{' '}
+                  <span className="font-mono text-white font-semibold">
+                    PF {optResult.bestResult.profitFactor.toFixed(2)} · Win {optResult.bestResult.winRate.toFixed(1)}% · Net{' '}
+                    {optResult.bestResult.netProfit >= 0
+                      ? `+$${optResult.bestResult.netProfit.toFixed(2)}`
+                      : `-$${Math.abs(optResult.bestResult.netProfit).toFixed(2)}`}
+                  </span>
+                </div>
+                {optResult.walkForwardSummary?.enabled && (
+                  <div className="text-[11px] font-mono text-cyan-200/90">
+                    70/30 Walk-Forward Verification — In-Sample (70%, {optResult.walkForwardSummary.inSampleBars} bars):{' '}
+                    {optResult.walkForwardSummary.inSampleNetProfit >= 0
+                      ? `+$${optResult.walkForwardSummary.inSampleNetProfit.toFixed(2)}`
+                      : `-$${Math.abs(optResult.walkForwardSummary.inSampleNetProfit).toFixed(2)}`}{' '}
+                    | Out-of-Sample (30%, {optResult.walkForwardSummary.outOfSampleBars} bars):{' '}
+                    {optResult.walkForwardSummary.outOfSampleNetProfit >= 0
+                      ? `+$${optResult.walkForwardSummary.outOfSampleNetProfit.toFixed(2)}`
+                      : `-$${Math.abs(optResult.walkForwardSummary.outOfSampleNetProfit).toFixed(2)}`}{' '}
+                    · PF {optResult.walkForwardSummary.outOfSampleProfitFactor.toFixed(2)} · Win{' '}
+                    {optResult.walkForwardSummary.outOfSampleWinRate.toFixed(1)}%
+                  </div>
+                )}
               </div>
               <button type="button" onClick={() => setOptResult(null)} className="text-slate-400 hover:text-white cursor-pointer">
                 Dismiss
@@ -4129,7 +4546,8 @@ void SyncWithWebBridge()
                 {backtestResult.netProfit >= 0 ? `+$${backtestResult.netProfit.toFixed(2)}` : `-$${Math.abs(backtestResult.netProfit).toFixed(2)}`}
               </div>
               <div className="text-[10px] text-slate-500">
-                {backtestResult.netReturnPercent.toFixed(2)}% (-${backtestResult.totalCommissionDollars.toFixed(2)} comm)
+                {backtestResult.netReturnPercent.toFixed(2)}% (-${backtestResult.totalCommissionDollars.toFixed(2)} comm · -$
+                {(backtestResult.totalSlippageDollars ?? 0).toFixed(2)} slip)
               </div>
             </div>
             <div className="p-3">
@@ -4205,19 +4623,21 @@ void SyncWithWebBridge()
       )}
 
       {/* --------------------------------------------------------------------- */}
-      {/* MODAL 1: REAL BROKER CONNECT MODAL                                    */}
+      {/* MODAL 1: REAL BROKER & 24/7 BRIDGE CONNECT                            */}
       {/* --------------------------------------------------------------------- */}
       {isConnectModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md">
-          <div className="bg-[#0b1120] border border-slate-800 rounded-2xl w-full max-w-xl p-6 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto">
+          <div className="bg-[#0b1120] border border-cyan-500/30 rounded-2xl w-full max-w-xl p-6 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-3 border-b border-slate-800">
               <div className="flex items-center gap-2.5">
                 <div className="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
                   <Server className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-base font-bold text-white">Connect Real Broker Account</h3>
-                  <p className="text-xs text-slate-400">MT5 servers, Prop Firms, Deriv API, or Desktop Terminal Bridge</p>
+                  <h3 className="text-base font-bold text-white">Real Broker & 24/7 Daemon Bridge</h3>
+                  <p className="text-xs text-slate-400">
+                    Connect OANDA v20, MetaApi Cloud MT5, Desktop MT5 Two-Way EA, or 24/7 Server Vault
+                  </p>
                 </div>
               </div>
               <button
@@ -4239,12 +4659,13 @@ void SyncWithWebBridge()
               </div>
             )}
 
-            <div className="grid grid-cols-3 gap-2 bg-[#070b14] p-1.5 rounded-xl border border-slate-800">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 bg-[#070b14] p-1.5 rounded-xl border border-slate-800">
               {(
                 [
-                  { id: 'MT5', label: 'MT5 / Prop Firm', icon: Server },
-                  { id: 'DERIV', label: 'Deriv API', icon: Radio },
-                  { id: 'BRIDGE', label: 'MT5 Bridge', icon: ExternalLink },
+                  { id: 'oanda', label: 'OANDA v20', icon: Server },
+                  { id: 'metaapi', label: 'MetaApi MT5', icon: Radio },
+                  { id: 'mt5_ea', label: 'Desktop MT5', icon: ExternalLink },
+                  { id: 'paper', label: '24/7 Vault', icon: ShieldCheck },
                 ] as const
               ).map((m) => {
                 const Icon = m.icon;
@@ -4253,181 +4674,141 @@ void SyncWithWebBridge()
                     key={m.id}
                     type="button"
                     onClick={() => {
-                      setConnectForm((prev) => ({ ...prev, connectMethod: m.id }));
+                      setConnectMethod(m.id);
                       setConnectError(null);
                     }}
-                    className={`py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                      connectForm.connectMethod === m.id
+                    className={`py-2 px-2.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                      connectMethod === m.id
                         ? 'bg-amber-500 text-slate-950 font-bold'
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
-                    <Icon className="w-3.5 h-3.5" />
-                    {m.label}
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">{m.label}</span>
                   </button>
                 );
               })}
             </div>
 
             <form onSubmit={handleConnectBroker} className="space-y-4 text-xs">
-              {connectForm.connectMethod === 'MT5' && (
-                <>
-                  <div>
-                    <label className="block text-slate-400 font-medium mb-1.5">Broker / Prop Gateway</label>
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                      {BROKER_PRESETS.map((p) => (
-                        <button
-                          type="button"
-                          key={p.name}
-                          onClick={() =>
-                            setConnectForm((prev) => ({
-                              ...prev,
-                              brokerName: p.name,
-                              server: p.server,
-                              accountType: p.defaultType,
-                            }))
-                          }
-                          className={`p-2 rounded-lg border text-left transition-colors cursor-pointer ${
-                            connectForm.server === p.server
-                              ? 'bg-amber-500/10 border-amber-500/50 text-amber-300'
-                              : 'bg-[#070b14] border-slate-800 text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          <div className="font-semibold text-slate-200 truncate">{p.name}</div>
-                          <div className="text-[10px] text-slate-500 font-mono mt-0.5 truncate">{p.server}</div>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-slate-400 font-medium mb-1">MT5 Server Name</label>
-                    <input
-                      type="text"
-                      required
-                      value={connectForm.server}
-                      onChange={(e) => setConnectForm({ ...connectForm, server: e.target.value })}
-                      className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono outline-none"
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {connectMethod === 'oanda' && (
+                <div className="space-y-3">
+                  <div
+                    className={`p-3.5 rounded-xl border flex items-center justify-between ${
+                      daemonState.oandaConfigured
+                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                        : 'bg-[#070b14] border-slate-800 text-slate-300'
+                    }`}
+                  >
                     <div>
-                      <label className="block text-slate-400 font-medium mb-1">MT5 Login ID</label>
-                      <input
-                        type="text"
-                        required
-                        value={connectForm.loginId}
-                        onChange={(e) => setConnectForm({ ...connectForm, loginId: e.target.value })}
-                        placeholder="e.g. 5218903"
-                        className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-slate-400 font-medium mb-1">Password / Investor Key</label>
-                      <div className="relative">
-                        <input
-                          type={showPassword ? 'text' : 'password'}
-                          required
-                          value={connectForm.password}
-                          onChange={(e) => setConnectForm({ ...connectForm, password: e.target.value })}
-                          className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono outline-none pr-8"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setShowPassword(!showPassword)}
-                          className="absolute right-2.5 top-2.5 text-slate-500 hover:text-slate-300 cursor-pointer"
-                        >
-                          {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                        </button>
+                      <div className="font-bold">
+                        {daemonState.oandaConfigured
+                          ? `OANDA v20 Ready (${daemonState.oandaEnv.toUpperCase()})`
+                          : 'OANDA Server Secrets Not Configured'}
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-0.5">
+                        Direct REST execution + sub-second XAU_USD pricing stream managed securely on the server.
                       </div>
                     </div>
+                    <span
+                      className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold ${
+                        daemonState.oandaConfigured ? 'bg-emerald-500/20 text-emerald-300' : 'bg-slate-800 text-slate-400'
+                      }`}
+                    >
+                      {daemonState.oandaConfigured ? 'ONLINE' : 'PENDING'}
+                    </span>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    <div>
-                      <label className="block text-slate-400 font-medium mb-1">Category</label>
-                      <select
-                        value={connectForm.accountType}
-                        onChange={(e) => setConnectForm({ ...connectForm, accountType: e.target.value as any })}
-                        className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white outline-none"
-                      >
-                        <option value="LIVE">Live Real Money</option>
-                        <option value="PROP_FIRM">Prop Firm Challenge</option>
-                        <option value="DEMO">Broker Demo</option>
-                      </select>
+                  <div className="p-3.5 rounded-xl bg-[#070b14] border border-slate-800 space-y-2 text-slate-300">
+                    <div className="font-semibold text-amber-300">Server Environment Variables Required (Zero Browser Keys)</div>
+                    <div className="font-mono text-[11px] text-cyan-300 space-y-1 bg-black/60 p-2.5 rounded-lg border border-slate-800">
+                      <div>OANDA_API_KEY=&lt;your_oanda_personal_token&gt;</div>
+                      <div>OANDA_ACCOUNT_ID=&lt;e.g._101-004-1234567-001&gt;</div>
+                      <div>OANDA_ENV=practice | live</div>
                     </div>
-                    <div>
-                      <label className="block text-slate-400 font-medium mb-1">Currency</label>
-                      <select
-                        value={connectForm.currency}
-                        onChange={(e) => setConnectForm({ ...connectForm, currency: e.target.value as any })}
-                        className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white outline-none"
-                      >
-                        <option value="USD">USD ($)</option>
-                        <option value="EUR">EUR (€)</option>
-                        <option value="GBP">GBP (£)</option>
-                        <option value="KES">KES (KSh)</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-slate-400 font-medium mb-1">Account Balance</label>
-                      <input
-                        type="number"
-                        min="1"
-                        step="0.01"
-                        value={connectForm.realBalance}
-                        onChange={(e) => setConnectForm({ ...connectForm, realBalance: Number(e.target.value) })}
-                        className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono outline-none"
-                      />
-                    </div>
-                  </div>
-                </>
-              )}
-
-              {connectForm.connectMethod === 'DERIV' && (
-                <div className="space-y-4">
-                  <div>
-                    <label className="block text-slate-300 font-semibold mb-1">Deriv API Token</label>
-                    <input
-                      type="text"
-                      required
-                      value={connectForm.derivToken}
-                      onChange={(e) => setConnectForm({ ...connectForm, derivToken: e.target.value })}
-                      placeholder="Paste Deriv API token"
-                      className="w-full px-3 py-2.5 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono outline-none"
-                    />
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-slate-400 font-medium mb-1">Deriv Account ID (Optional)</label>
-                      <input
-                        type="text"
-                        value={connectForm.loginId}
-                        onChange={(e) => setConnectForm({ ...connectForm, loginId: e.target.value })}
-                        placeholder="e.g. CR1849203"
-                        className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-slate-400 font-medium mb-1">Balance ($)</label>
-                      <input
-                        type="number"
-                        min="1"
-                        step="0.01"
-                        value={connectForm.realBalance}
-                        onChange={(e) => setConnectForm({ ...connectForm, realBalance: Number(e.target.value) })}
-                        className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono outline-none"
-                      />
-                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      Set these variables in your server secrets, then click Verify below to bind live equity & 24/7 XAU/USD order routing.
+                    </p>
                   </div>
                 </div>
               )}
 
-              {connectForm.connectMethod === 'BRIDGE' && (
+              {connectMethod === 'metaapi' && (
                 <div className="space-y-3">
+                  <div
+                    className={`p-3.5 rounded-xl border flex items-center justify-between ${
+                      daemonState.metaApiConfigured
+                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                        : 'bg-[#070b14] border-slate-800 text-slate-300'
+                    }`}
+                  >
+                    <div>
+                      <div className="font-bold">
+                        {daemonState.metaApiConfigured ? 'MetaApi Cloud MT5 Ready' : 'MetaApi Server Secrets Not Configured'}
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-0.5">
+                        Supports Exness, IC Markets, FTMO, Deriv MT5, Pepperstone & Prop Firm MT5 servers via cloud API.
+                      </div>
+                    </div>
+                    <span
+                      className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold ${
+                        daemonState.metaApiConfigured ? 'bg-emerald-500/20 text-emerald-300' : 'bg-slate-800 text-slate-400'
+                      }`}
+                    >
+                      {daemonState.metaApiConfigured ? 'ONLINE' : 'PENDING'}
+                    </span>
+                  </div>
+
+                  <div className="p-3.5 rounded-xl bg-[#070b14] border border-slate-800 space-y-2 text-slate-300">
+                    <div className="font-semibold text-amber-300">Server Environment Variables Required (Zero Passwords in Browser)</div>
+                    <div className="font-mono text-[11px] text-cyan-300 space-y-1 bg-black/60 p-2.5 rounded-lg border border-slate-800">
+                      <div>METAAPI_TOKEN=&lt;your_metaapi_jwt_token&gt;</div>
+                      <div>METAAPI_ACCOUNT_ID=&lt;your_provisioned_mt5_account_id&gt;</div>
+                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      MT5 passwords stay encrypted inside MetaApi Cloud; only your server daemon communicates with MetaApi.
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {connectMethod === 'mt5_ea' && (
+                <div className="space-y-3">
+                  <div
+                    className={`p-3 rounded-xl border flex items-center justify-between ${
+                      daemonState.mt5DesktopActive
+                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                        : 'bg-[#070b14] border-slate-800 text-slate-300'
+                    }`}
+                  >
+                    <div>
+                      <div className="font-bold">
+                        {daemonState.mt5DesktopActive ? 'Desktop MT5 Heartbeat LIVE' : 'Waiting for MT5 WebRequest Heartbeat'}
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-0.5">
+                        Two-way bridge: executes BUY, SELL, CLOSE & CLOSE_ALL orders on your local MetaTrader 5 terminal.
+                      </div>
+                    </div>
+                    <span
+                      className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold ${
+                        daemonState.mt5DesktopActive ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'
+                      }`}
+                    >
+                      {daemonState.mt5DesktopActive ? 'SYNCED' : 'STANDBY'}
+                    </span>
+                  </div>
+
                   <div className="bg-[#070b14] p-3 rounded-xl border border-slate-800 space-y-2">
-                    <div className="text-slate-400 font-medium">WebRequest Endpoint URL:</div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-400 font-medium">WebRequest Endpoint URL:</span>
+                      <button
+                        type="button"
+                        onClick={handleDownloadCode}
+                        className="text-[11px] font-semibold text-amber-300 hover:underline flex items-center gap-1 cursor-pointer"
+                      >
+                        <Download className="w-3 h-3" /> Download .mq5 v4.50
+                      </button>
+                    </div>
                     <div className="flex items-center gap-2">
                       <input
                         type="text"
@@ -4446,7 +4827,7 @@ void SyncWithWebBridge()
                           navigator.clipboard.writeText(url);
                           addLog('[BRIDGE] WebRequest URL copied to clipboard.', 'info');
                         }}
-                        className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-medium cursor-pointer flex items-center gap-1"
+                        className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-medium cursor-pointer flex items-center gap-1 shrink-0"
                       >
                         <Copy className="w-3.5 h-3.5" /> Copy
                       </button>
@@ -4455,11 +4836,11 @@ void SyncWithWebBridge()
 
                   <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-slate-400 font-medium mb-1">MT5 Terminal Account #</label>
+                      <label className="block text-slate-400 font-medium mb-1">MT5 Account # (Label)</label>
                       <input
                         type="text"
-                        value={connectForm.loginId}
-                        onChange={(e) => setConnectForm({ ...connectForm, loginId: e.target.value })}
+                        value={mt5LoginInput}
+                        onChange={(e) => setMt5LoginInput(e.target.value)}
                         placeholder="e.g. 5218903"
                         className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono outline-none"
                       />
@@ -4468,11 +4849,37 @@ void SyncWithWebBridge()
                       <label className="block text-slate-400 font-medium mb-1">Terminal Balance ($)</label>
                       <input
                         type="number"
-                        value={connectForm.realBalance}
-                        onChange={(e) => setConnectForm({ ...connectForm, realBalance: Number(e.target.value) })}
+                        min={10}
+                        step="1"
+                        value={mt5BalInput}
+                        onChange={(e) => setMt5BalInput(Number(e.target.value))}
                         className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono outline-none"
                       />
                     </div>
+                  </div>
+                </div>
+              )}
+
+              {connectMethod === 'paper' && (
+                <div className="space-y-3">
+                  <div className="p-3.5 rounded-xl bg-[#070b14] border border-cyan-500/25 space-y-2 text-slate-300">
+                    <div className="font-bold text-cyan-300">24/7 Autonomous Server Paper Vault</div>
+                    <p className="text-[11px] text-slate-400 leading-relaxed">
+                      Runs continuously inside the Node server daemon even when your browser closes, simulating XAU/USD spread,
+                      ${strategyParams.commissionPerLotDollars.toFixed(2)}/lot commission, and {strategyParams.slippagePoints ?? 12}pt slippage against live market prices.
+                    </p>
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 font-medium mb-1">Starting Capital ($50 – $1,000,000)</label>
+                    <input
+                      type="number"
+                      min={50}
+                      max={1000000}
+                      step="100"
+                      value={paperVaultBalance}
+                      onChange={(e) => setPaperVaultBalance(Number(e.target.value))}
+                      className="w-full px-3 py-2.5 rounded-lg bg-[#070b14] border border-slate-800 text-white font-mono outline-none"
+                    />
                   </div>
                 </div>
               )}
@@ -4499,7 +4906,15 @@ void SyncWithWebBridge()
                       <span>Verifying...</span>
                     </>
                   ) : (
-                    <span>Connect Account</span>
+                    <span>
+                      {connectMethod === 'oanda'
+                        ? 'Verify & Activate OANDA v20'
+                        : connectMethod === 'metaapi'
+                        ? 'Verify & Activate MetaApi MT5'
+                        : connectMethod === 'mt5_ea'
+                        ? 'Link Desktop MT5 EA'
+                        : 'Activate 24/7 Server Vault'}
+                    </span>
                   )}
                 </button>
               </div>
@@ -4518,10 +4933,10 @@ void SyncWithWebBridge()
               <div>
                 <h3 className="text-base font-bold text-white flex items-center gap-2">
                   <Flame className="w-4 h-4 text-amber-400" />
-                  MQL5 Expert Advisor · Gold Scalper EA v4.20 Cycle HFT
+                  MQL5 Expert Advisor · Gold Scalper EA v4.50 Two-Way
                 </h3>
                 <p className="text-xs text-slate-400">
-                  Synchronized with your live Strategy Inputs, Break-Even, Trailing SL, Prop Cap & WebRequest Bridge.
+                  Synchronized with your live Strategy Inputs, Break-Even, Trailing SL, Prop Cap & Two-Way WebRequest Bridge.
                 </p>
               </div>
               <div className="flex items-center gap-2">
