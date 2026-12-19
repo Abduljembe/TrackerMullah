@@ -22,6 +22,7 @@ import {
   Compass,
   ArrowRightLeft,
   Flame,
+  Layers,
 } from 'lucide-react';
 import { useFinance } from '../../context/FinanceContext.tsx';
 import { MorningBriefingCard } from '../common/MorningBriefingCard.tsx';
@@ -376,6 +377,13 @@ export const DashboardView: React.FC = () => {
           >
             <Flame className="w-3.5 h-3.5 text-amber-400" />
             <span>Gold Scalper Bot</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('gold-options')}
+            className="flex-1 md:flex-none flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-500/30 text-cyan-300 font-semibold text-xs transition-colors"
+          >
+            <Layers className="w-3.5 h-3.5 text-cyan-400" />
+            <span>GC Options &amp; GEX</span>
           </button>
           <button
             onClick={() => setActiveTab('mpesa')}

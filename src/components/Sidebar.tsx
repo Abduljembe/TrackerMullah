@@ -30,6 +30,7 @@ import {
   Tv,
   Zap,
   Flame,
+  Activity,
   PanelLeftClose,
 } from 'lucide-react';
 import { useFinance } from '../context/FinanceContext.tsx';
@@ -94,6 +95,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const PRO_TRADING_TABS = new Set<TabType>([
     'gold-scalper',
+    'gold-options',
     'stocks',
     'forex-suite',
     'orderflow',
@@ -131,6 +133,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       items: [
         { id: 'stocks', label: 'Stocks & Forex Signals', icon: BarChart2 },
         { id: 'gold-scalper', label: 'Gold Scalper Bot (MT5)', icon: Flame },
+        { id: 'gold-options', label: 'GC Options & GEX', icon: Activity },
         { id: 'forex-suite', label: 'Forex Quant & Prop Firm Suite', icon: Zap },
         { id: 'orderflow', label: 'Order Flow & Liquidity', icon: Layers },
         { id: 'livetv', label: 'Live TV & World Monitor', icon: Tv },
@@ -149,6 +152,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const HEAVY_QUANT_TABS = new Set<TabType>([
     'gold-scalper',
+    'gold-options',
     'forex-suite',
     'orderflow',
   ]);

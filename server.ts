@@ -37,6 +37,7 @@ import {
   startServerDerivWebSocketStream,
 } from './server/services/derivFeedService.ts';
 import { GoldScalperServerDaemon } from './server/services/goldDaemonService.ts';
+import { getGoldOptionsContext } from './server/services/goldOptionsDataService.ts';
 import { buildGoldOrderLevels } from './src/utils/goldScalperEngine.ts';
 
 dotenv.config();
@@ -3589,6 +3590,36 @@ app.get('/api/gold/stream', async (req, res) => {
     clearInterval(pulseTimer);
     goldSseClients.delete(res);
   });
+});
+
+app.get('/api/gold/options-context', async (req, res) => {
+  try {
+    const rawMode = String(req.query.mode || 'WEEKLY').toUpperCase();
+    const mode: 'WEEKLY' | 'MONTHLY' = rawMode === 'MONTHLY' ? 'MONTHLY' : 'WEEKLY';
+    const rawExpiry = req.query.expiry !== undefined ? Number(req.query.expiry) : undefined;
+    const requestedExpiryUnix =
+      rawExpiry !== undefined && Number.isFinite(rawExpiry) && rawExpiry > 1_600_000_000 && rawExpiry < 2_500_000_000
+        ? Math.floor(rawExpiry)
+        : undefined;
+
+    const q = tvQuotesCache['OANDA:XAUUSD'] || tvQuotesCache['XAUUSD'] || tvQuotesCache['XAU/USD'];
+    const liveSpot =
+      q && typeof q.price === 'number' && q.price > 500
+        ? q.price
+        : ((await fetchLiveTradingViewQuotes())['OANDA:XAUUSD']?.price ?? null);
+
+    const payload = await getGoldOptionsContext({
+      xauSpotPrice: liveSpot,
+      requestedExpiryUnix,
+      mode,
+    });
+    return res.json(payload);
+  } catch {
+    return res.status(502).json({
+      success: false,
+      error: 'Unable to fetch COMEX GC / CBOE GVZ options context right now.',
+    });
+  }
 });
 
 app.get('/api/ea/gold-daemon/status', (_req, res) => {

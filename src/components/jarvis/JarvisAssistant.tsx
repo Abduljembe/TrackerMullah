@@ -130,6 +130,7 @@ const VALID_TABS = new Set<TabType>([
   'milestones',
   'forex-suite',
   'gold-scalper',
+  'gold-options',
 ]);
 
 const EXPENSE_CATEGORIES = new Set<ExpenseItem['category']>([
@@ -478,6 +479,7 @@ function parseSpokenFastCommand(
       [/^order\s*flow$/, 'orderflow', 'Order Flow'],
       [/^live\s*tv|tv$/, 'livetv', 'Live TV'],
       [/^gold\s*scalper|bot\s*studio|bots?|mt5(\s*ea)?|ea$/, 'gold-scalper', 'Gold Scalper Bot'],
+      [/^(gc\s*)?options(\s*(&|and)?\s*gex)?|gamma|gvz$/, 'gold-options', 'GC Options & GEX'],
       [/^forex(\s*suite)?$/, 'forex-suite', 'Forex Suite'],
     ];
     for (const [re, tab, label] of tabAliases) {

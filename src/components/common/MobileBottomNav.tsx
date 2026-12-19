@@ -49,7 +49,7 @@ export const MobileBottomNav: React.FC = () => {
         type="button"
         onClick={() => setActiveTab('stocks')}
         className={`flex flex-col items-center gap-0.5 px-3 py-1 rounded-xl text-[10px] font-medium cursor-pointer ${
-          activeTab === 'stocks' || activeTab === 'gold-scalper' || activeTab === 'forex-suite'
+          activeTab === 'stocks' || activeTab === 'gold-scalper' || activeTab === 'gold-options' || activeTab === 'forex-suite'
             ? 'text-[#0df2c9]'
             : 'text-slate-400 hover:text-slate-200'
         }`}

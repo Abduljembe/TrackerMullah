@@ -22,7 +22,8 @@ export type TabType =
   | 'cashflow'
   | 'milestones'
   | 'forex-suite'
-  | 'gold-scalper';
+  | 'gold-scalper'
+  | 'gold-options';
 
 export type CurrencyCode = 'KES' | 'USD' | 'EUR' | 'GBP' | 'TZS' | 'UGX';
 

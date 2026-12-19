@@ -41,6 +41,14 @@ import {
   type GoldOhlcBar,
   type GoldPosition,
 } from '../src/utils/goldScalperEngine.ts';
+import {
+  SAMPLE_BARCHART_GC_TABLE,
+  analyzeGoldOptionsChain,
+  computeBlackScholesGreeks,
+  generateGoldOptionsPineScript,
+  generateGoldOptionsPythonScript,
+  parseBarchartGoldTable,
+} from '../src/utils/goldOptionsEngine.ts';
 
 function buildTrendingCandles(direction: 'up' | 'down', startPrice = 1.1, count = 60): SignalCandleInput[] {
   const candles: SignalCandleInput[] = [];
@@ -1366,6 +1374,86 @@ test('goldScalperEngine supports lot-scaled commission-aware target, high-water 
   assert.ok(highSlip.totalSlippageDollars > 0);
   assert.ok(highSlip.netProfit < zeroSlip.netProfit);
 });
+
+test('goldOptionsEngine parses Barchart GC tables, subtracts basis, computes 25D skew, GVZ percentile, Gamma×OI levels, and exports scripts', () => {
+  // 1. Parse sample Barchart table
+  const parsed = parseBarchartGoldTable(SAMPLE_BARCHART_GC_TABLE, { gcPrice: 3675, daysToExpiry: 7 });
+  assert.equal(parsed.rows.length, 20);
+  assert.equal(parsed.warnings.length, 0);
+
+  // 2. Also handle suffix strike format ("4,300.00C") without header Greeks (Black-Scholes backfill)
+  const bsParsed = parseBarchartGoldTable(
+    'Strike\tIV\tOpen Int\n4,300.00C\t22.5%\t1500\n4,300.00P\t21.0%\t1200',
+    { gcPrice: 4300, daysToExpiry: 14 }
+  );
+  assert.equal(bsParsed.rows.length, 2);
+  assert.ok(bsParsed.rows[0].delta > 0.4 && bsParsed.rows[0].gamma > 0);
+  assert.ok(bsParsed.rows[1].delta < -0.4 && bsParsed.rows[1].theta < 0);
+
+  // 3. Full 5-check analysis with basis = +30 (GC 3680 vs XAUUSD 3650)
+  const gvzHistory = Array.from({ length: 100 }, (_, i) => ({
+    date: `2026-01-${String((i % 28) + 1).padStart(2, '0')}`,
+    value: 15 + i * 0.15, // range 15.0 to 29.85
+  }));
+  const analysis = analyzeGoldOptionsChain({
+    source: 'BARCHART_PASTE',
+    gcPrice: 3680,
+    xauSpotPrice: 3650,
+    rows: parsed.rows,
+    gvzCurrent: 28.5, // high percentile (>80%)
+    gvzYearHistory: gvzHistory,
+    expiryMode: 'WEEKLY',
+    expiryLabel: 'Weekly Test',
+    strikeWindowDollars: 50,
+    previousSnapshots: [
+      {
+        date: '2026-12-18',
+        savedAt: '2026-12-18T12:00:00Z',
+        gcPrice: 3675,
+        xauSpotPrice: 3645,
+        basis: 30,
+        gvz: 27.1,
+        gvzPercentile1Y: 82,
+        atmIv: 23.0,
+        atmGamma: 0.004,
+        atmVega: 1.2,
+        skew25Delta: 0.5,
+        topLevelsSpot: [3670, 3650, 3640],
+        verdict: 'NO_TRADE',
+        source: 'BARCHART_PASTE',
+      },
+    ],
+  });
+
+  assert.equal(analysis.basis, 30);
+  assert.equal(analysis.topLevels.length, 3);
+  // Every top level must satisfy spotStrike = gcStrike - 30
+  for (const lvl of analysis.topLevels) {
+    assert.equal(lvl.spotStrike, Number((lvl.gcStrike - 30).toFixed(2)));
+  }
+  // 25D Call (3710C 0.23Δ IV 25.50%) vs Put (3630P -0.24Δ IV 24.10%) => positive skew +1.40%
+  assert.equal(analysis.checks.skew.skewValue, 1.4);
+  assert.equal(analysis.checks.skew.bias, 'BULLISH');
+  assert.equal(analysis.checks.skew.changeVsYesterday, 0.9);
+  assert.equal(analysis.checks.iv.regime, 'HIGH');
+  assert.equal(analysis.checks.theta.isSaneNegative, true);
+  assert.ok(analysis.checks.delta.bestCall && analysis.checks.delta.bestCall.delta > 0.5);
+  assert.ok(analysis.checks.delta.bestPut && analysis.checks.delta.bestPut.delta < -0.5);
+
+  // 4. Black-Scholes call/put parity sanity
+  const cGreeks = computeBlackScholesGreeks({ spot: 3680, strike: 3680, timeYears: 7 / 365, ivDecimal: 0.24, type: 'CALL' });
+  const pGreeks = computeBlackScholesGreeks({ spot: 3680, strike: 3680, timeYears: 7 / 365, ivDecimal: 0.24, type: 'PUT' });
+  assert.ok(cGreeks.delta > 0.48 && cGreeks.delta < 0.56);
+  assert.ok(pGreeks.delta < -0.44 && pGreeks.delta > -0.52);
+  assert.ok(cGreeks.gamma > 0 && cGreeks.vega > 0 && cGreeks.theta < 0);
+
+  // 5. Exporters produce valid Pine Script v5 & Python 3 code with basis-adjusted levels
+  const pine = generateGoldOptionsPineScript(analysis);
+  const py = generateGoldOptionsPythonScript(analysis);
+  assert.ok(pine.includes('//@version=5') && pine.includes('gcBasis     = input.float(30.00'));
+  assert.ok(py.includes('def main():') && py.includes('GC_PRICE = 3680.00') && py.includes('XAUUSD_SPOT = 3650.00'));
+});
+
 
 
 

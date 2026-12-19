@@ -161,6 +161,7 @@ export const CommandPaletteModal: React.FC = () => {
       { id: 'tab-mpesa', label: 'M-Pesa SMS & PDF Statement Parser', category: 'Navigation', keywords: 'mpesa safaricom sms statement pdf', icon: Smartphone, run: () => go('mpesa') },
       { id: 'tab-stocks', label: 'Stocks & Forex Signals Radar', category: 'Navigation', keywords: 'markets tradingview radar signals gold forex crypto', icon: BarChart2, run: () => go('stocks') },
       { id: 'tab-gold-scalper', label: 'Gold Scalper Bot (MT5)', category: 'Navigation', keywords: 'gold scalper xauusd mt5 bot ea', icon: Flame, run: () => go('gold-scalper') },
+      { id: 'tab-gold-options', label: 'GC Options & Gamma×OI Desk', category: 'Navigation', keywords: 'gold gc comex options gex gamma skew gvz barchart basis xauusd', icon: Layers, run: () => go('gold-options') },
       { id: 'tab-forex-suite', label: 'Forex Quant & Prop Firm Suite', category: 'Navigation', keywords: 'prop firm guardian forex factory calendar', icon: Zap, run: () => go('forex-suite') },
       { id: 'tab-orderflow', label: 'Order Flow & Liquidity Radar', category: 'Navigation', keywords: 'order flow liquidity whale institutional', icon: Layers, run: () => go('orderflow') },
       { id: 'tab-livetv', label: 'Live TV, Bloomberg & World Monitor', category: 'Navigation', keywords: 'live tv bloomberg sky cnbc dw euronews radio', icon: Tv, run: () => go('livetv') },
