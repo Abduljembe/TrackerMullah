@@ -489,6 +489,8 @@ export async function fetchGldScaledOptionsProxy(input: {
   return payload;
 }
 
+const lastGoodContextByContract = new Map<string, GoldOptionsContextPayload>();
+
 export async function getGoldOptionsContext(input: {
   xauSpotPrice: number | null;
   contractSymbol?: string;
@@ -499,7 +501,7 @@ export async function getGoldOptionsContext(input: {
   const safeContract = sanitizeGcContractSymbol(input.contractSymbol);
   const availableContracts = getAvailableGcContracts();
 
-  const [basisSnap, gvzHistory] = await Promise.all([
+  const [basisResult, gvzResult] = await Promise.allSettled([
     fetchSimultaneousGcBasis({
       contractSymbol: safeContract,
       fallbackXauSpotPrice: input.xauSpotPrice,
@@ -508,18 +510,56 @@ export async function getGoldOptionsContext(input: {
     fetchCboeGvzYearHistory(),
   ]);
 
+  const prevCtx = lastGoodContextByContract.get(safeContract) || null;
+
+  const basisSnap: SimultaneousBasisSnapshot =
+    basisResult.status === 'fulfilled'
+      ? basisResult.value
+      : prevCtx
+      ? {
+          gcPrice: prevCtx.gcPrice,
+          gcSymbol: prevCtx.contractSymbol,
+          gcSource: prevCtx.gcSource,
+          xauPrice: prevCtx.xauSpotPrice,
+          xauSource: prevCtx.xauSource,
+          basis: prevCtx.basis,
+          basisQuality: 'STALE_CACHE',
+          capturedAt: prevCtx.basisCapturedAt,
+        }
+      : {
+          gcPrice: null,
+          gcSymbol: safeContract,
+          gcSource: 'Unavailable',
+          xauPrice: input.xauSpotPrice ?? null,
+          xauSource: input.xauSpotPrice ? 'Live Feed Cache' : 'Unavailable',
+          basis: null,
+          basisQuality: 'UNAVAILABLE',
+          capturedAt: new Date().toISOString(),
+        };
+
+  const gvzHistory: GoldGvzPoint[] =
+    gvzResult.status === 'fulfilled' && gvzResult.value.length > 0
+      ? gvzResult.value
+      : prevCtx?.gvzYearHistory || [];
+
   const gvzCurrent = gvzHistory.length > 0 ? gvzHistory[gvzHistory.length - 1].value : null;
 
-  const gldProxy =
-    basisSnap.gcPrice !== null
-      ? await fetchGldScaledOptionsProxy({
-          gcPrice: basisSnap.gcPrice,
-          requestedExpiryUnix: input.requestedExpiryUnix,
-          mode: input.mode,
-        })
-      : null;
+  let gldProxy: GoldGldChainPayload | null = null;
+  if (basisSnap.gcPrice !== null) {
+    try {
+      gldProxy = await fetchGldScaledOptionsProxy({
+        gcPrice: basisSnap.gcPrice,
+        requestedExpiryUnix: input.requestedExpiryUnix,
+        mode: input.mode,
+      });
+    } catch {
+      gldProxy = prevCtx?.gldProxy || null;
+    }
+  } else {
+    gldProxy = prevCtx?.gldProxy || null;
+  }
 
-  return {
+  const payload: GoldOptionsContextPayload = {
     success: Boolean(basisSnap.gcPrice || gvzCurrent || gldProxy),
     contractSymbol: basisSnap.gcSymbol,
     availableContracts,
@@ -537,4 +577,10 @@ export async function getGoldOptionsContext(input: {
       'GC and XAU/USD are fetched simultaneously to minimize basis drift. Greeks use Black-76 futures pricing. Paste or upload Barchart GC Options + Volatility & Greeks CSV for exact COMEX strikes.',
     updatedAt: new Date().toISOString(),
   };
+
+  if (payload.success) {
+    lastGoodContextByContract.set(safeContract, payload);
+  }
+
+  return payload;
 }

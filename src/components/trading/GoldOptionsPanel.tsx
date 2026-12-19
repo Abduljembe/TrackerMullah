@@ -237,11 +237,31 @@ export const GoldOptionsPanel: React.FC<GoldOptionsPanelProps> = ({
         const params = new URLSearchParams({ mode: targetMode, contract: targetContract });
         if (targetExpiry) params.set('expiry', String(targetExpiry));
         if (opts?.force) params.set('force', '1');
-        const resp = await fetch(`/api/gold/options-context?${params.toString()}`, {
-          cache: 'no-store',
-        });
+        const url = `/api/gold/options-context?${params.toString()}`;
+
+        let resp: Response | null = null;
+        let lastErr: Error | null = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const candidate = await fetch(url, { cache: 'no-store' });
+            if (candidate.ok || candidate.status < 500 || attempt === 1) {
+              resp = candidate;
+              break;
+            }
+            lastErr = new Error(`HTTP ${candidate.status}`);
+          } catch (e) {
+            lastErr = e instanceof Error ? e : new Error('Network error');
+            if (attempt === 1) break;
+          }
+          await new Promise((r) => setTimeout(r, 650));
+        }
+
+        if (!resp) {
+          throw lastErr || new Error('Network error');
+        }
         if (!resp.ok) {
-          throw new Error(`HTTP ${resp.status}`);
+          const errJson = (await resp.json().catch(() => null)) as { error?: string } | null;
+          throw new Error(errJson?.error ? `${errJson.error} (HTTP ${resp.status})` : `HTTP ${resp.status}`);
         }
         const data: RemoteOptionsContext = await resp.json();
         setRemoteCtx(data);

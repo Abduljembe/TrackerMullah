@@ -3594,20 +3594,28 @@ app.get('/api/gold/stream', async (req, res) => {
 
 app.get('/api/gold/options-context', async (req, res) => {
   try {
-    const rawMode = String(req.query.mode || 'WEEKLY').toUpperCase();
+    const firstParam = (val: unknown): string | undefined => {
+      if (typeof val === 'string') return val;
+      if (Array.isArray(val) && typeof val[0] === 'string') return val[0];
+      return undefined;
+    };
+
+    const rawMode = String(firstParam(req.query.mode) || 'WEEKLY').toUpperCase();
     const mode: 'WEEKLY' | 'MONTHLY' = rawMode === 'MONTHLY' ? 'MONTHLY' : 'WEEKLY';
-    const rawExpiry = req.query.expiry !== undefined ? Number(req.query.expiry) : undefined;
+    const rawExpiryStr = firstParam(req.query.expiry);
+    const rawExpiry = rawExpiryStr !== undefined ? Number(rawExpiryStr) : undefined;
     const requestedExpiryUnix =
       rawExpiry !== undefined && Number.isFinite(rawExpiry) && rawExpiry > 1_600_000_000 && rawExpiry < 2_500_000_000
         ? Math.floor(rawExpiry)
         : undefined;
-    const contractSymbol =
-      typeof req.query.contract === 'string' ? req.query.contract.trim().slice(0, 24) : undefined;
-    const forceRefresh = req.query.force === '1';
+    const rawContract = firstParam(req.query.contract);
+    const contractSymbol = rawContract ? rawContract.trim().slice(0, 24) : undefined;
+    const forceRefresh = firstParam(req.query.force) === '1';
 
-    const q = tvQuotesCache['OANDA:XAUUSD'] || tvQuotesCache['XAUUSD'] || tvQuotesCache['XAU/USD'];
+    const cacheObj = tvQuotesCache || {};
+    const q = cacheObj['OANDA:XAUUSD'] || cacheObj['XAUUSD'] || cacheObj['XAU/USD'];
     const liveSpot =
-      q && typeof q.price === 'number' && q.price > 500
+      q && typeof q.price === 'number' && Number.isFinite(q.price) && q.price > 500
         ? q.price
         : null;
 
@@ -3619,7 +3627,8 @@ app.get('/api/gold/options-context', async (req, res) => {
       forceRefresh,
     });
     return res.json(payload);
-  } catch {
+  } catch (err: unknown) {
+    console.error('/api/gold/options-context error:', err instanceof Error ? err.message : err);
     return res.status(502).json({
       success: false,
       error: 'Unable to fetch COMEX GC / CBOE GVZ options context right now.',
