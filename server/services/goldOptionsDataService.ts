@@ -1,13 +1,15 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * Server-side Live COMEX GC, Official CBOE GVZ History & GLD-Scaled Options Proxy Service
+ * Server-side Simultaneous COMEX GC + XAU/USD Basis, Contract Month Selector,
+ * Official CBOE GVZ 1Y History & GLD-Scaled Black-76 Options Proxy Service.
  *
- * Only queries hardcoded, allowlisted public HTTPS endpoints (no user-supplied URLs).
- * Results are cached in memory to avoid hammering upstream market data endpoints.
+ * Security: Only queries hardcoded, allowlisted public HTTPS endpoints (no user-supplied URLs).
+ * Contract symbols are strictly validated against an allowlisted COMEX GC pattern.
  */
 import {
-  computeBlackScholesGreeks,
+  computeBlack76Greeks,
+  type GoldBasisQuality,
   type GoldGvzPoint,
   type GoldOptionRow,
 } from '../../src/utils/goldOptionsEngine.ts';
@@ -20,8 +22,24 @@ interface CachedValue<T> {
   fetchedAt: number;
 }
 
+export interface GoldContractOption {
+  symbol: string; // e.g. 'COMEX:GC1!' or 'COMEX:GCG2027'
+  label: string;
+}
+
+interface SimultaneousBasisSnapshot {
+  gcPrice: number | null;
+  gcSymbol: string;
+  gcSource: string;
+  xauPrice: number | null;
+  xauSource: string;
+  basis: number | null;
+  basisQuality: GoldBasisQuality;
+  capturedAt: string;
+}
+
 let cachedGvzHistory: CachedValue<GoldGvzPoint[]> | null = null;
-let cachedGcQuote: CachedValue<{ price: number; symbol: string; source: string; updatedAt: string }> | null = null;
+const cachedBasisByContract = new Map<string, CachedValue<SimultaneousBasisSnapshot>>();
 let cachedYahooAuth: { cookies: string; crumb: string; fetchedAt: number } | null = null;
 const cachedGldChain = new Map<string, CachedValue<GoldGldChainPayload>>();
 
@@ -36,15 +54,71 @@ export interface GoldGldChainPayload {
 
 export interface GoldOptionsContextPayload {
   success: boolean;
+  contractSymbol: string;
+  availableContracts: GoldContractOption[];
   gcPrice: number | null;
   gcSource: string;
   xauSpotPrice: number | null;
+  xauSource: string;
   basis: number | null;
+  basisQuality: GoldBasisQuality;
+  basisCapturedAt: string;
   gvzCurrent: number | null;
   gvzYearHistory: GoldGvzPoint[];
   gldProxy: GoldGldChainPayload | null;
   barchartNote: string;
   updatedAt: string;
+}
+
+const LIQUID_GOLD_MONTHS: Array<{ code: string; monthIdx: number; name: string }> = [
+  { code: 'G', monthIdx: 1, name: 'Feb' },
+  { code: 'J', monthIdx: 3, name: 'Apr' },
+  { code: 'M', monthIdx: 5, name: 'Jun' },
+  { code: 'Q', monthIdx: 7, name: 'Aug' },
+  { code: 'Z', monthIdx: 11, name: 'Dec' },
+];
+
+/**
+ * Generates front + next 4 liquid COMEX Gold contract months relative to current date.
+ */
+export function getAvailableGcContracts(): GoldContractOption[] {
+  const out: GoldContractOption[] = [{ symbol: 'COMEX:GC1!', label: 'Front Active (GC1!)' }];
+  const now = new Date();
+  const startYear = now.getUTCFullYear();
+  const startMonth = now.getUTCMonth();
+
+  for (let y = startYear; y <= startYear + 1 && out.length < 6; y++) {
+    for (const m of LIQUID_GOLD_MONTHS) {
+      if (y === startYear && m.monthIdx < startMonth) continue;
+      out.push({
+        symbol: `COMEX:GC${m.code}${y}`,
+        label: `${m.name} ${y} (GC${m.code}${String(y).slice(-2)})`,
+      });
+      if (out.length >= 6) break;
+    }
+  }
+  return out;
+}
+
+export function sanitizeGcContractSymbol(raw?: string): string {
+  const clean = String(raw || '').trim().toUpperCase();
+  if (!clean || clean === 'AUTO' || clean === 'COMEX:GC1!' || clean === 'GC1!') {
+    return 'COMEX:GC1!';
+  }
+  if (/^COMEX:GC[FGHJKMNQUVXZ]20\d{2}$/.test(clean)) return clean;
+  if (/^GC[FGHJKMNQUVXZ]20\d{2}$/.test(clean)) return `COMEX:${clean}`;
+  // Accept short CME format such as GCG27 -> COMEX:GCG2027
+  const shortMatch = clean.match(/^(?:COMEX:)?GC([FGHJKMNQUVXZ])(\d{2})$/);
+  if (shortMatch) {
+    return `COMEX:GC${shortMatch[1]}20${shortMatch[2]}`;
+  }
+  return 'COMEX:GCG2027';
+}
+
+function toYahooContractTicker(comexSymbol: string): string {
+  const m = comexSymbol.match(/^COMEX:GC([FGHJKMNQUVXZ])20(\d{2})$/);
+  if (m) return `GC${m[1]}${m[2]}.CMX`;
+  return 'GC=F';
 }
 
 async function getYahooAuth(): Promise<{ cookies: string; crumb: string } | null> {
@@ -78,70 +152,147 @@ async function getYahooAuth(): Promise<{ cookies: string; crumb: string } | null
   }
 }
 
-export async function fetchComexGcFrontQuote(): Promise<{
-  price: number;
-  symbol: string;
-  source: string;
-  updatedAt: string;
-} | null> {
-  if (cachedGcQuote && Date.now() - cachedGcQuote.fetchedAt < 30_000) {
-    return cachedGcQuote.data;
+/**
+ * Fetches COMEX GC (selected contract) AND Spot OANDA:XAUUSD simultaneously in one parallel round-trip
+ * so the computed basis (GC - XAUUSD) has minimal timestamp drift.
+ */
+export async function fetchSimultaneousGcBasis(input: {
+  contractSymbol: string;
+  fallbackXauSpotPrice?: number | null;
+  forceRefresh?: boolean;
+}): Promise<SimultaneousBasisSnapshot> {
+  const sym = sanitizeGcContractSymbol(input.contractSymbol);
+  const cached = cachedBasisByContract.get(sym);
+  if (!input.forceRefresh && cached && Date.now() - cached.fetchedAt < 15_000) {
+    return {
+      ...cached.data,
+      basisQuality: cached.data.basis !== null ? 'SIMULTANEOUS_LIVE' : cached.data.basisQuality,
+    };
   }
 
-  // Primary: TradingView futures scanner for COMEX:GC1!
-  try {
-    const resp = await fetch('https://scanner.tradingview.com/futures/scan', {
+  // Parallel simultaneous fetch of TradingView COMEX GC + TradingView OANDA:XAUUSD
+  const [gcTvResp, xauTvResp] = await Promise.all([
+    fetch('https://scanner.tradingview.com/futures/scan', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'User-Agent': YAHOO_UA },
       body: JSON.stringify({
-        symbols: { tickers: ['COMEX:GC1!'] },
+        symbols: { tickers: [sym === 'COMEX:GC1!' ? 'COMEX:GC1!' : sym, 'COMEX:GC1!'] },
         columns: ['name', 'close'],
       }),
       signal: AbortSignal.timeout(4500),
-    });
-    if (resp.ok) {
-      const json: any = await resp.json();
-      const price = Number(json?.data?.[0]?.d?.[1]);
-      if (Number.isFinite(price) && price > 500 && price < 20000) {
-        const data = {
-          price: Number(price.toFixed(2)),
-          symbol: 'COMEX:GC1!',
-          source: 'TradingView Futures',
-          updatedAt: new Date().toISOString(),
-        };
-        cachedGcQuote = { data, fetchedAt: Date.now() };
-        return data;
-      }
-    }
-  } catch {
-    // Fall through to Yahoo GC=F
-  }
-
-  // Secondary: Yahoo Finance GC=F front-month chart
-  try {
-    const resp = await fetch('https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=1d&range=5d', {
-      headers: { 'User-Agent': YAHOO_UA },
+    }).catch(() => null),
+    fetch('https://scanner.tradingview.com/cfd/scan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'User-Agent': YAHOO_UA },
+      body: JSON.stringify({
+        symbols: { tickers: ['OANDA:XAUUSD', 'FX_IDC:XAUUSD'] },
+        columns: ['name', 'close'],
+      }),
       signal: AbortSignal.timeout(4500),
-    });
-    if (resp.ok) {
-      const json: any = await resp.json();
-      const price = Number(json?.chart?.result?.[0]?.meta?.regularMarketPrice);
-      if (Number.isFinite(price) && price > 500 && price < 20000) {
-        const data = {
-          price: Number(price.toFixed(2)),
-          symbol: 'GC=F',
-          source: 'Yahoo Finance COMEX',
-          updatedAt: new Date().toISOString(),
-        };
-        cachedGcQuote = { data, fetchedAt: Date.now() };
-        return data;
-      }
+    }).catch(() => null),
+  ]);
+
+  const capturedAt = new Date().toISOString();
+  let gcPrice: number | null = null;
+  let gcSource = 'Unavailable';
+  let resolvedGcSym = sym;
+
+  if (gcTvResp?.ok) {
+    const json: any = await gcTvResp.json().catch(() => null);
+    const list: any[] = Array.isArray(json?.data) ? json.data : [];
+    const exactMatch = list.find((row) => String(row?.s || '').toUpperCase() === sym);
+    const fallbackMatch = list.find((row) => Number(row?.d?.[1]) > 500 && Number(row?.d?.[1]) < 20000);
+    const picked = exactMatch || fallbackMatch;
+    const p = Number(picked?.d?.[1]);
+    if (Number.isFinite(p) && p > 500 && p < 20000) {
+      gcPrice = Number(p.toFixed(2));
+      resolvedGcSym = String(picked?.s || sym);
+      gcSource = exactMatch ? `TradingView ${resolvedGcSym}` : `TradingView Front (${resolvedGcSym})`;
     }
-  } catch {
-    // ignore
   }
 
-  return cachedGcQuote?.data || null;
+  let xauPrice: number | null = null;
+  let xauSource = 'Unavailable';
+  let xauLiveTv = false;
+
+  if (xauTvResp?.ok) {
+    const json: any = await xauTvResp.json().catch(() => null);
+    const list: any[] = Array.isArray(json?.data) ? json.data : [];
+    const picked =
+      list.find((row) => String(row?.s || '').toUpperCase() === 'OANDA:XAUUSD') ||
+      list.find((row) => Number(row?.d?.[1]) > 500 && Number(row?.d?.[1]) < 20000);
+    const p = Number(picked?.d?.[1]);
+    if (Number.isFinite(p) && p > 500 && p < 20000) {
+      xauPrice = Number(p.toFixed(2));
+      xauSource = `TradingView ${String(picked?.s || 'OANDA:XAUUSD')}`;
+      xauLiveTv = true;
+    }
+  }
+
+  // Fallback to exact Yahoo Finance contract (e.g. GCG27.CMX) then GC=F
+  if (gcPrice === null) {
+    const yahooCandidates = Array.from(new Set([toYahooContractTicker(sym), 'GC=F']));
+    for (const yfSym of yahooCandidates) {
+      try {
+        const resp = await fetch(
+          `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yfSym)}?interval=1d&range=5d`,
+          {
+            headers: { 'User-Agent': YAHOO_UA },
+            signal: AbortSignal.timeout(4500),
+          }
+        );
+        if (resp.ok) {
+          const json: any = await resp.json();
+          const price = Number(json?.chart?.result?.[0]?.meta?.regularMarketPrice);
+          if (Number.isFinite(price) && price > 500 && price < 20000) {
+            gcPrice = Number(price.toFixed(2));
+            gcSource = `Yahoo Finance ${yfSym}`;
+            break;
+          }
+        }
+      } catch {
+        // try next fallback
+      }
+    }
+  }
+
+  // Fallback to caller-provided XAU/USD if TradingView CFD scanner was unavailable
+  if (xauPrice === null && input.fallbackXauSpotPrice && input.fallbackXauSpotPrice > 500) {
+    xauPrice = Number(input.fallbackXauSpotPrice.toFixed(2));
+    xauSource = 'Live Feed Cache';
+  }
+
+  if (gcPrice === null && cached?.data.gcPrice) {
+    return { ...cached.data, basisQuality: 'STALE_CACHE' };
+  }
+
+  const basis =
+    gcPrice !== null && xauPrice !== null && Math.abs(gcPrice - xauPrice) < 400
+      ? Number((gcPrice - xauPrice).toFixed(2))
+      : null;
+
+  const basisQuality: GoldBasisQuality =
+    basis === null
+      ? 'UNAVAILABLE'
+      : xauLiveTv && gcSource.startsWith('TradingView')
+      ? 'SIMULTANEOUS_LIVE'
+      : 'CLIENT_SYNC';
+
+  const snapshot: SimultaneousBasisSnapshot = {
+    gcPrice,
+    gcSymbol: resolvedGcSym,
+    gcSource,
+    xauPrice,
+    xauSource,
+    basis,
+    basisQuality,
+    capturedAt,
+  };
+
+  if (gcPrice !== null) {
+    cachedBasisByContract.set(sym, { data: snapshot, fetchedAt: Date.now() });
+  }
+  return snapshot;
 }
 
 export async function fetchCboeGvzYearHistory(): Promise<GoldGvzPoint[]> {
@@ -149,7 +300,6 @@ export async function fetchCboeGvzYearHistory(): Promise<GoldGvzPoint[]> {
     return cachedGvzHistory.data;
   }
 
-  // Primary: Official CBOE GVZ CSV history
   try {
     const resp = await fetch('https://cdn.cboe.com/api/global/us_indices/daily_prices/GVZ_History.csv', {
       headers: { 'User-Agent': YAHOO_UA },
@@ -177,7 +327,6 @@ export async function fetchCboeGvzYearHistory(): Promise<GoldGvzPoint[]> {
     // Fall through to Yahoo ^GVZ
   }
 
-  // Secondary: Yahoo Finance ^GVZ 1-year daily chart
   try {
     const resp = await fetch('https://query1.finance.yahoo.com/v8/finance/chart/%5EGVZ?interval=1d&range=1y', {
       headers: { 'User-Agent': YAHOO_UA },
@@ -212,7 +361,6 @@ export async function fetchCboeGvzYearHistory(): Promise<GoldGvzPoint[]> {
 function isMonthlyExpiryDate(dateStr: string): boolean {
   const d = new Date(`${dateStr}T16:00:00Z`);
   if (Number.isNaN(d.getTime())) return false;
-  // Standard monthly equity/ETF options expire on the 3rd Friday (days 15..21)
   return d.getUTCDay() === 5 && d.getUTCDate() >= 15 && d.getUTCDate() <= 21;
 }
 
@@ -260,7 +408,6 @@ export async function fetchGldScaledOptionsProxy(input: {
     return { unix, date, dte, isMonthly: isMonthlyExpiryDate(date) };
   });
 
-  // Choose expiry strictly from the returned allowlist
   let chosenUnix = expiryList[0];
   if (input.requestedExpiryUnix && expiryList.includes(Math.floor(input.requestedExpiryUnix))) {
     chosenUnix = Math.floor(input.requestedExpiryUnix);
@@ -268,7 +415,6 @@ export async function fetchGldScaledOptionsProxy(input: {
     const monthly = availableExpiries.find((e) => e.isMonthly && e.dte >= 10) || availableExpiries.find((e) => e.dte >= 20);
     if (monthly) chosenUnix = monthly.unix;
   } else {
-    // Weekly: pick nearest expiry at least 2 days out so Greeks aren't 0-DTE distorted
     const weekly = availableExpiries.find((e) => e.dte >= 2 && e.dte <= 10) || availableExpiries[0];
     if (weekly) chosenUnix = weekly.unix;
   }
@@ -301,9 +447,10 @@ export async function fetchGldScaledOptionsProxy(input: {
       const oi = Math.max(0, Math.round(Number(item?.openInterest) || 0));
       if (!(gldStrike > 0) || !Number.isFinite(ivDec) || ivDec <= 0.01) continue;
       const gcStrike = Number((gldStrike * scaleFactor).toFixed(2));
-      if (Math.abs(gcStrike - input.gcPrice) > 120) continue; // keep ±$120 of GC
-      const bs = computeBlackScholesGreeks({
-        spot: input.gcPrice,
+      if (Math.abs(gcStrike - input.gcPrice) > 150) continue; // keep ±$150 of GC
+      // Use Black-76 futures options Greeks matching COMEX GC
+      const b76 = computeBlack76Greeks({
+        futuresPrice: input.gcPrice,
         strike: gcStrike,
         timeYears: dteYears,
         ivDecimal: ivDec,
@@ -315,10 +462,10 @@ export async function fetchGldScaledOptionsProxy(input: {
         iv: Number((ivDec * 100).toFixed(2)),
         openInterest: oi,
         volume: Math.max(0, Math.round(Number(item?.volume) || 0)),
-        delta: bs.delta,
-        gamma: bs.gamma,
-        vega: bs.vega,
-        theta: bs.theta,
+        delta: b76.delta,
+        gamma: b76.gamma,
+        vega: b76.vega,
+        theta: b76.theta,
         lastPrice: Number.isFinite(Number(item?.lastPrice)) ? Number(item.lastPrice) : undefined,
         bid: Number.isFinite(Number(item?.bid)) ? Number(item.bid) : undefined,
         ask: Number.isFinite(Number(item?.ask)) ? Number(item.ask) : undefined,
@@ -344,47 +491,50 @@ export async function fetchGldScaledOptionsProxy(input: {
 
 export async function getGoldOptionsContext(input: {
   xauSpotPrice: number | null;
+  contractSymbol?: string;
   requestedExpiryUnix?: number;
   mode?: 'WEEKLY' | 'MONTHLY';
+  forceRefresh?: boolean;
 }): Promise<GoldOptionsContextPayload> {
-  const [gcQuote, gvzHistory] = await Promise.all([
-    fetchComexGcFrontQuote(),
+  const safeContract = sanitizeGcContractSymbol(input.contractSymbol);
+  const availableContracts = getAvailableGcContracts();
+
+  const [basisSnap, gvzHistory] = await Promise.all([
+    fetchSimultaneousGcBasis({
+      contractSymbol: safeContract,
+      fallbackXauSpotPrice: input.xauSpotPrice,
+      forceRefresh: input.forceRefresh,
+    }),
     fetchCboeGvzYearHistory(),
   ]);
-
-  const gcPrice = gcQuote?.price ?? null;
-  const xauSpotPrice =
-    input.xauSpotPrice && Number.isFinite(input.xauSpotPrice) && input.xauSpotPrice > 500
-      ? Number(input.xauSpotPrice.toFixed(2))
-      : null;
-
-  const basis =
-    gcPrice !== null && xauSpotPrice !== null && Math.abs(gcPrice - xauSpotPrice) < 400
-      ? Number((gcPrice - xauSpotPrice).toFixed(2))
-      : null;
 
   const gvzCurrent = gvzHistory.length > 0 ? gvzHistory[gvzHistory.length - 1].value : null;
 
   const gldProxy =
-    gcPrice !== null
+    basisSnap.gcPrice !== null
       ? await fetchGldScaledOptionsProxy({
-          gcPrice,
+          gcPrice: basisSnap.gcPrice,
           requestedExpiryUnix: input.requestedExpiryUnix,
           mode: input.mode,
         })
       : null;
 
   return {
-    success: Boolean(gcPrice || gvzCurrent || gldProxy),
-    gcPrice,
-    gcSource: gcQuote?.source || 'Unavailable',
-    xauSpotPrice,
-    basis,
+    success: Boolean(basisSnap.gcPrice || gvzCurrent || gldProxy),
+    contractSymbol: basisSnap.gcSymbol,
+    availableContracts,
+    gcPrice: basisSnap.gcPrice,
+    gcSource: basisSnap.gcSource,
+    xauSpotPrice: basisSnap.xauPrice,
+    xauSource: basisSnap.xauSource,
+    basis: basisSnap.basis,
+    basisQuality: basisSnap.basisQuality,
+    basisCapturedAt: basisSnap.capturedAt,
     gvzCurrent,
     gvzYearHistory: gvzHistory,
     gldProxy,
     barchartNote:
-      'Barchart blocks direct automated scraping (HTTP 403), so GC front-month price, official CBOE GVZ 1-year history, and a GLD-scaled live options proxy are auto-extracted here. Paste your Barchart GC Options / Volatility & Greeks table anytime for exact COMEX strikes.',
+      'GC and XAU/USD are fetched simultaneously to minimize basis drift. Greeks use Black-76 futures pricing. Paste or upload Barchart GC Options + Volatility & Greeks CSV for exact COMEX strikes.',
     updatedAt: new Date().toISOString(),
   };
 }

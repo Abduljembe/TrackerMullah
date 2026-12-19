@@ -6,6 +6,7 @@ export const PINE_SCRIPTS_HYDRATED_EVENT = 'njia-pine-scripts-hydrated';
 export const CHART_DRAWINGS_HYDRATED_EVENT = 'njia-chart-drawings-hydrated';
 export const PINE_BRIDGE_HYDRATED_EVENT = 'njia-pine-bridge-hydrated';
 export const GOLD_SCALPER_HYDRATED_EVENT = 'njia-gold-scalper-hydrated';
+export const GOLD_OPTIONS_HYDRATED_EVENT = 'njia-gold-options-hydrated';
 
 const SCORECARD_KEY = 'mullah_signal_scorecard_v1';
 const PAPER_BALANCE_KEY = 'njia_paper_balance';
@@ -18,6 +19,7 @@ const PINE_BRIDGE_CONFIG_KEY = 'njia_pine_bridge_config';
 const GOLD_PARAMS_KEY = 'njia_gold_scalper_params_v4';
 const GOLD_TRADES_KEY = 'njia_gold_scalper_history_v1';
 const GOLD_POSITIONS_KEY = 'njia_gold_scalper_positions_v1';
+const GOLD_OPTIONS_HISTORY_KEY = 'njia_gold_options_history_v1';
 
 const GOLD_PARAM_ALLOWLIST = [
   'goldSymbol', 'fastEMA', 'slowEMA', 'rsiPeriod', 'buyRSI', 'sellRSI',
@@ -124,6 +126,20 @@ function readSanitizedGoldParams(): Record<string, unknown> | undefined {
   }
 }
 
+function mergeByDate<T extends { date?: string; savedAt?: string }>(cloudArr: T[], localArr: T[], limit: number): T[] {
+  const byDate = new Map<string, T>();
+  for (const item of [...cloudArr, ...localArr]) {
+    if (!item || typeof item !== 'object' || typeof item.date !== 'string') continue;
+    const prev = byDate.get(item.date);
+    if (!prev || String(item.savedAt || '') >= String(prev.savedAt || '')) {
+      byDate.set(item.date, item);
+    }
+  }
+  return Array.from(byDate.values())
+    .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
+    .slice(0, limit);
+}
+
 function mergeById<T extends { id?: string; ticket?: number }>(cloudArr: T[], localArr: T[], limit: number): T[] {
   const seen = new Set<string>();
   const out: T[] = [];
@@ -224,6 +240,16 @@ function applyCloudTradingSnapshot(data: Record<string, unknown>, preferRemote =
     goldUpdated = true;
   }
 
+  let goldOptionsUpdated = false;
+  if (Array.isArray(data.goldOptionsHistory)) {
+    const localOpts = readJsonArray<Record<string, unknown>>(GOLD_OPTIONS_HISTORY_KEY);
+    const mergedOpts = preferRemote
+      ? data.goldOptionsHistory.slice(0, 120)
+      : mergeByDate(data.goldOptionsHistory, localOpts, 120);
+    localStorage.setItem(GOLD_OPTIONS_HISTORY_KEY, JSON.stringify(mergedOpts));
+    goldOptionsUpdated = true;
+  }
+
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(CLOUD_TRADING_HYDRATED_EVENT));
     window.dispatchEvent(new CustomEvent('mullah-signal-scorecard-updated'));
@@ -232,6 +258,7 @@ function applyCloudTradingSnapshot(data: Record<string, unknown>, preferRemote =
     if (drawingsUpdated) window.dispatchEvent(new CustomEvent(CHART_DRAWINGS_HYDRATED_EVENT));
     if (bridgeUpdated) window.dispatchEvent(new CustomEvent(PINE_BRIDGE_HYDRATED_EVENT));
     if (goldUpdated) window.dispatchEvent(new CustomEvent(GOLD_SCALPER_HYDRATED_EVENT));
+    if (goldOptionsUpdated) window.dispatchEvent(new CustomEvent(GOLD_OPTIONS_HYDRATED_EVENT));
   }
 }
 
@@ -298,6 +325,9 @@ export async function pushTradingCloudStateNow(explicitUid?: string): Promise<vo
   const goldScalperParams = readSanitizedGoldParams();
   const goldScalperTrades = readJsonArray<Record<string, unknown>>(GOLD_TRADES_KEY).slice(0, 150);
   const goldScalperPositions = readJsonArray<Record<string, unknown>>(GOLD_POSITIONS_KEY).slice(0, 30);
+  const goldOptionsHistory = readJsonArray<Record<string, unknown>>(GOLD_OPTIONS_HISTORY_KEY)
+    .filter((item) => item && typeof item === 'object' && !Array.isArray(item))
+    .slice(0, 120);
 
   const updatedAt = new Date().toISOString().slice(0, 64);
   lastPushedUpdatedAt = updatedAt;
@@ -315,6 +345,7 @@ export async function pushTradingCloudStateNow(explicitUid?: string): Promise<vo
     ...(goldScalperParams ? { goldScalperParams } : {}),
     goldScalperTrades,
     goldScalperPositions,
+    goldOptionsHistory,
     updatedAt,
   });
 

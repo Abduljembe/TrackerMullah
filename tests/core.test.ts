@@ -44,9 +44,12 @@ import {
 import {
   SAMPLE_BARCHART_GC_TABLE,
   analyzeGoldOptionsChain,
+  computeBlack76Greeks,
   computeBlackScholesGreeks,
   generateGoldOptionsPineScript,
   generateGoldOptionsPythonScript,
+  gradeGoldOptionsSnapshots,
+  mergeBarchartGoldTables,
   parseBarchartGoldTable,
 } from '../src/utils/goldOptionsEngine.ts';
 
@@ -1431,27 +1434,120 @@ test('goldOptionsEngine parses Barchart GC tables, subtracts basis, computes 25D
   for (const lvl of analysis.topLevels) {
     assert.equal(lvl.spotStrike, Number((lvl.gcStrike - 30).toFixed(2)));
   }
-  // 25D Call (3710C 0.23Δ IV 25.50%) vs Put (3630P -0.24Δ IV 24.10%) => positive skew +1.40%
-  assert.equal(analysis.checks.skew.skewValue, 1.4);
+  // Interpolated 25D Call (25.26%) minus interpolated Put (24.07%) => +1.19%
+  assert.equal(analysis.checks.skew.call25Interpolated, true);
+  assert.equal(analysis.checks.skew.put25Interpolated, true);
+  assert.equal(analysis.checks.skew.skewValue, 1.19);
   assert.equal(analysis.checks.skew.bias, 'BULLISH');
-  assert.equal(analysis.checks.skew.changeVsYesterday, 0.9);
+  assert.equal(analysis.checks.skew.changeVsYesterday, 0.69);
   assert.equal(analysis.checks.iv.regime, 'HIGH');
   assert.equal(analysis.checks.theta.isSaneNegative, true);
+  assert.equal(analysis.pricingModel, 'BLACK_76_FUTURES');
+  assert.ok(analysis.structure.maxPainSpot !== null);
+  assert.ok(analysis.structure.expectedMoveDollars !== null && analysis.structure.expectedMoveDollars > 0);
   assert.ok(analysis.checks.delta.bestCall && analysis.checks.delta.bestCall.delta > 0.5);
   assert.ok(analysis.checks.delta.bestPut && analysis.checks.delta.bestPut.delta < -0.5);
 
-  // 4. Black-Scholes call/put parity sanity
-  const cGreeks = computeBlackScholesGreeks({ spot: 3680, strike: 3680, timeYears: 7 / 365, ivDecimal: 0.24, type: 'CALL' });
-  const pGreeks = computeBlackScholesGreeks({ spot: 3680, strike: 3680, timeYears: 7 / 365, ivDecimal: 0.24, type: 'PUT' });
-  assert.ok(cGreeks.delta > 0.48 && cGreeks.delta < 0.56);
-  assert.ok(pGreeks.delta < -0.44 && pGreeks.delta > -0.52);
-  assert.ok(cGreeks.gamma > 0 && cGreeks.vega > 0 && cGreeks.theta < 0);
+  // 4. Black-76 futures options parity sanity (ATM futures call & put deltas sum close to 0 with discount)
+  const cB76 = computeBlack76Greeks({ futuresPrice: 3680, strike: 3680, timeYears: 30 / 365, ivDecimal: 0.24, type: 'CALL' });
+  const pB76 = computeBlack76Greeks({ futuresPrice: 3680, strike: 3680, timeYears: 30 / 365, ivDecimal: 0.24, type: 'PUT' });
+  assert.ok(cB76.delta > 0.48 && cB76.delta < 0.54);
+  assert.ok(pB76.delta < -0.45 && pB76.delta > -0.51);
+  assert.ok(Math.abs(cB76.gamma - pB76.gamma) < 0.00001);
+  assert.ok(cB76.vega > 0 && cB76.theta < 0);
 
-  // 5. Exporters produce valid Pine Script v5 & Python 3 code with basis-adjusted levels
+  // Legacy Black-Scholes helper still intact
+  const cGreeks = computeBlackScholesGreeks({ spot: 3680, strike: 3680, timeYears: 7 / 365, ivDecimal: 0.24, type: 'CALL' });
+  assert.ok(cGreeks.delta > 0.48 && cGreeks.delta < 0.56);
+
+  // 5. Exporters produce valid Pine Script v5 & Python 3 code with REAL embedded rows (no placeholder 22.5/0.0045)
   const pine = generateGoldOptionsPineScript(analysis);
   const py = generateGoldOptionsPythonScript(analysis);
-  assert.ok(pine.includes('//@version=5') && pine.includes('gcBasis     = input.float(30.00'));
-  assert.ok(py.includes('def main():') && py.includes('GC_PRICE = 3680.00') && py.includes('XAUUSD_SPOT = 3650.00'));
+  assert.ok(pine.includes('//@version=5') && pine.includes('gcBasis     = input.float(30.00') && pine.includes('Gamma Flip'));
+  assert.ok(py.includes('def main():') && py.includes('GC_PRICE = 3680.00') && py.includes('3680.00,Call,23.60,0.4300,0.004700'));
+});
+
+test('goldOptionsEngine merges dual Barchart Options + Greeks tables and grades historical outcomes', () => {
+  const optRows = parseBarchartGoldTable(
+    'Strike,Type,IV,Open Int,Volume\n3680,Call,23.5%,4200,880\n3680,Put,22.9%,1750,310',
+    { gcPrice: 3680, daysToExpiry: 10 }
+  ).rows;
+  const greekRows = parseBarchartGoldTable(
+    'Strike,Type,IV,Delta,Gamma,Theta,Vega\n3680,Call,23.8%,0.51,0.0044,-0.41,1.38\n3680,Put,23.2%,-0.49,0.0043,-0.39,1.35',
+    { gcPrice: 3680, daysToExpiry: 10 }
+  ).rows;
+  const merged = mergeBarchartGoldTables(optRows, greekRows, { gcPrice: 3680, daysToExpiry: 10 });
+  assert.equal(merged.length, 2);
+  const call = merged.find((r) => r.type === 'CALL')!;
+  assert.equal(call.openInterest, 4200);
+  assert.equal(call.volume, 880);
+  assert.equal(call.gamma, 0.0044);
+  assert.equal(call.iv, 23.8);
+
+  const scorecard = gradeGoldOptionsSnapshots([
+    {
+      date: '2026-12-16',
+      savedAt: '2026-12-16T12:00:00Z',
+      gcPrice: 3650,
+      xauSpotPrice: 3620,
+      basis: 30,
+      gvz: 18,
+      gvzPercentile1Y: 20,
+      atmIv: 18,
+      atmGamma: 0.003,
+      atmVega: 1.4,
+      skew25Delta: 1.1,
+      topLevelsSpot: [3625],
+      verdict: 'BREAKOUT',
+      bias: 'BULLISH',
+      vegaRegime: 'HIGH',
+      source: 'BARCHART_PASTE',
+    },
+    {
+      date: '2026-12-17',
+      savedAt: '2026-12-17T12:00:00Z',
+      gcPrice: 3675,
+      xauSpotPrice: 3645, // +$25 bullish breakout WIN + HIGH vega WIN
+      basis: 30,
+      gvz: 24,
+      gvzPercentile1Y: 80,
+      atmIv: 24,
+      atmGamma: 0.005,
+      atmVega: 1.2,
+      skew25Delta: -0.6,
+      topLevelsSpot: [3645],
+      verdict: 'REVERSAL',
+      bias: 'BEARISH',
+      vegaRegime: 'LOW',
+      source: 'BARCHART_PASTE',
+    },
+    {
+      date: '2026-12-18',
+      savedAt: '2026-12-18T12:00:00Z',
+      gcPrice: 3668,
+      xauSpotPrice: 3638, // -$7 reversal WIN + LOW vega WIN
+      basis: 30,
+      gvz: 22,
+      gvzPercentile1Y: 60,
+      atmIv: 22,
+      atmGamma: 0.004,
+      atmVega: 1.2,
+      skew25Delta: 0.1,
+      topLevelsSpot: [3640],
+      verdict: 'NO_TRADE',
+      bias: 'NEUTRAL',
+      vegaRegime: 'NORMAL',
+      source: 'BARCHART_PASTE',
+    },
+  ]);
+
+  assert.equal(scorecard.gradedCount, 2);
+  assert.equal(scorecard.wins, 2);
+  assert.equal(scorecard.winRatePct, 100);
+  assert.equal(scorecard.breakoutWins, 1);
+  assert.equal(scorecard.reversalWins, 1);
+  assert.equal(scorecard.vegaRuleWins, 2);
+  assert.equal(scorecard.vegaRuleTotal, 2);
 });
 
 

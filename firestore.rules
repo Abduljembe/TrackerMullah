@@ -54,7 +54,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'uid', 'paperBalance', 'paperPositions', 'closedTrades', 'trackedSignals',
           'customBots', 'pineScripts', 'chartDrawings', 'pineBridgeConfig',
-          'goldScalperParams', 'goldScalperTrades', 'goldScalperPositions', 'updatedAt'
+          'goldScalperParams', 'goldScalperTrades', 'goldScalperPositions',
+          'goldOptionsHistory', 'updatedAt'
         ])
         && data.uid is string
         && data.uid.size() > 0
@@ -73,7 +74,8 @@ service cloud.firestore {
         && (!('pineBridgeConfig' in data) || isValidPineBridgeConfig(data.pineBridgeConfig))
         && (!('goldScalperParams' in data) || isValidGoldScalperParams(data.goldScalperParams))
         && (!('goldScalperTrades' in data) || (data.goldScalperTrades is list && data.goldScalperTrades.size() <= 150))
-        && (!('goldScalperPositions' in data) || (data.goldScalperPositions is list && data.goldScalperPositions.size() <= 30));
+        && (!('goldScalperPositions' in data) || (data.goldScalperPositions is list && data.goldScalperPositions.size() <= 30))
+        && (!('goldOptionsHistory' in data) || (data.goldOptionsHistory is list && data.goldOptionsHistory.size() <= 120 && (data.goldOptionsHistory.size() == 0 || data.goldOptionsHistory[0] is map)));
     }
 
     // Test collection for initial connectivity validation

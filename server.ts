@@ -3601,17 +3601,22 @@ app.get('/api/gold/options-context', async (req, res) => {
       rawExpiry !== undefined && Number.isFinite(rawExpiry) && rawExpiry > 1_600_000_000 && rawExpiry < 2_500_000_000
         ? Math.floor(rawExpiry)
         : undefined;
+    const contractSymbol =
+      typeof req.query.contract === 'string' ? req.query.contract.trim().slice(0, 24) : undefined;
+    const forceRefresh = req.query.force === '1';
 
     const q = tvQuotesCache['OANDA:XAUUSD'] || tvQuotesCache['XAUUSD'] || tvQuotesCache['XAU/USD'];
     const liveSpot =
       q && typeof q.price === 'number' && q.price > 500
         ? q.price
-        : ((await fetchLiveTradingViewQuotes())['OANDA:XAUUSD']?.price ?? null);
+        : null;
 
     const payload = await getGoldOptionsContext({
       xauSpotPrice: liveSpot,
+      contractSymbol,
       requestedExpiryUnix,
       mode,
+      forceRefresh,
     });
     return res.json(payload);
   } catch {
