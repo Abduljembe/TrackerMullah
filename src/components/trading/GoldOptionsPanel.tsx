@@ -92,7 +92,136 @@ interface RemoteOptionsContext {
 const HISTORY_KEY = 'njia_gold_options_history_v1';
 const PASTE_KEY = 'njia_gold_options_barchart_paste_v1';
 const PASTE_GREEKS_KEY = 'njia_gold_options_barchart_greeks_v1';
+const CTX_CACHE_KEY = 'njia_gold_options_ctx_cache_v1';
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024; // 2 MB CSV safety limit
+
+const DEFAULT_GC_CONTRACTS: RemoteContractOption[] = [
+  { symbol: 'COMEX:GC1!', label: 'Front Active (GC1!)' },
+  { symbol: 'COMEX:GCG2027', label: 'Feb 2027 (GCG27)' },
+  { symbol: 'COMEX:GCJ2027', label: 'Apr 2027 (GCJ27)' },
+  { symbol: 'COMEX:GCM2027', label: 'Jun 2027 (GCM27)' },
+  { symbol: 'COMEX:GCQ2027', label: 'Aug 2027 (GCQ27)' },
+];
+
+function readCachedRemoteContext(): RemoteOptionsContext | null {
+  try {
+    const raw = localStorage.getItem(CTX_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as RemoteOptionsContext;
+    if (parsed && typeof parsed === 'object' && (parsed.gcPrice || parsed.gldProxy || parsed.gvzCurrent)) {
+      return parsed;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function writeCachedRemoteContext(ctx: RemoteOptionsContext): void {
+  try {
+    localStorage.setItem(CTX_CACHE_KEY, JSON.stringify(ctx));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+async function fetchDirectTradingViewBasisFallback(
+  contractSymbol: string,
+  prevCtx: RemoteOptionsContext | null,
+  fallbackSpot: number
+): Promise<RemoteOptionsContext | null> {
+  const upper = contractSymbol.toUpperCase();
+  const cleanSym =
+    upper === 'COMEX:GC1!' || /^COMEX:GC[FGHJKMNQUVXZ]20\d{2}$/.test(upper)
+      ? upper
+      : 'COMEX:GCG2027';
+
+  const [gcResp, xauResp] = await Promise.all([
+    fetch('https://scanner.tradingview.com/futures/scan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        symbols: { tickers: [cleanSym, 'COMEX:GC1!'] },
+        columns: ['name', 'close'],
+      }),
+    }).catch(() => null),
+    fetch('https://scanner.tradingview.com/cfd/scan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        symbols: { tickers: ['OANDA:XAUUSD', 'FX_IDC:XAUUSD'] },
+        columns: ['name', 'close'],
+      }),
+    }).catch(() => null),
+  ]);
+
+  let gcPrice: number | null = null;
+  let gcSymbol = cleanSym;
+  let gcSource = 'Unavailable';
+  if (gcResp?.ok) {
+    const json = (await gcResp.json().catch(() => null)) as { data?: Array<{ s?: string; d?: unknown[] }> } | null;
+    const list = Array.isArray(json?.data) ? json.data : [];
+    const exact = list.find((r) => String(r?.s || '').toUpperCase() === cleanSym);
+    const picked = exact || list.find((r) => Number(r?.d?.[1]) > 500 && Number(r?.d?.[1]) < 20000);
+    const p = Number(picked?.d?.[1]);
+    if (Number.isFinite(p) && p > 500 && p < 20000) {
+      gcPrice = Number(p.toFixed(2));
+      gcSymbol = String(picked?.s || cleanSym);
+      gcSource = `TradingView Direct (${gcSymbol})`;
+    }
+  }
+
+  let xauSpotPrice: number | null = null;
+  let xauSource = 'Unavailable';
+  let directBoth = false;
+  if (xauResp?.ok) {
+    const json = (await xauResp.json().catch(() => null)) as { data?: Array<{ s?: string; d?: unknown[] }> } | null;
+    const list = Array.isArray(json?.data) ? json.data : [];
+    const picked =
+      list.find((r) => String(r?.s || '').toUpperCase() === 'OANDA:XAUUSD') ||
+      list.find((r) => Number(r?.d?.[1]) > 500 && Number(r?.d?.[1]) < 20000);
+    const p = Number(picked?.d?.[1]);
+    if (Number.isFinite(p) && p > 500 && p < 20000) {
+      xauSpotPrice = Number(p.toFixed(2));
+      xauSource = `TradingView Direct (${String(picked?.s || 'OANDA:XAUUSD')})`;
+      directBoth = gcPrice !== null;
+    }
+  }
+
+  if (xauSpotPrice === null && fallbackSpot > 500) {
+    xauSpotPrice = Number(fallbackSpot.toFixed(2));
+    xauSource = 'Live Stream';
+  }
+
+  if (gcPrice === null && !prevCtx) return null;
+
+  const finalGc = gcPrice ?? prevCtx?.gcPrice ?? null;
+  const finalXau = xauSpotPrice ?? prevCtx?.xauSpotPrice ?? null;
+  const basis =
+    finalGc !== null && finalXau !== null && Math.abs(finalGc - finalXau) < 400
+      ? Number((finalGc - finalXau).toFixed(2))
+      : null;
+  const nowIso = new Date().toISOString();
+
+  return {
+    success: Boolean(finalGc || prevCtx?.gldProxy || prevCtx?.gvzCurrent),
+    contractSymbol: gcSymbol,
+    availableContracts: prevCtx?.availableContracts?.length ? prevCtx.availableContracts : DEFAULT_GC_CONTRACTS,
+    gcPrice: finalGc,
+    gcSource: gcPrice !== null ? gcSource : prevCtx?.gcSource || 'Cached',
+    xauSpotPrice: finalXau,
+    xauSource: xauSpotPrice !== null ? xauSource : prevCtx?.xauSource || 'Cached',
+    basis,
+    basisQuality: directBoth ? 'SIMULTANEOUS_LIVE' : basis !== null ? 'CLIENT_SYNC' : 'STALE_CACHE',
+    basisCapturedAt: nowIso,
+    gvzCurrent: prevCtx?.gvzCurrent ?? null,
+    gvzYearHistory: prevCtx?.gvzYearHistory || [],
+    gldProxy: prevCtx?.gldProxy || null,
+    barchartNote:
+      'Synced live GC and XAU/USD directly via TradingView scanner. Paste Barchart GC Options + Volatility & Greeks CSV for exact COMEX strikes.',
+    updatedAt: nowIso,
+  };
+}
 
 function readSavedSnapshots(): GoldOptionsDailySnapshot[] {
   try {
@@ -146,9 +275,10 @@ export const GoldOptionsPanel: React.FC<GoldOptionsPanelProps> = ({
   const [lastAlertMsg, setLastAlertMsg] = useState<string | null>(null);
   const lastAlertTsRef = useRef<number>(0);
 
-  const [remoteCtx, setRemoteCtx] = useState<RemoteOptionsContext | null>(null);
+  const [remoteCtx, setRemoteCtx] = useState<RemoteOptionsContext | null>(() => readCachedRemoteContext());
   const [isLoadingCtx, setIsLoadingCtx] = useState(false);
   const [ctxError, setCtxError] = useState<string | null>(null);
+  const [ctxNotice, setCtxNotice] = useState<string | null>(null);
 
   const [pasteMode, setPasteMode] = useState<'single' | 'merge'>('single');
   const [barchartPaste, setBarchartPaste] = useState<string>(() => {
@@ -233,6 +363,7 @@ export const GoldOptionsPanel: React.FC<GoldOptionsPanelProps> = ({
       const targetContract = opts?.contract ?? selectedContract;
       setIsLoadingCtx(true);
       setCtxError(null);
+      setCtxNotice(null);
       try {
         const params = new URLSearchParams({ mode: targetMode, contract: targetContract });
         if (targetExpiry) params.set('expiry', String(targetExpiry));
@@ -256,15 +387,35 @@ export const GoldOptionsPanel: React.FC<GoldOptionsPanelProps> = ({
           await new Promise((r) => setTimeout(r, 650));
         }
 
-        if (!resp) {
+        if (!resp || !resp.ok) {
+          if (resp && !resp.ok) {
+            const errJson = (await resp.json().catch(() => null)) as { error?: string } | null;
+            lastErr = new Error(errJson?.error ? `${errJson.error} (HTTP ${resp.status})` : `HTTP ${resp.status}`);
+          }
+          // Automatic permanent client-side fallback: fetch simultaneous GC + XAU/USD directly from TradingView
+          const cached = readCachedRemoteContext();
+          const directCtx = await fetchDirectTradingViewBasisFallback(targetContract, cached, liveSpotPrice);
+          if (directCtx) {
+            setRemoteCtx(directCtx);
+            setCtxNotice(
+              `Live ${String(directCtx.contractSymbol || targetContract).replace('COMEX:', '')} & XAU/USD synced directly from TradingView (options/GVZ proxy server unavailable).`
+            );
+            onLog?.(
+              `[GC OPTIONS] Direct TV sync ${directCtx.contractSymbol || targetContract} ${
+                directCtx.gcPrice ? `$${directCtx.gcPrice.toFixed(2)}` : 'n/a'
+              } · Basis ${
+                directCtx.basis !== null ? `${directCtx.basis >= 0 ? '+' : ''}${directCtx.basis.toFixed(2)}` : 'n/a'
+              }.`,
+              'info'
+            );
+            return;
+          }
           throw lastErr || new Error('Network error');
         }
-        if (!resp.ok) {
-          const errJson = (await resp.json().catch(() => null)) as { error?: string } | null;
-          throw new Error(errJson?.error ? `${errJson.error} (HTTP ${resp.status})` : `HTTP ${resp.status}`);
-        }
+
         const data: RemoteOptionsContext = await resp.json();
         setRemoteCtx(data);
+        if (data.success) writeCachedRemoteContext(data);
         if (data.gldProxy?.selectedExpiryUnix && targetExpiry === null) {
           setSelectedExpiryUnix(data.gldProxy.selectedExpiryUnix);
         }
@@ -283,7 +434,7 @@ export const GoldOptionsPanel: React.FC<GoldOptionsPanelProps> = ({
         setIsLoadingCtx(false);
       }
     },
-    [expiryMode, selectedExpiryUnix, selectedContract, onLog]
+    [expiryMode, selectedExpiryUnix, selectedContract, liveSpotPrice, onLog]
   );
 
   useEffect(() => {
@@ -710,12 +861,18 @@ export const GoldOptionsPanel: React.FC<GoldOptionsPanelProps> = ({
           </div>
         </div>
 
-        {(ctxError || usingFallbackPrice || lastAlertMsg) && (
+        {(ctxError || ctxNotice || usingFallbackPrice || lastAlertMsg) && (
           <div className="space-y-1.5">
             {ctxError && (
               <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center gap-2">
                 <AlertTriangle className="w-4 h-4 shrink-0" />
                 <span>{ctxError}</span>
+              </div>
+            )}
+            {ctxNotice && !ctxError && (
+              <div className="p-2 rounded-lg bg-cyan-500/10 border border-cyan-500/30 text-cyan-200 text-xs flex items-center gap-2">
+                <Info className="w-4 h-4 shrink-0 text-cyan-400" />
+                <span>{ctxNotice}</span>
               </div>
             )}
             {usingFallbackPrice && !ctxError && (

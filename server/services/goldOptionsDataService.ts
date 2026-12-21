@@ -300,31 +300,38 @@ export async function fetchCboeGvzYearHistory(): Promise<GoldGvzPoint[]> {
     return cachedGvzHistory.data;
   }
 
-  try {
-    const resp = await fetch('https://cdn.cboe.com/api/global/us_indices/daily_prices/GVZ_History.csv', {
-      headers: { 'User-Agent': YAHOO_UA },
-      signal: AbortSignal.timeout(6000),
-    });
-    if (resp.ok) {
-      const text = await resp.text();
-      const lines = text.trim().split('\n');
-      const parsed: GoldGvzPoint[] = [];
-      for (let i = 1; i < lines.length; i++) {
-        const [rawDate, rawVal] = lines[i].split(',');
-        if (!rawDate || !rawVal) continue;
-        const m = rawDate.trim().match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
-        const val = Number(rawVal.trim());
-        if (!m || !Number.isFinite(val) || val <= 0) continue;
-        parsed.push({ date: `${m[3]}-${m[1]}-${m[2]}`, value: Number(val.toFixed(2)) });
+  const cboeUrls = [
+    'https://cdn-api.cboe.com/api/global/us_indices/daily_prices/GVZ_History.csv',
+    'https://cdn.cboe.com/api/global/us_indices/daily_prices/GVZ_History.csv',
+  ];
+  for (const url of cboeUrls) {
+    try {
+      const resp = await fetch(url, {
+        headers: { 'User-Agent': YAHOO_UA },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(6000),
+      });
+      if (resp.ok) {
+        const text = await resp.text();
+        const lines = text.trim().split('\n');
+        const parsed: GoldGvzPoint[] = [];
+        for (let i = 1; i < lines.length; i++) {
+          const [rawDate, rawVal] = lines[i].split(',');
+          if (!rawDate || !rawVal) continue;
+          const m = rawDate.trim().match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+          const val = Number(rawVal.trim());
+          if (!m || !Number.isFinite(val) || val <= 0) continue;
+          parsed.push({ date: `${m[3]}-${m[1]}-${m[2]}`, value: Number(val.toFixed(2)) });
+        }
+        if (parsed.length >= 20) {
+          const lastYear = parsed.slice(-260);
+          cachedGvzHistory = { data: lastYear, fetchedAt: Date.now() };
+          return lastYear;
+        }
       }
-      if (parsed.length >= 20) {
-        const lastYear = parsed.slice(-260);
-        cachedGvzHistory = { data: lastYear, fetchedAt: Date.now() };
-        return lastYear;
-      }
+    } catch {
+      // Try next CBOE mirror / Yahoo ^GVZ
     }
-  } catch {
-    // Fall through to Yahoo ^GVZ
   }
 
   try {

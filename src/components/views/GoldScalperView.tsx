@@ -174,7 +174,26 @@ const TV_TO_MQL5_TF: Record<string, string> = {
   D: 'PERIOD_D1',
 };
 
-let sessionGoldBotRunning = false;
+const GOLD_BOT_RUNNING_KEY = 'njia_gold_scalper_running_v1';
+
+function readStoredGoldBotRunning(): boolean {
+  try {
+    return localStorage.getItem(GOLD_BOT_RUNNING_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeStoredGoldBotRunning(running: boolean): void {
+  try {
+    if (running) localStorage.setItem(GOLD_BOT_RUNNING_KEY, '1');
+    else localStorage.removeItem(GOLD_BOT_RUNNING_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+let sessionGoldBotRunning = readStoredGoldBotRunning();
 
 export const GoldScalperView: React.FC = () => {
   // -------------------------------------------------------------------------
@@ -677,6 +696,8 @@ export const GoldScalperView: React.FC = () => {
   const daemonStateRef = useRef(daemonState);
   daemonStateRef.current = daemonState;
   const manualControlTimestampRef = useRef<number>(0);
+  const localRunIntentRef = useRef<boolean>(sessionGoldBotRunning);
+  const lastServerRearmAttemptRef = useRef<number>(0);
   const seenServerLogIdsRef = useRef<Set<string>>(new Set());
 
   const applyDaemonSnapshot = useCallback((data: any) => {
@@ -695,12 +716,42 @@ export const GoldScalperView: React.FC = () => {
     });
 
     setIsMt5TerminalActive(Boolean(data.mt5DesktopActive));
-    if (data.dailyLossTripped) setDailyLossTripped(true);
-
-    // Sync running state if changed outside or persisted across refresh (respect recent manual click)
-    if (Date.now() - manualControlTimestampRef.current > 3000 && typeof data.isRunning === 'boolean') {
-      sessionGoldBotRunning = data.isRunning;
-      setIsBotRunning(data.isRunning);
+    if (data.dailyLossTripped) {
+      setDailyLossTripped(true);
+      localRunIntentRef.current = false;
+      sessionGoldBotRunning = false;
+      isBotRunningRef.current = false;
+      writeStoredGoldBotRunning(false);
+      setIsBotRunning(false);
+    } else if (Date.now() - manualControlTimestampRef.current > 3000 && typeof data.isRunning === 'boolean') {
+      if (data.isRunning) {
+        // Server daemon is genuinely armed — mirror active state
+        localRunIntentRef.current = true;
+        sessionGoldBotRunning = true;
+        isBotRunningRef.current = true;
+        writeStoredGoldBotRunning(true);
+        setIsBotRunning(true);
+      } else if (!localRunIntentRef.current) {
+        // Only reflect standby if the user has NOT explicitly clicked Start
+        sessionGoldBotRunning = false;
+        isBotRunningRef.current = false;
+        setIsBotRunning(false);
+      } else if (Date.now() - lastServerRearmAttemptRef.current > 30_000) {
+        // User explicitly clicked Start, but server is in standby (e.g. cold restart) — keep running locally and gently try re-arming server
+        lastServerRearmAttemptRef.current = Date.now();
+        apiFetch('/api/ea/gold-daemon/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'START', params: paramsRef.current }),
+        })
+          .then((res) => {
+            if (res.status === 401) {
+              // Avoid spamming 401s while signed out; local engine keeps running
+              lastServerRearmAttemptRef.current = Number.MAX_SAFE_INTEGER;
+            }
+          })
+          .catch(() => {});
+      }
     }
 
     // Bind/refresh broker telemetry automatically for live server bridges or when 24/7 daemon owns account
@@ -740,7 +791,7 @@ export const GoldScalperView: React.FC = () => {
     }
 
     // Adopt server daemon authoritative positions whenever a real broker bridge or 24/7 server engine is active
-    if (Array.isArray(data.positions) && (bridge !== 'paper' || data.isRunning || brokerRef.current?.bridge === 'paper')) {
+    if (Array.isArray(data.positions) && (bridge !== 'paper' || data.isRunning)) {
       setPositions(data.positions);
     }
 
@@ -1005,8 +1056,7 @@ export const GoldScalperView: React.FC = () => {
 
       const serverOwned =
         daemonStateRef.current.activeBridge !== 'paper' ||
-        daemonStateRef.current.serverRunning ||
-        brokerRef.current?.bridge === 'paper';
+        daemonStateRef.current.serverRunning;
 
       if (serverOwned) {
         try {
@@ -1077,8 +1127,7 @@ export const GoldScalperView: React.FC = () => {
   useEffect(() => {
     const serverOwned =
       daemonState.activeBridge !== 'paper' ||
-      daemonState.serverRunning ||
-      broker?.bridge === 'paper';
+      daemonState.serverRunning;
     if (serverOwned) return;
     if (!isBotRunning || !broker || positions.length === 0 || basketClosingRef.current) return;
     if (basketEval.shouldClose) {
@@ -1093,8 +1142,7 @@ export const GoldScalperView: React.FC = () => {
     (logIfBlocked = false) => {
       const serverOwned =
         daemonStateRef.current.activeBridge !== 'paper' ||
-        daemonStateRef.current.serverRunning ||
-        brokerRef.current?.bridge === 'paper';
+        daemonStateRef.current.serverRunning;
       if (serverOwned) return;
 
       const p = paramsRef.current;
@@ -1138,7 +1186,10 @@ export const GoldScalperView: React.FC = () => {
       });
 
       if (evalRes.blockedBy === 'DAILY_LOSS_CAP') {
+        localRunIntentRef.current = false;
         sessionGoldBotRunning = false;
+        isBotRunningRef.current = false;
+        writeStoredGoldBotRunning(false);
         setIsBotRunning(false);
         setDailyLossTripped(true);
         addLog(`[PROP GUARD] ${evalRes.reason} Bot paused automatically.`, 'alert');
@@ -1260,8 +1311,7 @@ export const GoldScalperView: React.FC = () => {
 
       const serverOwned =
         daemonStateRef.current.activeBridge !== 'paper' ||
-        daemonStateRef.current.serverRunning ||
-        brokerRef.current?.bridge === 'paper';
+        daemonStateRef.current.serverRunning;
 
       // Detect UTC bar rollover (timer wraps back up)
       if (remainingSec > prevTimerRef.current) {
@@ -1440,8 +1490,7 @@ export const GoldScalperView: React.FC = () => {
 
     const serverOwned =
       daemonStateRef.current.activeBridge !== 'paper' ||
-      daemonStateRef.current.serverRunning ||
-      brokerRef.current?.bridge === 'paper';
+      daemonStateRef.current.serverRunning;
 
     if (serverOwned) {
       try {
@@ -1646,7 +1695,10 @@ export const GoldScalperView: React.FC = () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: 'STOP' }),
     }).catch(() => {});
+    localRunIntentRef.current = false;
     sessionGoldBotRunning = false;
+    isBotRunningRef.current = false;
+    writeStoredGoldBotRunning(false);
     setIsBotRunning(false);
     setBroker(null);
     localStorage.removeItem('njia_gold_scalper_broker');
@@ -1656,8 +1708,10 @@ export const GoldScalperView: React.FC = () => {
   const toggleBotRunning = async () => {
     manualControlTimestampRef.current = Date.now();
     if (isBotRunning) {
+      localRunIntentRef.current = false;
       sessionGoldBotRunning = false;
       isBotRunningRef.current = false;
+      writeStoredGoldBotRunning(false);
       setIsBotRunning(false);
       try {
         const res = await apiFetch('/api/ea/gold-daemon/config', {
@@ -1685,8 +1739,11 @@ export const GoldScalperView: React.FC = () => {
         return;
       }
 
+      lastServerRearmAttemptRef.current = 0;
+      localRunIntentRef.current = true;
       sessionGoldBotRunning = true;
       isBotRunningRef.current = true;
+      writeStoredGoldBotRunning(true);
       setIsBotRunning(true);
       playAlertTone('start');
 
@@ -1732,7 +1789,10 @@ export const GoldScalperView: React.FC = () => {
       if (target !== 'ALL' && target !== 'GOLD_SCALPER') return;
       const shouldRun = detail.action === 'START';
       if (sessionGoldBotRunning === shouldRun) return;
+      localRunIntentRef.current = shouldRun;
       sessionGoldBotRunning = shouldRun;
+      isBotRunningRef.current = shouldRun;
+      writeStoredGoldBotRunning(shouldRun);
       setIsBotRunning(shouldRun);
       addLog(
         shouldRun
