@@ -2635,7 +2635,51 @@ void SyncWithWebBridge()
               <SlidersHorizontal className="w-4 h-4 text-cyan-400" />
               Strategy Inputs & Risk Shield (Synced to Live Engine & .MQ5 Export)
             </h3>
-            <div className="flex items-center gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setStrategyParams({
+                    ...DEFAULT_GOLD_STRATEGY_PARAMS,
+                    lotSizingMode: 'PROFIT_STEP_001',
+                    baseLotSize: 0.01,
+                    profitStepDollars: 25.0,
+                    maxLotSize: 0.25,
+                    maxEntriesPerSignal: 3,
+                    maxPositionsPerSymbol: 4,
+                    cycleLockUntilFlat: true,
+                    basketCloseMode: 'INSTANT_ALL_GREEN_USD',
+                    instantAllGreenMinDollars: 1.0,
+                    basketProfitPerLotDollars: 18.0,
+                    useBasketTrailing: true,
+                    basketTrailKeepPercent: 75,
+                    maxEmaExtensionATR: 2.5,
+                    maxCycleHoldMinutes: 15,
+                    closeOnHtfFlip: true,
+                    requireAllTradesProfitable: true,
+                    breakEvenTriggerR: 0.5,
+                    trailingATR: 0.6,
+                    takeProfitATR: 1.6,
+                    stopLossATR: 1.3,
+                    buyRSI: 50.5,
+                    sellRSI: 49.5,
+                    cooldownSeconds: 2,
+                    maxSpreadPoints: 50,
+                    minAdxTrend: 10,
+                    requireHtfTrend: false,
+                    maxDailyLossPercent: 4.0,
+                    maxConsecutiveLosses: 3,
+                    circuitBreakerMinutes: 15,
+                    useNewsGuard: true,
+                    entryMode: 'TREND_OR_CROSSOVER',
+                    sessionMode: 'ALL_24_5',
+                  });
+                  addLog('[PRESET] Turbo Fast Cycle (Demo) preset applied — faster entries, All-Green basket close ($1+ / trail), 2s recycle. Risk caps, SL/TP & 3-loss breaker kept ON. Test on Demo first.', 'profit');
+                }}
+                className="px-2.5 py-1 rounded-md bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25 font-semibold whitespace-nowrap cursor-pointer"
+              >
+                Turbo Fast Cycle (Demo)
+              </button>
               <button
                 type="button"
                 onClick={() => {
