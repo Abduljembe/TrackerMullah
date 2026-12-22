@@ -2641,6 +2641,51 @@ void SyncWithWebBridge()
                 onClick={() => {
                   setStrategyParams({
                     ...DEFAULT_GOLD_STRATEGY_PARAMS,
+                    lotSizingMode: 'RISK_PERCENT',
+                    riskPercent: 0.35,
+                    portfolioRiskCapPercent: 1.5,
+                    maxDailyLossPercent: 2.0,
+                    maxEntriesPerSignal: 1,
+                    maxPositionsPerSymbol: 2,
+                    maxTotalPositions: 2,
+                    sessionMode: 'LONDON_NY_KILLZONE',
+                    entryMode: 'TREND_OR_CROSSOVER',
+                    maxSpreadPoints: 28,
+                    useNewsGuard: true,
+                    minAdxTrend: 20,
+                    requireHtfTrend: true,
+                    maxEmaExtensionATR: 1.2,
+                    buyRSI: 54.0,
+                    sellRSI: 46.0,
+                    stopLossATR: 1.5,
+                    takeProfitATR: 2.25,
+                    useBreakEven: true,
+                    breakEvenTriggerR: 0.8,
+                    useTrailingStop: true,
+                    trailingATR: 0.8,
+                    cycleLockUntilFlat: true,
+                    basketCloseMode: 'PERCENT',
+                    basketProfitPercent: 0.35,
+                    requireAllTradesProfitable: true,
+                    maxCycleHoldMinutes: 25,
+                    closeOnHtfFlip: true,
+                    maxConsecutiveLosses: 3,
+                    circuitBreakerMinutes: 30,
+                    cooldownSeconds: 20,
+                    commissionPerLotDollars: 7.0,
+                    slippagePoints: 10,
+                  });
+                  addLog('[PRESET] ECN Fixed-Risk (London/NY) applied — 0.35% fixed risk (no martingale), 28-pt spread cap, 1:1.5 R:R, USD news guard, 2% daily cap & 30m 3-loss breaker.', 'profit');
+                }}
+                className="px-2.5 py-1 rounded-md bg-cyan-500/15 border border-cyan-500/40 text-[#0df2c9] hover:bg-cyan-500/25 font-semibold whitespace-nowrap cursor-pointer"
+              >
+                ECN Fixed-Risk (London/NY)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setStrategyParams({
+                    ...DEFAULT_GOLD_STRATEGY_PARAMS,
                     lotSizingMode: 'PROFIT_STEP_001',
                     baseLotSize: 0.01,
                     profitStepDollars: 25.0,
