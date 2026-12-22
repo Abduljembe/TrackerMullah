@@ -3,7 +3,7 @@ import { requireApiAuth } from '../middleware/security.ts';
 
 export interface BrokerQueuedOrder {
   id: string;
-  action: 'BUY' | 'SELL' | 'CLOSE' | 'CLOSE_ALL';
+  action: 'BUY' | 'SELL' | 'CLOSE' | 'CLOSE_ALL' | 'PING';
   symbol: string;
   volume: number;
   sl: number;

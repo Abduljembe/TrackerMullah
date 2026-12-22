@@ -23,7 +23,8 @@ export type TabType =
   | 'milestones'
   | 'forex-suite'
   | 'gold-scalper'
-  | 'gold-options';
+  | 'gold-options'
+  | 'mt5-terminal';
 
 export type CurrencyCode = 'KES' | 'USD' | 'EUR' | 'GBP' | 'TZS' | 'UGX';
 

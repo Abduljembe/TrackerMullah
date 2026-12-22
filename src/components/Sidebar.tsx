@@ -32,6 +32,7 @@ import {
   Flame,
   Activity,
   PanelLeftClose,
+  Terminal,
 } from 'lucide-react';
 import { useFinance } from '../context/FinanceContext.tsx';
 import { useAuth } from '../context/AuthContext.tsx';
@@ -95,6 +96,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const PRO_TRADING_TABS = new Set<TabType>([
     'gold-scalper',
+    'mt5-terminal',
     'gold-options',
     'stocks',
     'forex-suite',
@@ -133,6 +135,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       items: [
         { id: 'stocks', label: 'Stocks & Forex Signals', icon: BarChart2 },
         { id: 'gold-scalper', label: 'Gold Scalper Bot (MT5)', icon: Flame },
+        { id: 'mt5-terminal', label: 'MT5 Terminal Bridge', icon: Terminal },
         { id: 'gold-options', label: 'GC Options & GEX', icon: Activity },
         { id: 'forex-suite', label: 'Forex Quant & Prop Firm Suite', icon: Zap },
         { id: 'orderflow', label: 'Order Flow & Liquidity', icon: Layers },
@@ -152,6 +155,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const HEAVY_QUANT_TABS = new Set<TabType>([
     'gold-scalper',
+    'mt5-terminal',
     'gold-options',
     'forex-suite',
     'orderflow',

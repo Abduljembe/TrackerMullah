@@ -2,13 +2,10 @@ import express from 'express';
 import { createServer } from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { createRequire } from 'module';
 import { WebSocketServer, WebSocket } from 'ws';
-import type webpushTypes from 'web-push';
+import * as webpush from 'web-push';
+import type { PushSubscription as WebPushSubscription } from 'web-push';
 import { GoogleGenAI, type FunctionDeclaration, Type, ThinkingLevel, Modality, type LiveServerMessage } from '@google/genai';
-
-const require = createRequire(import.meta.url);
-const webpush = require('web-push') as typeof webpushTypes;
 import dotenv from 'dotenv';
 import {
   MAX_RISK_REWARD,
@@ -28,6 +25,7 @@ import { detectRealOrderBlocksAndPools } from './src/utils/orderFlowEngine.ts';
 import { compileAndRunPineScript } from './src/utils/pineScriptEngine.ts';
 import { corsMiddleware, requireApiAuth, timingSafeSecretMatch, type AuthenticatedRequest } from './server/middleware/security.ts';
 import { createBrokerRouter } from './server/routes/brokerRoutes.ts';
+import { createMt5TerminalRouter } from './server/routes/mt5TerminalRoutes.ts';
 import { serverSignalGrader } from './server/services/signalOutcomeGrader.ts';
 import {
   resolveDerivSpec,
@@ -1932,7 +1930,7 @@ let botState: BotState = {
 
 export interface MT5QueuedOrder {
   id: string;
-  action: 'BUY' | 'SELL' | 'CLOSE' | 'CLOSE_ALL';
+  action: 'BUY' | 'SELL' | 'CLOSE' | 'CLOSE_ALL' | 'PING';
   symbol: string;
   volume: number;
   sl: number;
@@ -3843,7 +3841,7 @@ try {
   webpush.setVapidDetails('mailto:alerts@mullahtracker.app', runtimeVapid.publicKey, runtimeVapid.privateKey);
 }
 
-const pushSubscriptions = new Map<string, webpushTypes.PushSubscription>();
+const pushSubscriptions = new Map<string, WebPushSubscription>();
 
 function isSafePushEndpoint(endpoint: string): boolean {
   try {
@@ -3940,6 +3938,58 @@ app.use(
       mt5QueuedOrders.push(order);
     },
     getDaemonClosedTrades: () => daemonClosedTrades,
+  })
+);
+
+app.use(
+  '/api/mt5',
+  createMt5TerminalRouter({
+    getAiClient: () => getAiClient(),
+    getLiveGoldQuote: async () => {
+      const quotes = Object.keys(tvQuotesCache).length > 0 ? tvQuotesCache : await fetchLiveTradingViewQuotes();
+      const q = quotes['OANDA:XAUUSD'] || quotes['XAUUSD'] || quotes['XAU/USD'];
+      if (!q || !(q.price > 0)) return null;
+      const bid = typeof q.bid === 'number' && q.bid > 0 ? q.bid : q.price - 0.1;
+      const ask = typeof q.ask === 'number' && q.ask >= bid ? q.ask : q.price + 0.1;
+      return { bid, ask, price: q.price, isFallback: Boolean(q.isFallback) };
+    },
+    getGoldOhlcvBars: async (timeframe) => {
+      const res = await fetchServerOhlcvHistory('XAU/USD', timeframe, false);
+      const arr = Array.isArray(res?.candles) ? res.candles : [];
+      return arr
+        .map((c: any) => ({
+          time: typeof c.time === 'number' ? c.time : undefined,
+          timeLabel: typeof c.timeLabel === 'string' ? c.timeLabel : undefined,
+          open: Number(c.open),
+          high: Number(c.high),
+          low: Number(c.low),
+          close: Number(c.close),
+          volume: Number(c.volume || 0),
+        }))
+        .filter((b: any) => Number.isFinite(b.close) && b.close > 0);
+    },
+    isGoldMarketOpen: () => isServerMarketOpen('XAUUSD'),
+    getLastMt5ContactTime: () => lastMt5ContactTime,
+    setLastMt5ContactTime: (ts) => {
+      lastMt5ContactTime = ts;
+      botState.brokerConnected = true;
+    },
+    getRealMt5Positions: () => realMt5Positions,
+    setRealMt5Positions: (next) => {
+      realMt5Positions = next;
+    },
+    getQueuedOrders: () => mt5QueuedOrders,
+    enqueueMt5Order: (order) => {
+      mt5QueuedOrders.push(order);
+    },
+    shiftQueuedOrder: () => mt5QueuedOrders.shift() || null,
+    clearQueuedOrders: () => {
+      mt5QueuedOrders = [];
+    },
+    setAccountMeta: (meta) => {
+      if (meta.login) botState.accountLogin = meta.login;
+      if (meta.server) botState.brokerServer = meta.server;
+    },
   })
 );
 

@@ -47,6 +47,7 @@ const LiveTvView = lazy(() => import('./components/views/LiveTvView.tsx').then((
 const ForexPowerSuiteView = lazy(() => import('./components/views/ForexPowerSuiteView.tsx').then((m) => ({ default: m.ForexPowerSuiteView })));
 const GoldScalperView = lazy(() => import('./components/views/GoldScalperView.tsx').then((m) => ({ default: m.GoldScalperView })));
 const GoldOptionsView = lazy(() => import('./components/views/GoldOptionsView.tsx').then((m) => ({ default: m.GoldOptionsView })));
+const Mt5TerminalView = lazy(() => import('./components/views/Mt5TerminalView.tsx').then((m) => ({ default: m.Mt5TerminalView })));
 
 const ViewFallback: React.FC = () => (
   <div className="min-h-[280px] flex items-center justify-center">
@@ -129,6 +130,8 @@ const MainContent: React.FC = () => {
         return <GoldScalperView />;
       case 'gold-options':
         return <GoldOptionsView />;
+      case 'mt5-terminal':
+        return <Mt5TerminalView />;
       case 'forex-suite':
         return <ForexPowerSuiteView />;
       case 'orderflow':

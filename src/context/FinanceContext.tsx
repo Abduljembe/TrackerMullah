@@ -242,6 +242,7 @@ export const FinanceProvider: React.FC<{ children: ReactNode }> = ({ children })
     if (
       experienceMode === 'focused' &&
       (activeTab === 'gold-scalper' ||
+        activeTab === 'mt5-terminal' ||
         activeTab === 'gold-options' ||
         activeTab === 'forex-suite' ||
         activeTab === 'orderflow')
