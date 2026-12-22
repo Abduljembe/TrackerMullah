@@ -178,6 +178,10 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     if (code.includes('invalid-email')) {
       return 'Please enter a valid email address.';
     }
+    if (code.includes('unauthorized-domain')) {
+      const host = typeof window !== 'undefined' && window.location.hostname ? window.location.hostname : 'this domain';
+      return `Google sign-in is blocked on "${host}" because it is not authorized in Firebase yet. Add "${host}" under Firebase Console → Authentication → Settings → Authorized domains, then refresh.`;
+    }
     if (code.includes('popup-closed-by-user')) {
       return 'Sign in was cancelled.';
     }
